@@ -10,9 +10,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
-* In a design with a clocking block, a concurrent assertion reads a member of
-  a packed structure that arrives through a port. It read the whole structure
-  (§23.3.3, §16.5.1, issue #691).
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the
@@ -42,6 +39,23 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the top bits: `s > (c ? 1'b0 : shortint'(u))` with `s` of 9 bits compared
   only the low 9 bits of the cast. A cast to `time` (unsigned) left
   `sb + time'(u)` signed, and a signed `sb` was extended by its sign.
+* A blocking store to an element of a two-dimensional array of strings
+  through an index that isn't constant (`s[i][j] = v`), in a process loop, a
+  clocked block or an `always_comb`, keeps the string's own length (§6.16,
+  §7.4.2). Compiled, it padded the value to 1,024 bits, so `%s` printed up to
+  127 spaces before it. A store in a clocked block with constant indices
+  (`s[1][1] = v`, `s[1][1] <= v`) still pads. (Silimate/xezim#685)
+* In a design with a clocking block, a concurrent assertion reads a member of
+  a packed structure that arrives through a port. It read the whole structure
+  (§23.3.3, §16.5.1, issue #691).
+* A method formal whose type names an unpacked array, a queue, a dynamic or an
+  associative array (`typedef int row_t [3];`) keeps its elements in every
+  call (§6.18, §13.5). They read zero once the method had been compiled, after
+  some 30 calls. (Silimate/xezim#693)
+* A struct local or formal of a class method hides a collection of its class
+  with the same name (§23.9). In a parameterized class, and when another class
+  or the module had a collection of that name too, writes to its members were
+  lost and they read 0. (Silimate/xezim#694)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or
@@ -279,6 +293,33 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its operands is written, like a process waiting on any other expression of
   names and operators (§9.4.2, §11.4.12.1). It was examined at every
   scheduling pass.
+* A process loop that reads or writes static integral variables of its
+  process's named or unnamed blocks runs compiled wherever it stands
+  (§6.21, §9.3.4): after a delay or an event control, in a block nested in
+  the one that declares the variable, and where the module has a variable of
+  that name. It holds each in a register, loaded where the loop starts and
+  written back where it ends, and a net that a continuous assignment drives
+  from the variable by its hierarchical name takes the written-back value
+  (§10.3.2), which a write the interpreter makes does not yet reach. Only a
+  loop in the block that declares the variable, with no wait between them,
+  ran compiled before; any other stayed on the interpreter, which looked
+  each name up in the block scopes at every use. Only names that nothing
+  else could mean are held, so a module or instance variable of the same
+  name is never reached instead. An unpacked array, a variable a called
+  function or task reaches by its hierarchical name, a loop with a delay and
+  a subroutine's static variable keep the loop on the interpreter. Compiling
+  a loop looks up only the names it uses, so the start-up work grows with
+  the number of loops, not with loops times the block variables of every
+  instance. (Silimate/xezim#685)
+* A process loop whose assignment takes the whole of a `$urandom` or
+  `$urandom_range` call with plain arguments as its right side runs
+  compiled (§18.13.1, §18.13.2): the call runs in the interpreter, from the
+  same process's generator, so it draws the same numbers (§18.14.1). A call
+  that is an operand, a condition, an index or a case selector, or one with
+  a seed argument or a hierarchical name as an argument, keeps the loop on
+  the interpreter, and so does a frame of the process around the loop: a
+  branch of a fork, or an outer `for` that is interpreted and declares its
+  own variable. (Silimate/xezim#685)
 
 **Coverage**
 

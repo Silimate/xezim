@@ -5062,9 +5062,11 @@ impl Simulator {
             let spec = self.extract_spec_from_string(t);
             spec.or_else(|| self.resolve_typedef_spec(t))
         };
-        let declared = self.cast_dest_declared_type(e);
-        let declared = declared
-            .and_then(|t| spec_of(&t).or_else(|| spec_of(&self.resolve_type_param_binding(&t)?)));
+        // First, as a static method has no object to find its class's properties by.
+        let declared = self.property_spec(e).or_else(|| {
+            let of = self.cast_dest_declared_type(e)?;
+            spec_of(&of).or_else(|| spec_of(&self.resolve_type_param_binding(&of)?))
+        });
         let declared = declared.or_else(|| {
             let name = Self::plain_ident_name(e)?;
             let of = self.module.var_decl_types.get(&name)?;
@@ -5087,6 +5089,74 @@ impl Simulator {
             .filter(|entry| entry == object || self.extends_entry(object, entry))
             .or_else(|| self.own_class_entry(handle, &class))
             .unwrap_or(class)
+    }
+
+    /// §8.9, §8.25: the specialization that the property `e` is declared with: one of the
+    /// running method's class, one of an object, whose arguments a type parameter there
+    /// stands for, or a static one named through its class (`C::s`). None when `e` is no
+    /// property or its type no specialization of a class that extends its own parameter.
+    pub(super) fn property_spec(&self, e: &Expression) -> Option<(String, String)> {
+        if self.dep_names.is_empty() {
+            return None;
+        }
+        // The last name of `e`, the class that it is looked up in and the object, if any.
+        let class_of = |object: Option<usize>| {
+            let object = self.heap.get(object?)?.as_ref()?;
+            Some(object.class_name.to_string())
+        };
+        let mut is_own = false;
+        let (name, class, object) = match &e.kind {
+            ExprKind::MemberAccess(m) => {
+                let object = self.eval_handle_expr(&m.expr);
+                (&m.member.name, class_of(object), object)
+            }
+            ExprKind::Ident(h) => {
+                let (last, path) = h.path.split_last()?;
+                let name = &last.name.name;
+                match path {
+                    [] => {
+                        // §23.9: a local hides the property.
+                        is_own = !(self.local_stack.last()).is_some_and(|f| f.contains_key(name))
+                            && self.dyn_name_lookup_innermost(name).is_none();
+                        let class = self.lexical_class().filter(|_| is_own);
+                        (name, class, self.this_stack.last().copied().flatten())
+                    }
+                    [c] if self.class_scope_head(&c.name.name, name, last.scoped) => {
+                        let class = self.resolve_typeref_class_name_str(&c.name.name);
+                        (name, class, None)
+                    }
+                    _ => {
+                        let object = self.eval_handle_expr(&Self::path_prefix(h, path.len()));
+                        (name, class_of(object), object)
+                    }
+                }
+            }
+            _ => return None,
+        };
+        let class = class?;
+        let classes = &self.module.classes;
+        let above = std::iter::successors(Some(&class), |c| classes.get(*c)?.extends.as_ref());
+        let declares =
+            |c: &&String| (classes.get(*c)).is_some_and(|cd| cd.properties.contains_key(name));
+        let owner = above.take(64).find(declares)?;
+        let owner_def = classes.get(owner)?;
+        let declared = owner_def.properties.get(name)?.type_name.as_deref()?;
+        let bound = object.and_then(|handle| {
+            let object = self.heap.get(handle)?.as_ref()?;
+            let of_base = self.ancestor_type_param_binding(handle, owner, declared);
+            of_base.or_else(|| object.type_bindings().get(declared).cloned())
+        });
+        let running = || self.resolve_type_param_binding(declared).filter(|_| is_own);
+        let bound = bound.or_else(running);
+        let named = bound.as_deref().unwrap_or(declared);
+        let spec = self.extract_spec_from_string(named);
+        let spec = spec.or_else(|| self.resolve_typedef_spec(named));
+        let spec = spec.or_else(|| {
+            let args = owner_def.property_type_args.get(name)?;
+            let sig = self.spec_sig_for_args_of(object, named, Some(args))?;
+            Some((named.to_string(), sig))
+        });
+        spec.filter(|(class, _)| self.is_dep_class(class))
     }
 
     /// Whether the class entry `class` extends the entry `base`, directly or not.

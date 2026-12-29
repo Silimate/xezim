@@ -4320,16 +4320,22 @@ impl Simulator {
         h: &HierarchicalIdentifier,
         len: usize,
     ) -> Option<String> {
-        let class = self.path_view_class(&h.path[..len])?;
-        if !self.is_dep_class(&class) {
-            return Some(class);
+        let view = self.path_view_class(&h.path[..len]);
+        if view.as_ref().is_some_and(|class| !self.is_dep_class(class)) {
+            return view;
         }
+        let path = Self::path_prefix(h, len);
+        let class = view.or_else(|| Some(self.property_spec(&path)?.0))?;
+        Some(self.seen_entry(handle, &path, class))
+    }
+
+    /// The first `len` segments of `h` as an expression.
+    pub(super) fn path_prefix(h: &HierarchicalIdentifier, len: usize) -> Expression {
         let mut path = h.clone();
         path.path.truncate(len);
         path.cached_signal_id = crate::ast::cache::SignalCache::new(None);
         path.cached_resolved_name = crate::ast::cache::NameCache::new();
-        let path = Expression::new(ExprKind::Ident(Box::new(path)), h.span);
-        Some(self.seen_entry(handle, &path, class))
+        Expression::new(ExprKind::Ident(Box::new(path)), h.span)
     }
 
     /// The object a `Class::static_handle.member...` path (a flattened
@@ -5328,6 +5334,7 @@ impl Simulator {
                 }
                 if self.shadowed_prop_mask != 0 && self.prop_maybe_shadowed(&member.name) {
                     let view = self.ref_view_class(base);
+                    let view = view.or_else(|| Some(self.property_spec(base)?.0));
                     let view = view.map(|class| self.seen_entry(bh, base, class));
                     return self.member_handle_viewed(bh, &member.name, view.as_deref());
                 }

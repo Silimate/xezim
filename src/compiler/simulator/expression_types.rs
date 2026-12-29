@@ -1336,7 +1336,8 @@ impl Simulator {
                 self.resolve_simple_typedef_class(&tn)
                     .filter(|c| self.module.classes.contains_key(c))
             });
-            let class = named.or_else(|| self.ref_view_class(&prefix))?;
+            let class = named.or_else(|| self.ref_view_class(&prefix));
+            let class = class.or_else(|| Some(self.property_spec(&prefix)?.0))?;
             match self.is_dep_class(&class) {
                 true => self.seen_entry(object(self)?, &prefix, class),
                 false => class,

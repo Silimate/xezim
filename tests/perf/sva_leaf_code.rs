@@ -27,8 +27,9 @@
 //! with the interpreter; the forms both readings agree on compile. So do a
 //! fill literal that a cast, a sign conversion or a replication gives its own
 //! width (§5.7.1), a select of a 2-state variable whose index can leave the
-//! range or have x bits, which reads 0 there (§11.5.1), and a part select or
-//! one with negative labels whose index can wrap below 0, which reads x.
+//! range or have x bits, which reads 0 there (§11.5.1), a part select or
+//! one with negative labels whose index can wrap below 0, which reads x, and
+//! a part select of rows whose bit offset can wrap, which reads x too.
 //!
 //! xezim gave the same counts before the booleans were compiled.
 use std::path::{Path, PathBuf};
@@ -462,7 +463,10 @@ const SELECTS: &str = r#"
 // there. `u` is 1 at the first 8 ticks and 0 at the ninth and two later ones:
 // `u - 1` is unsigned (§11.8.1), so it is 32'hffff_ffff there and names no bit
 // of `o` or `g`, whose bits are all 1. So does the 64-bit `ul - 1` with the
-// elements of `ng`. The clock rises at 5, 15, ..., 195.
+// elements of `ng`. `s1`, `sb` and `t` are 2 at the first 5 ticks and name a
+// row of `rn`; then `s1` and `sb` are -1, so `s1 >> 1` is 32'h7fff_ffff, `t`
+// is 32'h8000_0000, and in 32 bits 4 times a slot that far out is an offset
+// inside `rn` or `ra[1]`. The clock rises at 5, 15, ..., 195.
 `timescale 1ps/1ps
 module top;
   logic clk = 0;
@@ -491,7 +495,11 @@ module top;
   bit [2:0] i3 = 0;
   bit [1:0] u = 1;
   longint unsigned ul = 1;
-  int k = 0, n = 0, p [31];
+  logic [3:-2][3:0] rn = '1;
+  logic [2:0][3:0] ra [0:1] = '{default: '1};
+  int s1 = 2, t = 2, sh = 1;
+  byte sb = 2;
+  int k = 0, n = 0, p [46];
   bit on = 0;
   always @(negedge clk) begin
     n++;
@@ -501,6 +509,9 @@ module top;
     i3 <= n[2:0];
     u <= n < 5 ? 2'd1 : n[1:0];
     ul <= n < 5 ? 64'd1 : n[1:0];
+    s1 <= n < 5 ? 2 : -1;
+    sb <= n < 5 ? 2 : -1;
+    t <= n < 5 ? 2 : 32'sh8000_0000;
     on <= n >= 5;
   end
   // Left to the interpreter.
@@ -537,6 +548,23 @@ module top;
   a28: assert property (@(posedge clk) o[u - 1]) p[28]++;
   a29: assert property (@(posedge clk) &o[u * 2 +: 2]) p[29]++;
   a30: assert property (@(posedge clk) g[u]) p[30]++;
+  // Left to the interpreter: rows whose bit offset can wrap in 32 bits.
+  a31: assert property (@(posedge clk) on == $isunknown(rn[s1 >> 1 +: 1])) p[31]++;
+  a32: assert property (@(posedge clk) on == $isunknown(rn[s1 >> sh -: 1])) p[32]++;
+  a33: assert property (@(posedge clk) on == $isunknown(rn[-(s1 >> 1) +: 1])) p[33]++;
+  a34: assert property (@(posedge clk) on == $isunknown(rn[(s1 >> 1) - 1 +: 1])) p[34]++;
+  a35: assert property (@(posedge clk) on == $isunknown(rn[t >>> 1 +: 1])) p[35]++;
+  a36: assert property (@(posedge clk) on == $isunknown(rn[int'(sb) >> 1 +: 1])) p[36]++;
+  a37: assert property (@(posedge clk) on == $isunknown(rn[(on ? s1 >> 1 : 0) +: 1])) p[37]++;
+  a38: assert property (@(posedge clk) on == $isunknown(ra[1][(s1 >> 1) + 1 +: 1])) p[38]++;
+  a39: assert property (@(posedge clk) on == $isunknown(rn[t +: 1])) p[39]++;
+  a40: assert property (@(posedge clk) on -> $isunknown(rn[32'sh4000_0000 +: 1])) p[40]++;
+  a41: assert property (@(posedge clk) on -> $isunknown(rn[32'sh4000_0001:32'sh4000_0000])) p[41]++;
+  // Compiled: rows with a narrow index, one row, and a part select of bits.
+  a42: assert property (@(posedge clk) rn[sb +: 1] === 4'hf) p[42]++;
+  a43: assert property (@(posedge clk) ra[1][i3 -: 1] === 4'hf) p[43]++;
+  a44: assert property (@(posedge clk) on == $isunknown(rn[s1 >> 1])) p[44]++;
+  a45: assert property (@(posedge clk) on == $isunknown(o[s1 >> 1 +: 2])) p[45]++;
   initial #200 begin
     foreach (p[k]) $display("T %0d pass %0d", k, p[k]);
     $finish;
@@ -545,9 +573,9 @@ endmodule
 "#;
 
 /// The passes of `SELECTS`' assertions: all 20 for a 2-state value, and for a
-/// 4-state one the ticks at which its index is in the range (`a19` passes when
-/// the row out of it is x).
-const SELECTS_EXPECTED: [&str; 31] = [
+/// 4-state one the ticks at which its index is in the range (`a19` and those
+/// with `$isunknown` from `a31` on pass when what is out of it is x).
+const SELECTS_EXPECTED: [&str; 46] = [
     "T 0 pass 20",
     "T 1 pass 20",
     "T 2 pass 20",
@@ -579,17 +607,32 @@ const SELECTS_EXPECTED: [&str; 31] = [
     "T 28 pass 17",
     "T 29 pass 20",
     "T 30 pass 20",
+    "T 31 pass 20",
+    "T 32 pass 20",
+    "T 33 pass 20",
+    "T 34 pass 20",
+    "T 35 pass 20",
+    "T 36 pass 20",
+    "T 37 pass 20",
+    "T 38 pass 20",
+    "T 39 pass 20",
+    "T 40 pass 20",
+    "T 41 pass 20",
+    "T 42 pass 20",
+    "T 43 pass 9",
+    "T 44 pass 20",
+    "T 45 pass 20",
 ];
 
 /// `SELECTS`' booleans compiled, and those left to the interpreter with their
 /// evaluations. The compiler takes no member of a packed structure that mixes
 /// 2-state and 4-state members (`ident_lookup`, `Expr_MemberAccess`); one it
 /// took would need the rule for 2-state selects too.
-const SELECTS_COMPILED: u64 = 7;
+const SELECTS_COMPILED: u64 = 11;
 const SELECTS_REFUSED: [(&str, u64, u64); 4] = [
     ("Expr_MemberAccess", 1, 20),
     ("ident_lookup", 3, 60),
-    ("index_range", 4, 80),
+    ("index_range", 15, 300),
     ("two_state_select", 16, 320),
 ];
 
@@ -871,8 +914,9 @@ fn a_fill_literal_with_its_own_width_stays_with_the_interpreter() {
 /// A bit or row select of a 2-state variable stays with the interpreter when
 /// its index can leave the range or have x bits, where it reads 0. So do a
 /// part select and a select from a range with negative labels when the index
-/// can wrap below 0, where they read x. The indices do so only after the
-/// evaluations the audit checks by default. The other selects compile. The
+/// can wrap below 0, and a part select of rows when the bit offset can wrap,
+/// where they read x. The indices do so only after the evaluations the audit
+/// checks by default. The other selects compile. The
 /// counts are the same in every mode, with every evaluation checked and with
 /// nothing compiled.
 #[test]

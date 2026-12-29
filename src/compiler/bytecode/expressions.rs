@@ -3652,6 +3652,15 @@ impl<'a> BytecodeCompiler<'a> {
                     if let Some(dest) = self.compile_member_handle_elem_member(base, &member.name) {
                         return Some(dest);
                     }
+                    // §8.9, §8.25: a static of a class with parameters is the one
+                    // of the handle's specialization, which the interpreter finds.
+                    if self.reads_specialized_static(base, &member.name) {
+                        let dest = self.emit_expr_fallback(expr, ctx_width, "specialized_static");
+                        if dest.is_none() {
+                            self.bail("specialized_static");
+                        }
+                        return dest;
+                    }
                     // Step 6: the base may be a whole chain (`a.b`,
                     // `this.m_parent`, a bare member) — lower it to its
                     // handle register first, then read `member` off that

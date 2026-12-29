@@ -900,6 +900,42 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §8.9, §8.25: whether `member`, read through the handle `base`, is a static property
+    /// with one cell for each specialization: the declared class or a base of it has
+    /// parameters, or isn't known. Not for `this`, whose specialization is the running one.
+    pub(super) fn reads_specialized_static(
+        &self,
+        base: &crate::ast::expr::Expression,
+        member: &str,
+    ) -> bool {
+        let is_this = match &base.kind {
+            ExprKind::This => true,
+            ExprKind::Ident(h) => h.path.len() == 1 && h.path[0].name.name == "this",
+            _ => false,
+        };
+        if is_this
+            || !self.static_member_names.contains(member)
+            || !self.method_handle_chain_ok(base)
+            || self.method_instance_field_ok(base, member)
+        {
+            return false;
+        }
+        let mut class = self.method_handle_chain_class(base);
+        for _ in 0..64 {
+            let Some(name) = class else {
+                return false;
+            };
+            let Some(cd) = self.classes.and_then(|classes| classes.get(&name)) else {
+                return true;
+            };
+            if !cd.param_order.is_empty() {
+                return true;
+            }
+            class = cd.extends.clone();
+        }
+        true
+    }
+
     /// class-perf Step 9e: the STATIC CLASS a handle chain rooted at
     /// `this` / a handle local / a bare member evaluates to — TYPED
     /// admission for DISPATCH receivers (`obj.meth()`) and collection

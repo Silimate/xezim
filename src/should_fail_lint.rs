@@ -94,7 +94,7 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
     }
     for def in defs {
         match def {
-            SourceDefinition::Class(c) => check_class(c, &global, &mut errs),
+            SourceDefinition::Class(c) => check_class(c, &global, elab, &mut errs),
             SourceDefinition::Typedef(t) => {
                 // §3.12.1: `$unit` folds in the top's table.
                 let unit = ConstScope {
@@ -283,7 +283,7 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 }
                 for it in &p.items {
                     match it {
-                        PackageItem::Class(c) => check_class(c, &pkg_classes, &mut errs),
+                        PackageItem::Class(c) => check_class(c, &pkg_classes, elab, &mut errs),
                         PackageItem::Data(d) => check_enum_type(&d.data_type, scope, &mut errs),
                         PackageItem::Typedef(td) => {
                             check_enum_type(&td.data_type, scope, &mut errs)
@@ -390,7 +390,6 @@ fn check_unit<'a>(
             }
         }
     }
-    check_foreach_dims(u.name, u.items, elab, errs);
     check_select_depth(u.items, errs);
     if u.elaborated {
         check_port_actuals(modules_by_name, u.items, errs);
@@ -464,7 +463,7 @@ fn check_module_item<'a>(
     errs: &mut Vec<String>,
 ) {
     match item {
-        ModuleItem::ClassDeclaration(c) => check_class(c, classes, errs),
+        ModuleItem::ClassDeclaration(c) => check_class(c, classes, scope.elab, errs),
         ModuleItem::TypedefDeclaration(t) => check_typedef(t, scope, local_types, errs),
         ModuleItem::DataDeclaration(d) => {
             check_enum_type(&d.data_type, scope, errs);
@@ -789,6 +788,10 @@ fn check_proc_net_assign(
                 visit_proc_net_writes(&fc.stmt, &mut locals, &mut emit)
             }
             ModuleItem::FunctionDeclaration(func) => {
+                // §13.4.1: the implicit result shadows an enclosing net.
+                if !matches!(func.return_type, DataType::Void(_)) {
+                    locals.push(func.name.name.name.as_str());
+                }
                 locals.extend(func.ports.iter().map(|port| port.name.name.as_str()));
                 locals.extend(func.strict_body_ports.iter().map(|port| port.name.as_str()));
                 visit_proc_net_write_list(&func.items, &mut locals, &mut emit);
@@ -1475,6 +1478,25 @@ impl<'a> ConstScope<'a> {
         }
     }
 
+    /// §6.19: evaluate in the base width, keeping any wider expression
+    /// intact until the representability check has examined discarded bits.
+    fn sized_value(&self, e: &Expression, width: u32) -> Option<(u32, i128)> {
+        let v = xezim_core::elaborate::eval_const_expr_val_ctx(e, &self.params(), width);
+        let v = if !v.is_real && (v.width < width || v.is_fill) {
+            v.resize_for_assign(width)
+        } else {
+            v
+        };
+        if v.is_real || v.has_xz() || !(1..=126).contains(&v.width) {
+            return None;
+        }
+        let mut value = v.to_u128() as i128;
+        if v.is_signed && (value >> (v.width - 1)) & 1 == 1 {
+            value -= 1i128 << v.width;
+        }
+        Some((v.width, value))
+    }
+
     fn value(&self, e: &Expression) -> Option<i64> {
         match self.fold(e) {
             Folded::Value(v) => Some(v),
@@ -1526,6 +1548,7 @@ impl<'a> ConstScope<'a> {
                     && pkg.selects.is_empty()
                     && self.elab.packages.contains(&pkg.name.name)
             }
+            ExprKind::Concatenation(parts) => parts.iter().all(only),
             ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => only(x),
             ExprKind::Binary { left, right, .. } => only(left) && only(right),
             ExprKind::Conditional {
@@ -1747,13 +1770,13 @@ fn for_each_stmt_expr(stmt: &Statement, f: &mut dyn FnMut(&Expression)) {
 }
 
 /// Visit every statement node, recursing into blocks, loops and branches.
-fn for_each_stmt(stmt: &Statement, f: &mut dyn FnMut(&Statement)) {
+pub(crate) fn for_each_stmt(stmt: &Statement, f: &mut dyn FnMut(&Statement)) {
     f(stmt);
     for_each_child_stmt(stmt, &mut |s| for_each_stmt(s, f));
 }
 
 /// Visit the statements directly inside `stmt`.
-fn for_each_child_stmt<'a>(stmt: &'a Statement, f: &mut dyn FnMut(&'a Statement)) {
+pub(crate) fn for_each_child_stmt<'a>(stmt: &'a Statement, f: &mut dyn FnMut(&'a Statement)) {
     match &stmt.kind {
         StatementKind::If {
             then_stmt,
@@ -2168,11 +2191,19 @@ fn check_enum_values(et: &EnumType, scope: ConstScope, errs: &mut Vec<String>) {
         };
 
         for slot in 0..count {
+            // The width of the initializer, when this slot has one.
+            let mut init_width = None;
             // The initializer applies to the first slot only.
             let val: i128 = if slot == 0 {
                 if let Some(init) = &m.init {
                     match scope.fold(init) {
-                        Folded::Value(v) => v as i128,
+                        Folded::Value(v) => match scope.sized_value(init, width) {
+                            Some((w, value)) => {
+                                init_width = Some(w);
+                                value
+                            }
+                            None => v as i128,
+                        },
                         Folded::Hidden => return,
                         Folded::NotConstant => {
                             if expr_contains_syscall(init) {
@@ -2193,17 +2224,28 @@ fn check_enum_values(et: &EnumType, scope: ConstScope, errs: &mut Vec<String>) {
             };
 
             let explicit = slot == 0 && m.init.is_some();
-            // A SIZED literal initializer whose declared size fits the base
-            // width is legal even if its signed value looks out of range — the
-            // bits simply wrap into the base type (e.g. `-4'sd1` in a 4-bit
-            // base == 4'b1111). Skip the numeric range check for it; the
-            // sized-literal-width check above already rejects a size *mismatch*.
-            let sized_fits = slot == 0
-                && m.init
-                    .as_ref()
-                    .and_then(sized_literal_size)
-                    .is_some_and(|s| s <= width);
-            if !sized_fits && (val > max || val < min) {
+            // The initializer is cast to the base type, and that is an error
+            // only if the cast discards a bit that matters: a nonzero one for
+            // an unsigned base, one unlike the result's sign bit for a signed
+            // base. An initializer as wide as the base loses none: `3'(R)` is
+            // -4 for a signed `R` of 4, and the member of a 3-bit base is 4.
+            // A sized literal that fits is legal (`-4'sd1` in a 4-bit base);
+            // the sized-literal check above rejects a size *mismatch*.
+            let fits = match init_width {
+                Some(w) if w == width => true,
+                Some(w) if w > width && signed => {
+                    let ones = (1i128 << (w - width + 1)) - 1;
+                    val >> (width - 1) == ones
+                }
+                _ => {
+                    slot == 0
+                        && m.init
+                            .as_ref()
+                            .and_then(sized_literal_size)
+                            .is_some_and(|s| s <= width)
+                }
+            };
+            if !fits && (val > max || val < min) {
                 if explicit {
                     if val < 0 {
                         errs.push(format!(
@@ -2251,8 +2293,19 @@ fn check_enum_values(et: &EnumType, scope: ConstScope, errs: &mut Vec<String>) {
 fn check_class(
     c: &ClassDeclaration,
     classes: &HashMap<&str, &ClassDeclaration>,
+    elab: &ElaboratedModule,
     errs: &mut Vec<String>,
 ) {
+    // §6.19 applies inside classes too. Only fold constants independent
+    // of the active specialization and of names in the enclosing module.
+    let scope = ConstScope { elab, top: false, inst: None };
+    for item in &c.items {
+        match item {
+            ClassItem::Typedef(td) => check_enum_type(&td.data_type, scope, errs),
+            ClassItem::Property(prop) => check_enum_type(&prop.data_type, scope, errs),
+            _ => {}
+        }
+    }
     if !c.virtual_kw && !c.is_interface {
         for item in &c.items {
             if let ClassItem::Method(m) = item {
@@ -2650,7 +2703,7 @@ fn check_class(
     // Recurse into nested classes regardless of this class's kind.
     for item in &c.items {
         if let ClassItem::Class(nested) = item {
-            check_class(nested, classes, errs);
+            check_class(nested, classes, elab, errs);
         }
     }
 }
@@ -2748,6 +2801,7 @@ fn is_leading_nonexec(s: &Statement) -> bool {
         StatementKind::VarDecl { .. }
             | StatementKind::ParamDecl { .. }
             | StatementKind::Typedef(_)
+            | StatementKind::Import(_)
             | StatementKind::Null
             | StatementKind::ScopePop
     )
@@ -3702,6 +3756,7 @@ fn block_declares(stmts: &[Statement]) -> bool {
             StatementKind::VarDecl { .. }
                 | StatementKind::ParamDecl { .. }
                 | StatementKind::Typedef(_)
+                | StatementKind::Import(_)
         )
     })
 }
@@ -5580,78 +5635,6 @@ fn check_struct_pattern_coverage(
         for_each_assign_pair(s, &mut |lhs, rhs| {
             check_pair(lhs, rhs, &vars, &shadowed, false, errs);
         });
-    }
-}
-
-/// §12.7.3: a foreach loop names at most one loop variable per dimension of
-/// the array: its unpacked dimensions, then its packed ones (an integer atom
-/// such as `int` counts as one). `logic a[10]; foreach (a[i, j])` is an error.
-/// Arrays declared at module level only, and not where a local may shadow them.
-fn check_foreach_dims(owner: &str, items: &[ModuleItem], elab: &ElaboratedModule, errs: &mut Vec<String>) {
-    let mut dims: HashMap<&str, usize> = HashMap::new();
-    for it in items {
-        let ModuleItem::DataDeclaration(d) = it else {
-            continue;
-        };
-        let packed = match &d.data_type {
-            DataType::IntegerVector { dimensions, .. } => dimensions.len(),
-            DataType::IntegerAtom { .. } => 1,
-            _ => continue,
-        };
-        for v in &d.declarators {
-            dims.insert(v.name.name.as_str(), v.dimensions.len() + packed);
-        }
-    }
-    let mut stmts: Vec<&Statement> = Vec::new();
-    let mut locals: HashSet<String> = HashSet::new();
-    for it in items {
-        match it {
-            ModuleItem::InitialConstruct(i) => stmts.push(&i.stmt),
-            ModuleItem::AlwaysConstruct(a) => stmts.push(&a.stmt),
-            ModuleItem::FunctionDeclaration(f) => {
-                stmts.extend(f.items.iter());
-                locals.extend(f.ports.iter().map(|p| p.name.name.clone()));
-            }
-            ModuleItem::TaskDeclaration(t) => {
-                stmts.extend(t.items.iter());
-                locals.extend(t.ports.iter().map(|p| p.name.name.clone()));
-            }
-            _ => {}
-        }
-    }
-    let mut loops: Vec<(String, usize, xezim_core::ast::Span)> = Vec::new();
-    for st in &stmts {
-        for_each_stmt(st, &mut |s| match &s.kind {
-            StatementKind::VarDecl { declarators, .. }
-            | StatementKind::ParamDecl { declarators, .. } => {
-                locals.extend(declarators.iter().map(|d| d.name.name.clone()))
-            }
-            StatementKind::Foreach { array, vars, .. } => {
-                if let ExprKind::Ident(h) = &array.kind
-                    && h.path.len() == 1
-                    && h.path[0].selects.is_empty()
-                {
-                    loops.push((h.path[0].name.name.clone(), vars.len(), s.span));
-                }
-            }
-            _ => {}
-        });
-    }
-    for (name, n, span) in loops {
-        if let Some(&have) = dims.get(name.as_str())
-            && n > have
-            && !locals.contains(&name)
-        {
-            errs.push(xezim_core::elaborate::span_error_of(
-                elab,
-                span,
-                owner,
-                &format!(
-                    "foreach over '{name}' names {n} loop variables, but it has {have} \
-                     dimension(s) (LRM 1800-2017 §12.7.3)"
-                ),
-            ));
-        }
     }
 }
 
@@ -11579,7 +11562,7 @@ fn check_interconnect_usage(u: &Unit<'_>, elab: &ElaboratedModule, errs: &mut Ve
 
         fn stmt(&mut self, s: &'a Statement) {
             match &s.kind {
-                StatementKind::Null
+                StatementKind::Import(_) | StatementKind::Null
                 | StatementKind::ScopePop
                 | StatementKind::LoopStep
                 | StatementKind::DisableFork
@@ -12540,6 +12523,7 @@ fn check_jump_statements(
     #[derive(Clone, Copy)]
     struct JumpCtx {
         in_loop: bool,
+        in_sequence: bool,
         fork_broke_loop: bool,
         in_subroutine: bool,
         in_fork: bool,
@@ -12568,7 +12552,7 @@ fn check_jump_statements(
     ) {
         match &stmt.kind {
             StatementKind::Break => {
-                if !ctx.in_loop {
+                if !ctx.in_loop && !ctx.in_sequence {
                     let msg = if ctx.fork_broke_loop {
                         "'break' cannot be used inside a fork-join block to control an enclosing loop (IEEE 1800-2023 §12.8)"
                     } else {
@@ -12606,6 +12590,11 @@ fn check_jump_statements(
                     );
                 }
             }
+            // The parser wraps a randsequence in repeat(1) to catch break.
+            // This synthetic loop cannot be a target for continue (§12.8).
+            StatementKind::Repeat { body, .. } if matches!(body.kind, StatementKind::RsAction { .. }) => {
+                walk_stmt(body, ctx, owner, elab, errs);
+            }
             StatementKind::For { body, .. }
             | StatementKind::Foreach { body, .. }
             | StatementKind::While { body, .. }
@@ -12623,7 +12612,7 @@ fn check_jump_statements(
             // inside `RsAction`; allow `break` there without flagging §12.8.
             StatementKind::RsAction { body } => {
                 let rs_ctx = JumpCtx {
-                    in_loop: true,
+                    in_sequence: true,
                     fork_broke_loop: false,
                     ..ctx
                 };
@@ -12632,6 +12621,7 @@ fn check_jump_statements(
             StatementKind::ParBlock { stmts, .. } => {
                 let fork_ctx = JumpCtx {
                     in_loop: false,
+                    in_sequence: false,
                     fork_broke_loop: ctx.in_loop || ctx.fork_broke_loop,
                     in_subroutine: ctx.in_subroutine,
                     in_fork: true,
@@ -12697,12 +12687,15 @@ fn check_jump_statements(
     ) {
         let sub_ctx = JumpCtx {
             in_loop: false,
+            in_sequence: false,
             fork_broke_loop: false,
             in_subroutine: true,
             in_fork: false,
         };
         for item in &c.items {
-            if let ClassItem::Method(m) = item {
+            if let ClassItem::Class(inner) = item {
+                walk_class(inner, owner, elab, errs);
+            } else if let ClassItem::Method(m) = item {
                 match &m.kind {
                     ClassMethodKind::Function(f) => {
                         for s in &f.items {
@@ -12729,12 +12722,14 @@ fn check_jump_statements(
     ) {
         let proc_ctx = JumpCtx {
             in_loop: false,
+            in_sequence: false,
             fork_broke_loop: false,
             in_subroutine: false,
             in_fork: false,
         };
         let sub_ctx = JumpCtx {
             in_loop: false,
+            in_sequence: false,
             fork_broke_loop: false,
             in_subroutine: true,
             in_fork: false,
@@ -12796,6 +12791,7 @@ fn check_jump_statements(
             SourceDefinition::Package(p) => {
                 let sub_ctx = JumpCtx {
                     in_loop: false,
+                    in_sequence: false,
                     fork_broke_loop: false,
                     in_subroutine: true,
                     in_fork: false,

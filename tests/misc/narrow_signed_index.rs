@@ -490,6 +490,99 @@ endmodule
     );
 }
 
+/// `+:` stores that run past either end of a vector write the bits inside
+/// (IEEE 1800-2023 §11.5.1): 4-bit and 79-bit vectors with low label -1 and
+/// 0, a narrow signed base and an `int` one, blocking and nonblocking, alone
+/// in a block and after a read of an x. The read `src[k +: 2]` gives x for
+/// the bits outside. The two-state executor dropped a store that starts below
+/// the low label, the executor that carries on after an x read dropped every
+/// store that is only partly inside, and an `int` base below a low label of
+/// -1 was rebased as an unsigned number. Icarus Verilog 13.0 prints the same
+/// lines.
+#[test]
+fn part_stores_past_either_end_write_the_bits_inside() {
+    let src = r#"
+module t;
+  localparam L = -1;
+  logic signed [2:0] k;
+  logic signed [7:0] kw;
+  logic [L+3:L] v, vn, vx, vnx, src, r, rx;
+  logic [L+78:L] w, wn, wx, wnx;
+  logic [3:0] u, q1, q2, q3, q4, q5;
+  logic clk = 0;
+  always @(posedge clk) v[k +: 2] = 2'b10;
+  always @(posedge clk) vn[k +: 2] <= 2'b11;
+  always @(posedge clk) begin q1 = u; vx[k +: 2] = 2'b10; end
+  always @(posedge clk) begin q2 <= u; vnx[k +: 2] <= 2'b11; end
+  always @(posedge clk) w[kw +: 3] = 3'b101;
+  always @(posedge clk) wn[kw +: 3] <= 3'b111;
+  always @(posedge clk) begin q3 = u; wx[kw +: 3] = 3'b101; end
+  always @(posedge clk) begin q4 <= u; wnx[kw +: 3] <= 3'b111; end
+  always @(posedge clk) r = {2'b0, src[k +: 2]};
+  always @(posedge clk) begin q5 = u; rx = {2'b0, src[k +: 2]}; end
+  initial begin
+    src = 4'b0110;
+    for (int j = -4; j < 4; j++) begin
+      {v, vn, vx, vnx} = '0;
+      {w, wn, wx, wnx} = '0;
+      k = 3'(j);
+      kw = 8'(j < 0 ? j : 75 + L + j);
+      #1 clk = 1;
+      #1 clk = 0;
+      #1 $display("T|%0d %b %b %b %b, read %b %b", k, v, vn, vx, vnx, r, rx);
+      $display("T|%0d %b %b %b %b", kw, {w[L+78:L+76], w[L+2:L]}, {wn[L+78:L+76], wn[L+2:L]},
+               {wx[L+78:L+76], wx[L+2:L]}, {wnx[L+78:L+76], wnx[L+2:L]});
+    end
+  end
+endmodule
+"#;
+    let low = [
+        "T|-4 0000 0000 0000 0000, read 00xx 00xx",
+        "T|-4 000000 000000 000000 000000",
+        "T|-3 0000 0000 0000 0000, read 00xx 00xx",
+        "T|-3 000001 000001 000001 000001",
+        "T|-2 0001 0001 0001 0001, read 000x 000x",
+        "T|-2 000010 000011 000010 000011",
+        "T|-1 0010 0011 0010 0011, read 0010 0010",
+        "T|-1 000101 000111 000101 000111",
+        "T|0 0100 0110 0100 0110, read 0011 0011",
+        "T|74 010000 011000 010000 011000",
+        "T|1 1000 1100 1000 1100, read 0001 0001",
+        "T|75 101000 111000 101000 111000",
+        "T|2 0000 1000 0000 1000, read 00x0 00x0",
+        "T|76 010000 110000 010000 110000",
+        "T|3 0000 0000 0000 0000, read 00xx 00xx",
+        "T|77 100000 100000 100000 100000",
+    ];
+    let zero = [
+        "T|-4 0000 0000 0000 0000, read 00xx 00xx",
+        "T|-4 000000 000000 000000 000000",
+        "T|-3 0000 0000 0000 0000, read 00xx 00xx",
+        "T|-3 000000 000000 000000 000000",
+        "T|-2 0000 0000 0000 0000, read 00xx 00xx",
+        "T|-2 000001 000001 000001 000001",
+        "T|-1 0001 0001 0001 0001, read 000x 000x",
+        "T|-1 000010 000011 000010 000011",
+        "T|0 0010 0011 0010 0011, read 0010 0010",
+        "T|75 010000 011000 010000 011000",
+        "T|1 0100 0110 0100 0110, read 0011 0011",
+        "T|76 101000 111000 101000 111000",
+        "T|2 1000 1100 1000 1100, read 0001 0001",
+        "T|77 010000 110000 010000 110000",
+        "T|3 0000 1000 0000 1000, read 00x0 00x0",
+        "T|78 100000 100000 100000 100000",
+    ];
+    let int = |s: &str| {
+        s.replace("logic signed [2:0] k;", "int k;")
+            .replace("logic signed [7:0] kw;", "int kw;")
+    };
+    let src0 = src.replace("L = -1", "L = 0");
+    check("ends", src, &low);
+    check("ends_int", &int(src), &low);
+    check("ends0", &src0, &zero);
+    check("ends0_int", &int(&src0), &zero);
+}
+
 /// `+:` stores into `logic [2:-1]` vectors with a base that runs through
 /// every value of `logic signed [2:0] k`, blocking and nonblocking, in
 /// blocks compiled by the rustc backend (XEZIM_JIT=1 XEZIM_AOT=1, in a

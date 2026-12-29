@@ -490,12 +490,22 @@ impl Simulator {
         done
     }
 
+    pub(super) fn remember_static_sample(&mut self, key: &str) {
+        if (self.proc_sampled || !self.sva_sites.is_empty())
+            && !self.sva_static_before.contains_key(key)
+            && let Some(old) = self.class_statics.get(key)
+        {
+            self.sva_static_before.insert(key.to_owned(), old.clone());
+        }
+    }
+
     fn class_static_set_inner(&mut self, start_class: &str, prop: &str, val: Value) -> bool {
         if let Some(key) = self.static_prop_key(start_class, prop) {
             if !self.class_statics.contains_key(&key) {
                 let _ = self.class_static_get(start_class, prop);
             }
             let val = self.fit_static_cell(&key, prop, val);
+            self.remember_static_sample(&key);
             let prev = self.class_statics.insert(key.clone(), val.clone());
             if prev.as_ref() != Some(&val) {
                 self.notify_static_proxy_write(&key, &val);
@@ -621,7 +631,8 @@ impl Simulator {
         }
         let mut name = format!("{}#{}", handle, member);
         for index in idxs.iter().rev() {
-            let i = self.eval_expr(index).to_i64()?;
+            // §7.4.6: reject unknown bits and unrepresentable labels.
+            let i = self.eval_expr(index).to_index()?;
             name.push_str(&format!("[{}]", i));
         }
         Some(name)
@@ -1214,6 +1225,42 @@ impl Simulator {
             }
             _ => false,
         }
+    }
+
+    /// The class collection names that a variable declared outside every
+    /// class also has: at the top level or in a package, or in an instance of
+    /// a module that declares classes. Meaningful only before the static
+    /// collections are registered, which adds their own names to the same
+    /// tables.
+    pub(super) fn names_declared_outside_classes(&self) -> HashSet<String> {
+        let m = &self.module;
+        let scoped = self.any_modclass();
+        m.var_decl_types
+            .keys()
+            .chain(m.signals.keys())
+            .chain(m.arrays.keys())
+            .chain(m.associative_arrays.keys())
+            .chain(m.queue_vars.iter())
+            .chain(m.dynamic_arrays.iter())
+            .chain(m.coll_shapes.keys())
+            .filter_map(|n| match n.rsplit_once('.') {
+                Some((_, leaf)) => scoped.then_some(leaf),
+                None => Some(n.as_str()),
+            })
+            .filter(|n| self.coll_member_possible(n))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The running method's own store of the bare collection `name`, when
+    /// that name is one of `clashing_class_colls`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn own_clashing_coll(&self, name: &str) -> Option<String> {
+        self.clashing_class_colls
+            .contains(name)
+            .then(|| self.instance_assoc_member(name))
+            .flatten()
     }
 
     /// Does the static collection `member` need per-DECLARING-class storage?
@@ -2253,6 +2300,15 @@ impl Simulator {
         e: &Expression,
         whole: bool,
     ) -> Option<Expression> {
+        // Every rebuild below needs a package-declared class: the flattened
+        // 2- and 1-segment shapes ask `is_mangled_pkg_class` and the
+        // 3-segment one `pkg_class_static_member`, both of which match a
+        // `class_decl_pkg` entry. Without one (a design with no package
+        // classes) no expression is rewritten, and the probe, which runs
+        // on every select read, is skipped.
+        if self.module.class_decl_pkg.is_empty() {
+            return None;
+        }
         // Peel the select/member wrappers above the qualified base.
         enum Wrap<'a> {
             Index(&'a Expression),
@@ -4276,6 +4332,13 @@ impl Simulator {
         Some(cur)
     }
 
+    /// §8.23: whether the path `h` is `C::...` for a class `C`, whatever
+    /// variable has the name `C`.
+    pub(super) fn starts_with_class(&self, h: &HierarchicalIdentifier) -> bool {
+        h.path.get(1).is_some_and(|s| s.scoped)
+            && self.module.classes.contains_key(&h.path[0].name.name)
+    }
+
     /// Does `head` name a class (or a typedef of one) rather than a variable,
     /// as the head of `head::member`?
     fn class_scope_head(&self, head: &str) -> bool {
@@ -4966,7 +5029,52 @@ impl Simulator {
             .and_then(read)
     }
 
+    /// §8.25: identify a static property through an explicit specialization
+    /// or a typedef, preserving the specialization for type and value lookup.
+    pub(super) fn specialized_static_member<'a>(
+        &self,
+        e: &'a Expression,
+    ) -> Option<((String, String), &'a str)> {
+        let (spec, prop) = match &e.kind {
+            ExprKind::MemberAccess(m) => {
+                let spec = match &m.expr.kind {
+                    ExprKind::Specialization(_) => self.resolve_call_spec_params(
+                        Self::extract_call_spec(&m.expr), &self.current_spec,
+                    )?,
+                    ExprKind::Ident(h) if m.scoped && h.path.len() == 1 =>
+                        self.scope_prefix_spec(&h.path[0].name.name)?,
+                    _ => return None,
+                };
+                (spec, m.member.name.as_str())
+            }
+            ExprKind::Ident(h) if h.path.len() == 2 && h.path[1].scoped =>
+                (self.scope_prefix_spec(&h.path[0].name.name)?, h.path[1].name.name.as_str()),
+            _ => return None,
+        };
+        self.class_declares_static_scalar(&spec.0, prop).then_some((spec, prop))
+    }
+
+    /// §8.9, §8.25: the handle in static property `prop` of the class that
+    /// `head` names, itself or as a typedef of a specialization. None when
+    /// `head` is a variable or `prop` no such property.
+    pub(super) fn scoped_static_handle(&self, head: &str, prop: &str) -> Option<usize> {
+        if !self.class_member_names().static_or_param.contains(prop)
+            || !self.class_member_names().scope_prefixes.contains(head)
+            || self.frame_declares(head)
+        {
+            return None;
+        }
+        let (base, sig) = self.resolve_class_scope_prefix(head)?;
+        let spec = sig.map(|s| (base.clone(), s));
+        let key = self.static_prop_key_spec(&base, prop, spec.as_ref())?;
+        self.class_statics.get(&key)?.to_u64().and_then(|h| usize::try_from(h).ok())
+    }
+
     pub(super) fn eval_handle_expr(&self, expr: &Expression) -> Option<usize> {
+        if let Some((spec, prop)) = self.specialized_static_member(expr) {
+            let key = self.static_prop_key_spec(&spec.0, prop, Some(&spec))?;
+            return self.class_statics.get(&key)?.to_u64().map(|h| h as usize);
+        }
         match &expr.kind {
             // `this` resolves to the current object handle. Needed so
             // `this.member` selects/associative-writes resolve to
@@ -5040,6 +5148,14 @@ impl Simulator {
                 {
                     return Some(found);
                 }
+                // §8.9, §8.23: the head names a class, so the next segment is
+                // a static property of it (`nl::st.next`, `nl` a typedef of
+                // `node #(leaf)`).
+                if let Some(handle) =
+                    self.scoped_static_handle(&h.path[0].name.name, &h.path[1].name.name)
+                {
+                    return walk(handle, &h.path[2..]);
+                }
                 // §23.6 / §23.8: the head is an INSTANCE, not a variable — a
                 // hierarchical handle (`u_n.obj`, or an upward name the
                 // elaborator rewrote to its absolute path). An instance name
@@ -5080,6 +5196,21 @@ impl Simulator {
                             .and_then(|v| v.to_u64())
                             .map(|h| h as usize);
                     }
+                    if bh.path.len() == 1
+                        && let Some(handle) =
+                            self.scoped_static_handle(&bh.path[0].name.name, &member.name)
+                    {
+                        return Some(handle);
+                    }
+                }
+                // §8.25: a static property of the class `C#(args)` names.
+                if matches!(base.kind, ExprKind::Specialization(_))
+                    && let Some(spec) = self
+                        .resolve_call_spec_params(Self::extract_call_spec(base), &self.lexical_spec())
+                {
+                    let key = self.static_prop_key_spec(&spec.0, &member.name, Some(&spec))?;
+                    let handle = self.class_statics.get(&key)?.to_u64()?;
+                    return usize::try_from(handle).ok();
                 }
                 // §7.2, §8.4: a class-handle member of an unpacked-struct
                 // property (`r.h`, `this.r.h`, `o.r.in.h`): the struct is no
@@ -7128,7 +7259,7 @@ impl Simulator {
                 ExprKind::MemberAccess(Box::new(MemberAccessData {
                     expr: Box::new(Self::strip_spec_shape(expr)),
                     member: member.clone(),
-                    scoped: false,
+                    scoped: bx_member_access33.scoped,
                 })),
                 e.span,
             ) },

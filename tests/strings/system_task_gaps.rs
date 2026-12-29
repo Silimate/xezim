@@ -1046,3 +1046,45 @@ endmodule
     let sim = simulate(src, 100).expect("SHM scope args must not fail elaboration");
     assert_eq!(u(&sim, "done"), 1, "sim must run past the SHM calls");
 }
+
+// ---------------------------------------------------------------- coverage tasks
+
+#[test]
+fn coverage_system_tasks_do_not_trip_unknown_warning() {
+    // Implemented names must be serviced by a dispatcher arm; only the two
+    // empty database inputs record a once-only warning.
+    let src = r#"
+module tb;
+  integer g, m, c, merge_res, load_res;
+  initial begin
+    g = $coverage_get(22, "", "");
+    m = $coverage_get_max(22, "", "");
+    c = $coverage_control(3, 22, "", "");
+    $coverage_save(22, "");
+    $set_coverage_db_name("cov.json");
+    merge_res = $coverage_merge(22, "");
+    load_res = $load_coverage_db("");
+  end
+endmodule
+"#;
+    let sim = simulate(src, 100).expect("simulate failed");
+    let warned = sim.warned_system_task_names();
+    for handled in [
+        "$coverage_control",
+        "$coverage_get",
+        "$coverage_get_max",
+        "$coverage_save",
+        "$set_coverage_db_name",
+    ] {
+        assert!(
+            !warned.contains(&handled.to_string()),
+            "{handled} must not warn: {warned:?}"
+        );
+    }
+    assert!(warned.contains(&"$coverage_merge".to_string()), "{warned:?}");
+    assert!(warned.contains(&"$load_coverage_db".to_string()), "{warned:?}");
+    // §40.3.2.4: a missing database is an error. Read the signed status.
+    for name in ["merge_res", "load_res"] {
+        assert_eq!(sim.get_signal(name).unwrap().to_i64(), Some(-1), "{name}");
+    }
+}

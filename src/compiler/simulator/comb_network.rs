@@ -50,6 +50,10 @@ pub(super) enum CombItem {
         delay_target: Option<Box<DelayTarget>>,
         // §10.3.3: expressions are evaluated when the right-hand side changes.
         delay_exprs: Option<Box<[Option<Expression>; 3]>>,
+        /// The source gives this assignment a delay, so a transition whose
+        /// delay is zero (`#0`, a run-time delay that is 0 now) commits late
+        /// in the Active region (§4.4.2.2, §4.9.1).
+        hdl_delay: bool,
     },
     /// §28.16 fused VECTOR net delay (issue #1871, P2.2): one node replaces
     /// the W per-bit `net$netbit{i}` delayed cont-assign stages that the
@@ -729,8 +733,9 @@ impl CombEntry {
 /// Cold half of a `CombEntry` — see `CombEntry::cold`.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CombEntryCold {
-    /// Lexical instance of a continuous RHS that may enter the interpreter.
-    /// An empty scope selects the top module independently of the waking process.
+    /// Lexical instance of an always block, or of a continuous RHS that may
+    /// enter the interpreter. An empty scope selects the top module
+    /// independently of the waking process.
     pub(super) rhs_time_scope: Option<Arc<str>>,
     /// Preferred hierarchical scope for resolving unqualified identifiers.
     pub(super) scope_hint: Option<String>,

@@ -274,6 +274,13 @@ fn print_usage() {
     eprintln!("                   Also enabled by XEZIM_ALWAYS_RERUN_LATE_INPUTS=1.");
     // silimate: the fork reruns self-latching always blocks for late inputs by default
     eprintln!("                   On by default.");
+    eprintln!("  --late-zero-delays  Update the target of a continuous assignment with an");
+    eprintln!("                   explicit zero delay (`assign #0 y = x;`) after the other");
+    eprintln!("                   active events of the time step and before `#0` waits and");
+    eprintln!("                   nonblocking assignments (§4.4.2.2, §4.7, §10.3.3).");
+    eprintln!("                   Also enabled by XEZIM_LATE_ZERO_DELAYS=1.");
+    // silimate: the fork updates zero-delay targets late by default
+    eprintln!("                   On by default.");
     eprintln!("  --keywords <ver> Keyword set outside `begin_keywords` regions (§22.14):");
     eprintln!("                   1364-1995 ... 1800-2023, each also with -noconfig.");
     eprintln!("                   Also XEZIM_KEYWORDS=<ver>.");
@@ -335,6 +342,19 @@ fn print_usage() {
         "  --upf-top <path>         Instance the UPF scope applies to (default: first instance of"
     );
     eprintln!("                           the set_design_top module)");
+    eprintln!("  --ena-vhd                Enable VHDL and mixed-language designs (default off)");
+    eprintln!(
+        "  --work=<lib>             VHDL library for the .vhd/.vhdl files that follow (default work)"
+    );
+    eprintln!("  --std=08|19              VHDL revision: VHDL-2008 (the default) or VHDL-2019");
+    eprintln!(
+        "  --ieee-asserts=<m>       VHDL assertions of the IEEE packages: enable (default), disable,"
+    );
+    eprintln!("                           disable-at-0 (as GHDL)");
+    eprintln!(
+        "  --assert-level=<s>       VHDL severity that stops the simulation: note, warning, error,"
+    );
+    eprintln!("                           failure (default), none (as GHDL)");
     eprintln!("  --dump-merged-sv <file>  Write the sources, fully preprocessed (`ifdef");
     eprintln!("                     resolved, macros expanded, `includes inlined), into one");
     eprintln!("                     self-contained .sv file — a standalone repro for");
@@ -442,6 +462,7 @@ fn print_usage() {
   +delay_mode_zero Force all structural (specify/SDF) delays to 0 (fast functional GLS)
   +delay_mode_unit Collapse every nonzero structural delay to 1 time unit
   +mindelays/+typdelays/+maxdelays  min:typ:max selection (specify + SDF; default typ)
+  +neg_tchk        Delay the delayed_reference/delayed_data nets of negative timing checks
   +pathpulse       Apply the PATHPULSE$ pulse limits of specify blocks (default: ignored)
   +notimingcheck   Disable specify timing checks ($setup, $hold, $width, ...)
   +no_notifier     Report timing violations without toggling notifiers
@@ -469,10 +490,7 @@ fn print_usage() {
     eprintln!("                   dumps should not pay for it. `--fst`/`--xtrace` imply it.");
     eprintln!("  --control <socket>  Wait for a client on a Unix socket before time 0 and");
     eprintln!("                   stop at the end of time slots to take run/examine commands");
-    eprintln!("                   (used by the xezim-wave console; see docs/command-line.md).");
-    eprintln!("  --gui            Run the design and show its waveforms live in the xezim-wave");
-    eprintln!("                   viewer (a separate program, see xezim-wave/). Takes the usual");
-    eprintln!("                   arguments; do not combine with --fst.");
+    eprintln!("                   (see docs/command-line.md).");
     eprintln!("  --fst <file>     Emit an FST (GTKWave binary) waveform dump to <file>.");
     eprintln!("  --fst-scope <hier>  Restrict the FST dump to signals under <hier>");
     eprintln!("                   (exact name or '<hier>.' prefix). Repeatable.");
@@ -897,8 +915,9 @@ fn set_keywords(version: &str) {
 ///   knows the timing is approximated — never silent.
 /// - `+pathpulse` applies the `PATHPULSE$` limits of specify blocks (§30.7.1).
 /// - `+no_notifier` / `+no_tchk_msg` split a timing violation's two effects
-///   (notifier toggle, message). The other timing-check controls (`+neg_tchk`,
-///   …) are recognized no-ops.
+///   (notifier toggle, message).
+/// - `+neg_tchk` delays the signals of negative `$setuphold` / `$recrem`
+///   checks (§31.9). The other timing-check controls are recognized no-ops.
 fn handle_gls_flag(flag: &str) -> bool {
     // `+pulse_e/0`, `+pulse_r/95` etc. carry a trailing value.
     let head = flag.split('/').next().unwrap_or(flag);
@@ -916,10 +935,10 @@ fn handle_gls_flag(flag: &str) -> bool {
         }
         "+no_notifier" => xezim::compiler::simulator::set_no_notifier(true),
         "+no_tchk_msg" => xezim::compiler::simulator::set_no_tchk_msg(true),
+        "+neg_tchk" => xezim::compiler::simulator::set_neg_tchk(true),
         "+pathpulse" => xezim::compiler::simulator::set_path_pulse(true),
-        // Negative limits are always honored; the rest have no xezim analogue.
-        "+neg_tchk"
-        | "+nonegdelay"
+        // No xezim analogue.
+        "+nonegdelay"
         | "+old_ntc"
         | "+ntc_warn"
         | "+nosdferror"
@@ -2371,34 +2390,11 @@ fn smaller_worker_stack_ladder() {
     }
 }
 
-/// Run `xezim-wave` (next to this binary, else on PATH) with every argument
-/// but `--gui`. Returns the process exit code.
-fn launch_gui() -> i32 {
-    let args: Vec<String> = env::args().skip(1).filter(|a| a != "--gui").collect();
-    let sibling = env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("xezim-wave")));
-    let viewer = match sibling {
-        Some(p) if p.exists() => p,
-        _ => "xezim-wave".into(),
-    };
-    match std::process::Command::new(&viewer).args(&args).status() {
-        Ok(st) => st.code().unwrap_or(1),
-        Err(e) => {
-            eprintln!("xezim: --gui needs the xezim-wave viewer ({e}); build it with `cargo build --release` in xezim-wave/ and put it next to xezim or on PATH");
-            1
-        }
-    }
-}
-
 fn main() {
     // `-xezim_env <file>` before anything reads an `XEZIM_*` variable (this
     // very function reads XEZIM_HUGEPAGE and XEZIM_STACK_MB). The process is
     // still single-threaded here, so setting the environment is sound.
     apply_xezim_env_files();
-    // `--gui`: hand the rest of the command line to the xezim-wave viewer, which
-    // runs this binary with its own `--fst` and shows the dump live.
-    if env::args().skip(1).any(|a| a == "--gui") {
-        std::process::exit(launch_gui());
-    }
     // Standalone informational commands need neither compilation nor a worker
     // stack. Keep their output available even under a tight address-space limit.
     if env::args().len() == 1
@@ -2529,6 +2525,10 @@ fn run_main() -> i32 {
     xezim::compiler::simulator::set_always_rerun_late_inputs(
         env::var("XEZIM_ALWAYS_RERUN_LATE_INPUTS").map_or(true, |v| v != "0"),
     );
+    // silimate: the fork updates zero-delay targets late unless the variable is 0
+    xezim::compiler::simulator::set_late_zero_delays(
+        env::var("XEZIM_LATE_ZERO_DELAYS").map_or(true, |v| v != "0"),
+    );
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2637,6 +2637,12 @@ fn run_main() -> i32 {
     let mut dump_files_list = false;
     let mut dump_merged_sv: Option<String> = None;
     let mut upf_files: Vec<String> = Vec::new();
+    // VHDL design library of the VHDL files that follow (`--work=<lib>`).
+    let mut ena_vhd = false;
+    let mut vhdl_option = false;
+    let mut vhdl_work = String::from("work");
+    let mut vhdl_options = xezim_core::vhdl::VhdlOptions::default();
+    let mut vhdl_file_libs: Vec<(String, String)> = Vec::new();
     let mut dpi_libs: Vec<String> = Vec::new();
     let mut vpi_libs: Vec<String> = Vec::new();
     let mut vpi_net_drivers = false;
@@ -2677,6 +2683,7 @@ fn run_main() -> i32 {
             }
         }
         match arg.as_str() {
+            "--ena-vhd" => ena_vhd = true,
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -3493,6 +3500,60 @@ fn run_main() -> i32 {
                     std::process::exit(1);
                 }
             }
+            _ if arg.starts_with("--work=") => {
+                vhdl_option = true;
+                vhdl_work = arg["--work=".len()..].to_ascii_lowercase();
+                if vhdl_work.is_empty() {
+                    eprintln!("Error: --work= requires a VHDL library name");
+                    std::process::exit(1);
+                }
+            }
+            _ if arg.starts_with("--ieee-asserts=") => {
+                vhdl_option = true;
+                vhdl_options.ieee_asserts = match &arg["--ieee-asserts=".len()..] {
+                    "enable" => 0,
+                    "disable" => 1,
+                    "disable-at-0" => 2,
+                    v => {
+                        eprintln!(
+                            "Error: --ieee-asserts={}: expected enable, disable or disable-at-0",
+                            v
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            }
+            _ if arg.starts_with("--assert-level=") => {
+                vhdl_option = true;
+                vhdl_options.assert_level = match &arg["--assert-level=".len()..] {
+                    "note" => 0,
+                    "warning" => 1,
+                    "error" => 2,
+                    "failure" => 3,
+                    "none" => 4,
+                    v => {
+                        eprintln!(
+                            "Error: --assert-level={}: expected note, warning, error, failure or none",
+                            v
+                        );
+                        std::process::exit(1);
+                    }
+                };
+            }
+            _ if arg.starts_with("--std=") => {
+                vhdl_option = true;
+                let v = &arg["--std=".len()..];
+                match xezim_core::vhdl::VhdlStd::from_arg(v) {
+                    Some(s) => vhdl_options.std = s,
+                    None => {
+                        eprintln!(
+                            "Error: --std={}: only VHDL-2008 (--std=08) and VHDL-2019 (--std=19) are supported",
+                            v
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--upf-top" => {
                 i += 1;
                 if i < args.len() {
@@ -3688,6 +3749,10 @@ fn run_main() -> i32 {
             "--always-rerun-late-inputs" => {
                 xezim::compiler::simulator::set_always_rerun_late_inputs(true);
             }
+            // §4.7, §10.3.3: explicit zero delays update late in the Active region.
+            "--late-zero-delays" => {
+                xezim::compiler::simulator::set_late_zero_delays(true);
+            }
             // Retain source texts, macro line maps, and adopted-library records
             // in `--compile -o` artifacts so artifact runs keep `file:line`
             // resolution (#1838).
@@ -3738,11 +3803,21 @@ fn run_main() -> i32 {
                 Some(top) => {
                     top_modules.push(top);
                 }
-                None => source_files.push(arg.clone()),
+                None => {
+                    if xezim_core::vhdl::is_vhdl_path(arg) {
+                        vhdl_file_libs.push((arg.clone(), vhdl_work.clone()));
+                    }
+                    source_files.push(arg.clone())
+                }
             },
         }
         i += 1;
     }
+    if !ena_vhd && (vhdl_option || source_files.iter().chain(&lib_files).any(|p| xezim_core::vhdl::is_vhdl_path(p))) {
+        eprintln!("Error: VHDL inputs and options require --ena-vhd");
+        return 1;
+    }
+    xezim_core::vhdl::set_enabled(ena_vhd);
     // `--compat` (or XEZIM_COMPAT=1): other simulators' defaults, so a flow
     // written for one runs with one flag. The run goes until `$finish` or
     // no events remain (an explicit `--max-time` or a `-do "run <time>"`
@@ -4109,6 +4184,34 @@ fn run_main() -> i32 {
         print_usage();
         std::process::exit(1);
     }
+    if ena_vhd && source_files.iter().any(|p| xezim_core::vhdl::is_vhdl_path(p)) {
+        // VHDL sources go to the VHDL front end, each into the library the
+        // last `--work=` before it named (args-file entries: `work`).
+        let (vhdl_sources, sv_sources): (Vec<String>, Vec<String>) = std::mem::take(&mut source_files)
+            .into_iter()
+            .partition(|f| xezim_core::vhdl::is_vhdl_path(f));
+        source_files = sv_sources;
+        // A VPI library (a cocotb testbench) drives the VHDL top's ports.
+        vhdl_options.expose_ports = !vpi_libs.is_empty();
+        xezim_core::vhdl::configure_with(
+            vhdl_sources
+                .into_iter()
+                .map(|path| {
+                    let library = vhdl_file_libs
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map_or_else(|| "work".to_string(), |(_, l)| l.clone());
+                    xezim_core::vhdl::VhdlFile { path, library }
+                })
+                .collect(),
+            vhdl_options,
+        );
+        // A VHDL simulation runs until no events are left (IEEE 1076-2008
+        // §14.7.5), as GHDL does: no default run-length limit.
+        if xezim_core::vhdl::configured() && !max_time_explicit {
+            max_time = RUN_ALL_NS;
+        }
+    }
 
     // XTrace option validation. Every one of these degrades to what we really
     // emit and SAYS SO — the header must never claim a level, a format or a
@@ -4235,7 +4338,7 @@ suppressed but the explicit SDF annotation still applies."
             .clone()
             .unwrap_or_else(default_design_cache_dir);
         let dependency_files = design_dependency_files(&lib_files, &lib_dirs, lib_exts.as_deref());
-        let semantic_salt = format!(
+        let mut semantic_salt = format!(
             "sv2023={};strict={};delay_select={};module_timescale={:?};lib_dirs={:?};lib_files={:?};lib_exts={:?};nospecify={};param_overrides={:?}",
             sv2023_mode,
             strict_checks,
@@ -4247,6 +4350,9 @@ suppressed but the explicit SDF annotation still applies."
             nospecify,
             compat.param_overrides,
         );
+        if ena_vhd {
+            semantic_salt.push_str(&format!(";vhdl={:?}", xezim_core::vhdl::cache_digest()));
+        }
         // Set cache compression settings before cache is used
         if let Some(level) = cache_compression_level {
             xezim_core::set_zstd_level(level);
@@ -4715,6 +4821,17 @@ suppressed but the explicit SDF annotation still applies."
                     std::process::exit(1);
                 }
                 xezim::static_array_bounds::record_static_array_bounds(&_defs, &mut elab);
+                if !elab.elab_system_tasks.is_empty() {
+                    // Arguments were folded by elaboration. Avoid constructing
+                    // a runtime for the whole design just to format them.
+                    let mut messages = xezim_core::ElaboratedModule::new(elab.name.clone());
+                    messages.elab_system_tasks = std::mem::take(&mut elab.elab_system_tasks);
+                    let mut sim = xezim::compiler::Simulator::new(messages, 0);
+                    sim.report_elab_system_tasks();
+                    if !sim.compile_errors.is_empty() {
+                        return 1;
+                    }
+                }
                 println!("Elaboration successful");
                 if std::env::var("XEZIM_INST_PROF").is_ok() {
                     // Per-instantiation elaboration section timings (also

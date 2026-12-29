@@ -40,6 +40,7 @@ pub(super) struct DeferredReport {
 /// consumer-side follow-up.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct ObservedProbe {
+    pub(super) dedup_scope: String,
     /// The site's `assertion_stats` key, location and kind tag, so its
     /// outcome lands on the same entry the other assertion paths use.
     pub(super) stat_key: usize,
@@ -123,14 +124,36 @@ pub(super) struct SvaGuardMemo {
 /// match's end, which the methods read instead of a sampled value.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct SeqEndpoint {
-    /// The sequence's `property_decls` key.
+    /// The tracked instance's identity: a named sequence's
+    /// `property_decls` key when it is clocked and read without arguments,
+    /// else the reading scope, the clock and the instance body.
     pub(super) key: String,
     /// The time step in which the last match ended.
     pub(super) last_end: Option<u64>,
-    /// `matched`: per reading site, the last match end and the reader's
-    /// first tick at or after it, recorded at the reader's ticks whether or
-    /// not it reads the method there. `matched` is true at that tick only.
-    pub(super) consumed: Vec<(usize, u64, u64)>,
+    /// Recent match ends with the local-variable valuations of each match
+    /// thread that ended then (§16.10: the values that flow out of a
+    /// `triggered` / `matched` application), oldest first, capped.
+    #[serde(default)]
+    pub(super) ends: Vec<(u64, Vec<SvaEnv>)>,
+    /// `matched`: per reading site, the window of match ends it reports
+    /// at its latest tick: `(reader, watermark, tick, last_end_at_tick)`,
+    /// where the ends in `(watermark, last_end_at_tick]` are the ones the
+    /// reader's tick at `tick` sees. Recorded at the reader's ticks
+    /// whether or not it reads the method there (§16.13.5: the result is
+    /// stored until the first destination tick at or after the match).
+    pub(super) consumed: Vec<(usize, Option<u64>, u64, Option<u64>)>,
+}
+
+/// §16.10: where one value flowing out of a `triggered` / `matched`
+/// application lands in the reading thread.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) enum SvaEndpointFlow {
+    /// A local-variable slot of the reading site.
+    Local(usize),
+    /// A signal-table cell (a module variable passed as the actual).
+    Signal(usize),
+    /// A variable by resolved name.
+    Name(String),
 }
 
 /// LRM §16.5 SVA clocked property site. Registered once when an
@@ -169,6 +192,9 @@ pub(super) struct SvaClockedSite {
     /// union of all of them; only the leading clock starts attempts.
     #[serde(default)]
     pub(super) sub_clocks: Vec<Vec<SvaClockEvent>>,
+    /// §14.13: a clock reads a clocking input, so the site ticks after the
+    /// clocking blocks have sampled (`sva_observed_samples`).
+    pub(super) by_sample: bool,
     /// The clocks that ticked with `fired`: bit `k` for clock `k`.
     #[serde(skip)]
     pub(super) clk_mask: u64,
@@ -204,12 +230,9 @@ pub(super) struct SvaClockedSite {
     pub(super) attempts: Vec<SvaState>,
     /// IEEE 1800-2017 Clause 39 (assertion API): what the VPI reports of
     /// each attempt in `attempts`, in the same order (`sva_take_meta` pads
-    /// it, so the engine never depends on it). Not saved: an attempt
-    /// restored from a checkpoint reports the restore time as its start.
-    #[serde(skip)]
+    /// it). Captured locals must survive a checkpoint with the attempt.
     pub(super) attempt_meta: Vec<SvaAttemptMeta>,
     /// The same for the attempts in `settled`.
-    #[serde(skip)]
     pub(super) settled_meta: Vec<SvaAttemptMeta>,
     /// LRM §16.9.3 `$past(<signal>, N)` per-signal value history.
     /// Each entry is `signal_name → ring of sampled values (index 0 =
@@ -332,6 +355,15 @@ pub(super) enum SvaSeq {
     /// §16.13.1: the rest of a multiclocked sequence, on clock `k` (an index
     /// into the site's clocks, 0 the leading one).
     Clocked(u8, Box<SvaSeq>),
+    /// §16.9.11 / §16.13.5: a maximal `s.triggered` / `s.matched`
+    /// application: holds at a cycle the tracked end-point site reports,
+    /// forking the thread over the matches' local valuations, which flow
+    /// into the `(end-point slot, target)` pairs.
+    Endpoint {
+        site: usize,
+        matched: bool,
+        flow: Vec<(usize, SvaEndpointFlow)>,
+    },
 }
 
 /// The local variable values of one thread of an attempt (§16.10), indexed
@@ -385,6 +417,15 @@ pub(super) enum SvaEdge {
     /// §16.13.1 `##0 @(c) s`: follow within this time step if the state's
     /// clock ticked in it, else at that clock's next tick.
     Sync(usize),
+    /// §16.9.11 / §16.13.5: follow, once per match valuation the
+    /// end-point site reports at this cycle, with the flowing values
+    /// written into the thread (see `SvaSeq::Endpoint`).
+    Endpoint {
+        site: usize,
+        matched: bool,
+        flow: Vec<(usize, SvaEndpointFlow)>,
+        target: usize,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -495,12 +536,17 @@ pub(super) enum SvaNode {
 
 /// IEEE 1800-2017 Clause 39: the per-attempt data of the assertion API
 /// (`s_vpi_attempt_info`), kept beside the attempt's evaluation state.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SvaAttemptMeta {
     /// Simulation time (ticks) of the clock tick that started the attempt.
     pub(super) start_time: u64,
     /// Clock ticks the attempt has been evaluated at.
     pub(super) clock_steps: u32,
+    /// §16.14.6.1: for an instance of a procedural concurrent assertion,
+    /// the automatic variables it captured when it was queued, with their
+    /// values: its action blocks read these.
+    pub(super) locals: Option<std::rc::Rc<Vec<(String, Value)>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -846,6 +892,24 @@ impl SvaNfaBuilder {
                 self.add(s, SvaEdge::Assign(items.clone(), t));
                 (s, t)
             }
+            SvaSeq::Endpoint {
+                site,
+                matched,
+                flow,
+            } => {
+                let s = self.state();
+                let t = self.state();
+                self.add(
+                    s,
+                    SvaEdge::Endpoint {
+                        site: *site,
+                        matched: *matched,
+                        flow: flow.clone(),
+                        target: t,
+                    },
+                );
+                (s, t)
+            }
             SvaSeq::NonCon { cond, min, max } => {
                 // §16.9.2: `b[->min:max] ##1 !b[*0:$]`.
                 let (s, e) = self.rep(&SvaRepUnit::Goto(cond), *min, *max);
@@ -1039,4 +1103,15 @@ pub(super) struct AssertInst {
     pub(super) fail: u64,
     /// Attempts a `disable iff` cancelled (§16.12).
     pub(super) disabled: u64,
+    /// The scope coverage control selects the entry by (§40.3.2.1): the one
+    /// its statement first ran in, for a subroutine that several scopes call.
+    pub(super) cov_scope: String,
+}
+
+impl AssertInst {
+    /// §40.3.2.1: `$coverage_control(SV_COV_RESET, ...)`.
+    pub(super) fn reset(&mut self) {
+        (self.attempts, self.pass, self.vacuous) = (0, 0, 0);
+        (self.fail, self.disabled) = (0, 0);
+    }
 }

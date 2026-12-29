@@ -5016,6 +5016,59 @@ impl Simulator {
         self.static_receiver_spec(&inst.class_name, origin)
     }
 
+    /// §8.14, §8.25: the class entry of the object `handle` that the reference `e`, declared
+    /// as a specialization of `class`, sees. An `N #(N #(B, 5), 6)` of a class `N #(type T,
+    /// int M) extends T` has two entries of `N`, and the inner one can have the plain name.
+    /// That is the entry of the declared arguments. In a declaration without any inside the
+    /// class it is the running method's, and where they are unknown, or name none that the
+    /// object has, its first one. `class` itself when it has one entry for all arguments.
+    pub(super) fn seen_entry(&self, handle: usize, e: &Expression, class: String) -> String {
+        // `this` and `super` are entries already, as the running method's class is one.
+        let is_own = Self::plain_ident_name(e).is_some_and(|n| n == "this" || n == "super");
+        if is_own || matches!(e.kind, ExprKind::This) || !self.is_dep_class(&class) {
+            return class;
+        }
+        let Some(object) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+            return class;
+        };
+        let object = object.class_name.as_str();
+        // An element of a collection has the type that the collection is declared with.
+        let mut e = e;
+        while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &e.kind {
+            e = expr;
+        }
+        // The name can be that of a typedef or of a type parameter, as a formal's is.
+        let spec_of = |t: &str| {
+            let spec = self.extract_spec_from_string(t);
+            spec.or_else(|| self.resolve_typedef_spec(t))
+        };
+        let declared = self.cast_dest_declared_type(e);
+        let declared = declared
+            .and_then(|t| spec_of(&t).or_else(|| spec_of(&self.resolve_type_param_binding(&t)?)));
+        let declared = declared.or_else(|| {
+            let name = Self::plain_ident_name(e)?;
+            let of = self.module.var_decl_types.get(&name)?;
+            let DataType::TypeReference { name, .. } = of else {
+                return None;
+            };
+            let spec = self.spec_from_typedef_dt(of);
+            spec.or_else(|| self.resolve_typedef_spec(&name.name.name))
+        });
+        let entry = match declared {
+            Some((base, sig)) if base == class => {
+                Some(self.spec_entry(&base, &self.canonicalize_spec_sig(&base, &sig)))
+            }
+            Some(_) => None,
+            None => self
+                .lexical_class()
+                .and_then(|c| self.specialization_above(&c, &class).map(str::to_string)),
+        };
+        entry
+            .filter(|entry| entry == object || self.extends_entry(object, entry))
+            .or_else(|| self.own_class_entry(handle, &class))
+            .unwrap_or(class)
+    }
+
     /// Whether the class entry `class` extends the entry `base`, directly or not.
     fn extends_entry(&self, class: &str, base: &str) -> bool {
         let up = |name: &&str| self.module.classes.get(*name)?.extends.as_deref();

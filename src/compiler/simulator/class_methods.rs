@@ -2667,7 +2667,11 @@ impl Simulator {
 
     /// The first specialization of `class` from the class entry `entry` on up. None when
     /// that has none.
-    fn specialization_above<'a>(&'a self, mut entry: &'a str, class: &str) -> Option<&'a str> {
+    pub(super) fn specialization_above<'a>(
+        &'a self,
+        mut entry: &'a str,
+        class: &str,
+    ) -> Option<&'a str> {
         while self.class_origin(entry) != class {
             entry = self.module.classes.get(entry)?.extends.as_deref()?;
         }

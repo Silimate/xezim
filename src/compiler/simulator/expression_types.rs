@@ -1311,6 +1311,11 @@ impl Simulator {
         // (`pkg::base_c h`), an element of a collection of handles (`q[0]`),
         // a static handle (`Box::slot`) or a member chain have one too,
         // which the type-name lookup does not spell as a class key (#944).
+        let object = |sim: &Self| {
+            sim.eval_handle_expr(&prefix)
+                .or_else(|| sim.static_head_handle(&prefix))
+                .filter(|&h| h != 0)
+        };
         let static_cls: String = if matches!(prefix.kind, ExprKind::This) {
             self.class_context_stack.last().cloned().flatten()?
         } else {
@@ -1331,7 +1336,11 @@ impl Simulator {
                 self.resolve_simple_typedef_class(&tn)
                     .filter(|c| self.module.classes.contains_key(c))
             });
-            named.or_else(|| self.ref_view_class(&prefix))?
+            let class = named.or_else(|| self.ref_view_class(&prefix))?;
+            match self.is_dep_class(&class) {
+                true => self.seen_entry(object(self)?, &prefix, class),
+                false => class,
+            }
         };
         let declarer_from = |start: &str| -> Option<String> {
             let mut cur = Some(start.to_string());
@@ -1350,10 +1359,7 @@ impl Simulator {
             None
         };
         let target = declarer_from(&static_cls)?;
-        let handle = self
-            .eval_handle_expr(&prefix)
-            .or_else(|| self.static_head_handle(&prefix))
-            .filter(|&h| h != 0)?;
+        let handle = object(self)?;
         let inst = self.heap.get(handle)?.as_ref()?;
         let leaf = declarer_from(&inst.class_name)?;
         let tcd = self.module.classes.get(&target)?;

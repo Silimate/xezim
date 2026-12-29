@@ -4310,6 +4310,26 @@ impl Simulator {
         Some(cls)
     }
 
+    /// `path_view_class` of the first `len` segments of `h`, which reach the object `handle`,
+    /// as the entry of that object that they see (`seen_entry`).
+    pub(super) fn path_view_entry(
+        &self,
+        handle: usize,
+        h: &HierarchicalIdentifier,
+        len: usize,
+    ) -> Option<String> {
+        let class = self.path_view_class(&h.path[..len])?;
+        if !self.is_dep_class(&class) {
+            return Some(class);
+        }
+        let mut path = h.clone();
+        path.path.truncate(len);
+        path.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+        path.cached_resolved_name = crate::ast::cache::NameCache::new();
+        let path = Expression::new(ExprKind::Ident(Box::new(path)), h.span);
+        Some(self.seen_entry(handle, &path, class))
+    }
+
     /// The object a `Class::static_handle.member...` path (a flattened
     /// identifier, `Box::slot` or `Box::slot.next`) reaches: the static cell's
     /// handle, then each member's.
@@ -5213,7 +5233,7 @@ impl Simulator {
                     let mut handle = self.eval_ident_handle(&h.path[0].name.name);
                     for k in 1..h.path.len() {
                         handle = handle.filter(|&x| x != 0).and_then(|x| {
-                            let view = self.path_view_class(&h.path[..k]);
+                            let view = self.path_view_entry(x, h, k);
                             self.member_handle_viewed(x, &h.path[k].name.name, view.as_deref())
                         });
                     }
@@ -5306,6 +5326,7 @@ impl Simulator {
                 }
                 if self.shadowed_prop_mask != 0 && self.prop_maybe_shadowed(&member.name) {
                     let view = self.ref_view_class(base);
+                    let view = view.map(|class| self.seen_entry(bh, base, class));
                     return self.member_handle_viewed(bh, &member.name, view.as_deref());
                 }
                 self.member_handle(bh, &member.name)

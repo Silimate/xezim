@@ -24,9 +24,12 @@
 //! (§11.8.1) are checked against the same expressions in an `always` block.
 //! A signed literal that `===` or `!==` compares with a wider operand not
 //! known to be signed, which the interpreter extends by its sign, stays
-//! with the interpreter; the forms both readings agree on compile. So does a
+//! with the interpreter; the forms both readings agree on compile. So do a
 //! fill literal that a cast, a sign conversion or a replication gives its own
-//! width (§5.7.1).
+//! width (§5.7.1), a select of a 2-state variable whose index can leave the
+//! range or have x bits, which reads 0 there (§11.5.1), a part select or
+//! one with negative labels whose index can wrap below 0, which reads x, and
+//! a part select of rows whose bit offset can wrap, which reads x too.
 //!
 //! xezim gave the same counts before the booleans were compiled.
 use std::path::{Path, PathBuf};
@@ -450,6 +453,189 @@ const FILLS_EXPECTED: [&str; 12] = [
 const FILLS_COMPILED: u64 = 5;
 const FILLS_REFUSED: [(&str, u64, u64); 1] = [("fill_literal", 7, 140)];
 
+const SELECTS: &str = r#"
+// Selects with a variable index (§11.5.1). `i` and `k` are in every range at
+// the first 5 ticks, past those the audit checks; then `i` is out of a 4-bit
+// range at 11 ticks of 15, and `k` below 0 or above 31 at each. `xi` is in the
+// range at the first 14 ticks and has x bits at the last 6. `i3` counts from
+// 0 to 7. These values are 0, so a 2-state select is 0 at all 20 ticks. `on` is
+// 1 from the sixth tick, so a constant index out of the range is first read
+// there. `u` is 1 at the first 8 ticks and 0 at the ninth and two later ones:
+// `u - 1` is unsigned (§11.8.1), so it is 32'hffff_ffff there and names no bit
+// of `o` or `g`, whose bits are all 1. So does the 64-bit `ul - 1` with the
+// elements of `ng`. `s1`, `sb` and `t` are 2 at the first 5 ticks and name a
+// row of `rn`; then `s1` and `sb` are -1, so `s1 >> 1` is 32'h7fff_ffff, `t`
+// is 32'h8000_0000, and in 32 bits 4 times a slot that far out is an offset
+// inside `rn` or `ra[1]`. The clock rises at 5, 15, ..., 195.
+`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  initial forever #5 clk = ~clk;
+  typedef bit [7:4] high_t;
+  typedef enum bit [2:0] {E0, E1, E5 = 5} code_t;
+  typedef struct packed { bit [3:0] f; logic [3:0] l; int w; } mixed_t;
+  typedef struct packed { bit [3:0] f; bit [1:0] g; } pair_t;
+  bit [3:0] v = 0;
+  high_t h = 0;
+  bit [1:0][3:0] pk = 0;
+  code_t e = E0;
+  int iv = 0;
+  byte unsigned bu = 0;
+  pair_t s = 0;
+  mixed_t mx = 0, ma [0:3] = '{default: 0};
+  bit [3:0] m [0:3] = '{default: 0};
+  logic [3:0] l = 0;
+  bit [7:0] v8 = 0;
+  logic [7:0] o = '1;
+  logic [3:-2] g = '1;
+  logic [3:0] ng [3:-2] = '{default: '1};
+  logic [1:0][3:0] rw = '1;
+  logic [3:0] i = 0;
+  logic [2:0] xi = 0;
+  bit [2:0] i3 = 0;
+  bit [1:0] u = 1;
+  longint unsigned ul = 1;
+  logic [3:-2][3:0] rn = '1;
+  logic [2:0][3:0] ra [0:1] = '{default: '1};
+  int s1 = 2, t = 2, sh = 1;
+  byte sb = 2;
+  int k = 0, n = 0, p [46];
+  bit on = 0;
+  always @(negedge clk) begin
+    n++;
+    i <= n < 5 ? 4'd1 : 4'd4 + n[3:0];
+    k <= n < 5 ? 1 : n[0] ? -n : 32 + n;
+    xi <= n < 14 ? 3'd1 : 3'bx01;
+    i3 <= n[2:0];
+    u <= n < 5 ? 2'd1 : n[1:0];
+    ul <= n < 5 ? 64'd1 : n[1:0];
+    s1 <= n < 5 ? 2 : -1;
+    sb <= n < 5 ? 2 : -1;
+    t <= n < 5 ? 2 : 32'sh8000_0000;
+    on <= n >= 5;
+  end
+  // Left to the interpreter.
+  a0: assert property (@(posedge clk) !v[i]) p[0]++;
+  a1: assert property (@(posedge clk) !v[xi]) p[1]++;
+  a2: assert property (@(posedge clk) !h[i + 4]) p[2]++;
+  a3: assert property (@(posedge clk) pk[i] == 0) p[3]++;
+  a4: assert property (@(posedge clk) !pk[1][k]) p[4]++;
+  a5: assert property (@(posedge clk) !e[i]) p[5]++;
+  a6: assert property (@(posedge clk) !iv[k]) p[6]++;
+  a7: assert property (@(posedge clk) !bu[k]) p[7]++;
+  a8: assert property (@(posedge clk) !s.f[i]) p[8]++;
+  a9: assert property (@(posedge clk) !mx.f[i]) p[9]++;
+  a10: assert property (@(posedge clk) !mx.w[k]) p[10]++;
+  a11: assert property (@(posedge clk) ma[i].f == 0) p[11]++;
+  a12: assert property (@(posedge clk) v[i] === 1'b0) p[12]++;
+  a13: assert property (@(posedge clk) {v[xi], 1'b0} == 0) p[13]++;
+  a14: assert property (@(posedge clk) on -> !v[5]) p[14]++;
+  a15: assert property (@(posedge clk) on -> !h[3]) p[15]++;
+  a16: assert property (@(posedge clk) on -> !v[-1]) p[16]++;
+  a17: assert property (@(posedge clk) !v[i3]) p[17]++;
+  a18: assert property (@(posedge clk) pk[1][i +: 2] == 0) p[18]++;
+  a19: assert property (@(posedge clk) on -> $isunknown(rw[1:-1])) p[19]++;
+  a20: assert property (@(posedge clk) !mx.l[i]) p[20]++;
+  a21: assert property (@(posedge clk) |o[u - 1 +: 2]) p[21]++;
+  a22: assert property (@(posedge clk) g[u - 1]) p[22]++;
+  a23: assert property (@(posedge clk) ng[ul - 1] == 4'hf) p[23]++;
+  // Compiled: an index that stays in the range, an element of an unpacked
+  // array, and 4-state values, which read x out of the range.
+  a24: assert property (@(posedge clk) !v8[i3] && !v[3]) p[24]++;
+  a25: assert property (@(posedge clk) m[i] == 0 && m[xi] == 0) p[25]++;
+  a26: assert property (@(posedge clk) !l[i]) p[26]++;
+  a27: assert property (@(posedge clk) !l[xi]) p[27]++;
+  a28: assert property (@(posedge clk) o[u - 1]) p[28]++;
+  a29: assert property (@(posedge clk) &o[u * 2 +: 2]) p[29]++;
+  a30: assert property (@(posedge clk) g[u]) p[30]++;
+  // Left to the interpreter: rows whose bit offset can wrap in 32 bits.
+  a31: assert property (@(posedge clk) on == $isunknown(rn[s1 >> 1 +: 1])) p[31]++;
+  a32: assert property (@(posedge clk) on == $isunknown(rn[s1 >> sh -: 1])) p[32]++;
+  a33: assert property (@(posedge clk) on == $isunknown(rn[-(s1 >> 1) +: 1])) p[33]++;
+  a34: assert property (@(posedge clk) on == $isunknown(rn[(s1 >> 1) - 1 +: 1])) p[34]++;
+  a35: assert property (@(posedge clk) on == $isunknown(rn[t >>> 1 +: 1])) p[35]++;
+  a36: assert property (@(posedge clk) on == $isunknown(rn[int'(sb) >> 1 +: 1])) p[36]++;
+  a37: assert property (@(posedge clk) on == $isunknown(rn[(on ? s1 >> 1 : 0) +: 1])) p[37]++;
+  a38: assert property (@(posedge clk) on == $isunknown(ra[1][(s1 >> 1) + 1 +: 1])) p[38]++;
+  a39: assert property (@(posedge clk) on == $isunknown(rn[t +: 1])) p[39]++;
+  a40: assert property (@(posedge clk) on -> $isunknown(rn[32'sh4000_0000 +: 1])) p[40]++;
+  a41: assert property (@(posedge clk) on -> $isunknown(rn[32'sh4000_0001:32'sh4000_0000])) p[41]++;
+  // Compiled: rows with a narrow index, one row, and a part select of bits.
+  a42: assert property (@(posedge clk) rn[sb +: 1] === 4'hf) p[42]++;
+  a43: assert property (@(posedge clk) ra[1][i3 -: 1] === 4'hf) p[43]++;
+  a44: assert property (@(posedge clk) on == $isunknown(rn[s1 >> 1])) p[44]++;
+  a45: assert property (@(posedge clk) on == $isunknown(o[s1 >> 1 +: 2])) p[45]++;
+  initial #200 begin
+    foreach (p[k]) $display("T %0d pass %0d", k, p[k]);
+    $finish;
+  end
+endmodule
+"#;
+
+/// The passes of `SELECTS`' assertions: all 20 for a 2-state value, and for a
+/// 4-state one the ticks at which its index is in the range (`a19` and those
+/// with `$isunknown` from `a31` on pass when what is out of it is x).
+const SELECTS_EXPECTED: [&str; 46] = [
+    "T 0 pass 20",
+    "T 1 pass 20",
+    "T 2 pass 20",
+    "T 3 pass 20",
+    "T 4 pass 20",
+    "T 5 pass 20",
+    "T 6 pass 20",
+    "T 7 pass 20",
+    "T 8 pass 20",
+    "T 9 pass 20",
+    "T 10 pass 20",
+    "T 11 pass 20",
+    "T 12 pass 20",
+    "T 13 pass 20",
+    "T 14 pass 20",
+    "T 15 pass 20",
+    "T 16 pass 20",
+    "T 17 pass 20",
+    "T 18 pass 20",
+    "T 19 pass 20",
+    "T 20 pass 9",
+    "T 21 pass 17",
+    "T 22 pass 17",
+    "T 23 pass 17",
+    "T 24 pass 20",
+    "T 25 pass 20",
+    "T 26 pass 9",
+    "T 27 pass 14",
+    "T 28 pass 17",
+    "T 29 pass 20",
+    "T 30 pass 20",
+    "T 31 pass 20",
+    "T 32 pass 20",
+    "T 33 pass 20",
+    "T 34 pass 20",
+    "T 35 pass 20",
+    "T 36 pass 20",
+    "T 37 pass 20",
+    "T 38 pass 20",
+    "T 39 pass 20",
+    "T 40 pass 20",
+    "T 41 pass 20",
+    "T 42 pass 20",
+    "T 43 pass 9",
+    "T 44 pass 20",
+    "T 45 pass 20",
+];
+
+/// `SELECTS`' booleans compiled, and those left to the interpreter with their
+/// evaluations. The compiler takes no member of a packed structure that mixes
+/// 2-state and 4-state members (`ident_lookup`, `Expr_MemberAccess`); one it
+/// took would need the rule for 2-state selects too.
+const SELECTS_COMPILED: u64 = 11;
+const SELECTS_REFUSED: [(&str, u64, u64); 4] = [
+    ("Expr_MemberAccess", 1, 20),
+    ("ident_lookup", 3, 60),
+    ("index_range", 15, 300),
+    ("two_state_select", 16, 320),
+];
+
 /// A fresh directory holding `design.sv`.
 fn design_dir(tag: &str, design: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xezim_sva_leaf_{tag}_{}", std::process::id()));
@@ -723,6 +909,44 @@ fn a_fill_literal_with_its_own_width_stays_with_the_interpreter() {
     let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(t_lines(&interpreted), FILLS_EXPECTED, "{interpreted}");
+}
+
+/// A bit or row select of a 2-state variable stays with the interpreter when
+/// its index can leave the range or have x bits, where it reads 0. So do a
+/// part select and a select from a range with negative labels when the index
+/// can wrap below 0, and a part select of rows when the bit offset can wrap,
+/// where they read x. The indices do so only after the evaluations the audit
+/// checks by default. The other selects compile. The
+/// counts are the same in every mode, with every evaluation checked and with
+/// nothing compiled.
+#[test]
+fn a_select_the_program_misreads_out_of_range_stays_with_the_interpreter() {
+    let dir = design_dir("selects", SELECTS);
+    let want: Vec<(String, u64, u64)> = SELECTS_REFUSED
+        .iter()
+        .map(|&(w, n, e)| (w.to_string(), n, e))
+        .collect();
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), SELECTS_EXPECTED, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(
+                counter(&text, "compiled="),
+                SELECTS_COMPILED,
+                "{env:?}:\n{text}"
+            );
+            assert_eq!(refused(&text), want, "{env:?}:\n{text}");
+            assert_evals_add_up(&text, &format!("{env:?}"));
+        }
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&interpreted), SELECTS_EXPECTED, "{interpreted}");
 }
 
 /// A narrow signed index turns negative at the fifth tick, after the

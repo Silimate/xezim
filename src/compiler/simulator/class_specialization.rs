@@ -4421,8 +4421,10 @@ impl Simulator {
         }
         let k = self.spec_static_coll_key_in_class(name, ctx);
         // The rows of `static int d[][]` are found under the bare name.
-        (k.contains('#') || k.contains("::") && self.queue_elem_struct_cow(&k).is_some())
-            .then_some(k)
+        // §23.9: a struct the method declares hides the collection.
+        ((k.contains('#') || k.contains("::") && self.queue_elem_struct_cow(&k).is_some())
+            && !self.frame_struct_hides(name))
+        .then_some(k)
     }
 
     /// Resolve a bare static-collection member `name` to its storage key,

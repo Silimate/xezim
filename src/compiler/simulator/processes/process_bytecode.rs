@@ -303,6 +303,7 @@ impl Simulator {
         &mut self,
         pid: usize,
         stmt: &Statement,
+        preceding: &[Statement],
     ) -> bool {
         // No call-frame gate: a process whose own variables were promoted to
         // the signal table has an EMPTY local_stack, and that is fine — there
@@ -325,6 +326,8 @@ impl Simulator {
         if !self.forced_signals.is_empty()
             || !self.forced_names.is_empty()
             || !self.active_force_exprs.is_empty()
+            // §38.36.1: a compiled loop reports none of its statements.
+            || self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_STMT) != 0
         {
             return false;
         }
@@ -419,6 +422,9 @@ impl Simulator {
             if let Some(frame) = self.local_stack.last() {
                 compiler.set_process_locals(frame);
             }
+            // §6.21: hold the static variables of the process's blocks in
+            // registers: here the integral ones of any enclosing block, and
+            // below what else the statements before the loop declare.
             compiler.load_static_cells(stmt, &|name| self.process_loop_static_cell_type(name));
             // The feedback walk is per-SPAN (cached below), not per
             // activation — collect_stmt_reads is too heavy to re-run on a
@@ -430,9 +436,23 @@ impl Simulator {
             );
             let stmt = folded.as_ref().unwrap_or(stmt);
             let feedback = self.stmt_has_comb_feedback(stmt);
-            let ok = !feedback && compiler.compile_stmt(stmt);
-            if ok {
+            // §6.21: the static locals the block declares before the loop
+            // live in the interpreter's cell of their name.
+            let frame = self.local_stack.last();
+            let live = |n: &str| {
+                self.signals.contains_key(n)
+                    && !self.signal_name_to_id.contains_key(n)
+                    && frame.is_none_or(|f| !f.contains_key(n))
+            };
+            let cells = if feedback {
+                None
+            } else {
+                compiler.bind_block_statics(preceding, stmt, &live)
+            };
+            let ok = cells.is_some() && compiler.compile_stmt(stmt);
+            if ok && let Some(cells) = &cells {
                 compiler.store_static_cells();
+                compiler.store_block_statics(cells);
             }
             if std::env::var_os("XEZIM_PROC_LOOP_STATS").is_some() {
                 eprintln!(

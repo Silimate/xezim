@@ -579,12 +579,12 @@ endmodule"#,
     );
 }
 
-struct CliCase {
-    dir: PathBuf,
+pub(super) struct CliCase {
+    pub(super) dir: PathBuf,
 }
 
 impl CliCase {
-    fn new(source: &str) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "read_before_decl_819_{}_{}",
@@ -1073,5 +1073,19 @@ $finish; end int later = 9; endmodule"#,
         r#"module t; initial begin int ok; ok = std::randomize(later); end
 int later = 9; endmodule"#,
         "later",
+    );
+}
+
+#[test]
+fn bin_set_requires_a_prior_array_declaration() {
+    rejects(
+        "coverpoint set",
+        "module top; bit v;
+           covergroup cg;
+             cp: coverpoint v { bins chosen[] = values; }
+           endgroup
+           int values[2];
+         endmodule",
+        "values",
     );
 }

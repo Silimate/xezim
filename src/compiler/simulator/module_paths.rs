@@ -25,7 +25,9 @@
 //! `PATHPULSE$` limits with `+pathpulse`) goes through `schedule_pulse_path`.
 use super::*;
 use crate::ast::decl::{PULSE_ONDETECT, PULSE_SHOWCANCELLED};
+use crate::compiler::sdf::SdfDelay;
 use std::sync::atomic::{AtomicBool, Ordering};
+use xezim_core::elaborate::InstanceExpr;
 
 /// `+pathpulse`: apply the `PATHPULSE$` limits of specify blocks (§30.7.1).
 /// Off by default, as in the reference simulator.
@@ -119,18 +121,88 @@ fn cond_true_default() -> fn(&mut Simulator, &Option<Arc<Expression>>) -> bool {
     Simulator::timing_cond_true
 }
 
+/// One operand of a condition's `&&`: a one-bit signal, and the values that
+/// make the operand a known 0.
+#[derive(Clone, Copy)]
+pub(super) struct CondTerm {
+    pub(super) sig: u32,
+    /// Bit `c` is set for the value `Value::get_bit_code` calls `c`.
+    off: u8,
+}
+
+impl CondTerm {
+    fn is_false(self, signal: &Value) -> bool {
+        self.off >> signal.get_bit_code(0) & 1 != 0
+    }
+
+    /// Whether the operand is a known 1: it is for the other known value.
+    pub(super) fn is_true(self, signal: &Value) -> bool {
+        let code = signal.get_bit_code(0);
+        code < 2 && self.off >> code & 1 == 0
+    }
+}
+
+/// The enabling condition of a path, made when it is first evaluated.
+#[derive(Clone)]
+struct PathCond {
+    /// The condition as written; `None` once restored from a checkpoint.
+    source: Option<InstanceExpr>,
+    /// The condition as terms, when it has that form. A gate-level design
+    /// has millions of conditions such as `CP==1'b1 && D==1'b0`, too many to
+    /// keep an expression for each.
+    terms: std::cell::OnceCell<Option<Box<[CondTerm]>>>,
+    /// The condition as an expression, when it is evaluated as one.
+    enable: std::cell::OnceCell<Arc<Expression>>,
+}
+
+impl PathCond {
+    /// `path_enable_expr` of the condition.
+    fn enable(&self) -> Arc<Expression> {
+        let make = || {
+            let source = self.source.as_ref().expect("a source or an expression");
+            path_enable_expr(source.flat())
+        };
+        Arc::clone(self.enable.get_or_init(make))
+    }
+}
+
+impl serde::Serialize for PathCond {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.enable.get() {
+            Some(e) => e.serialize(s),
+            // Not kept: saving a checkpoint reads every condition.
+            None => self.clone().enable().serialize(s),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PathCond {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(PathCond {
+            source: None,
+            terms: Default::default(),
+            enable: Arc::<Expression>::deserialize(d)?.into(),
+        })
+    }
+}
+
 /// A module path into one net.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PathRt {
-    delays: [u64; 12],
+    /// Shared until annotated.
+    delays: Arc<[u64; 12]>,
     /// Indices into `ModulePaths::srcs`.
-    srcs: Vec<u32>,
-    cond: Option<Arc<Expression>>,
-    cond_text: Option<String>,
-    edge: Option<String>,
+    srcs: Arc<[u32]>,
+    cond: Option<PathCond>,
+    cond_text: Option<Arc<str>>,
+    edge: Option<Arc<str>>,
     ifnone: bool,
     /// Reject and error limits, when they apply.
     pulse_limits: Option<[u64; 2]>,
+    /// SDF PATHPULSEPERCENT limits, as percentages of each transition's
+    /// delay; they replace `pulse_limits` (§30.7.3).
+    #[serde(default)]
+    pulse_percent: Option<[f64; 2]>,
     pulse_style: u8,
 }
 
@@ -139,7 +211,10 @@ impl PathRt {
     /// the delay (§32.8), which is also the default.
     fn pulse_rule(&self, t: usize) -> PulseRule {
         let delay = self.delays[t];
-        let [reject, error] = self.pulse_limits.unwrap_or([delay; 2]);
+        let [reject, error] = match self.pulse_percent {
+            Some(p) => p.map(|p| (delay as f64 * p / 100.0).round() as u64),
+            None => self.pulse_limits.unwrap_or([delay; 2]),
+        };
         PulseRule {
             delay,
             reject: reject.min(delay),
@@ -201,7 +276,7 @@ impl ModulePaths {
     /// The twelve transition delays of path `i` into net `id`.
     pub(super) fn vpi_delays(&self, id: usize, i: usize) -> Option<[u64; 12]> {
         let k = self.table_of(id)?;
-        self.tables[k].get(i).map(|p| p.delays)
+        self.tables[k].get(i).map(|p| *p.delays)
     }
 
     /// `vpi_put_delays` on a `vpiModPath`: the delays the next change of the
@@ -212,7 +287,7 @@ impl ModulePaths {
         };
         match self.tables[k].get_mut(i) {
             Some(p) => {
-                p.delays = d;
+                p.delays = Arc::new(d);
                 true
             }
             None => false,
@@ -221,16 +296,21 @@ impl ModulePaths {
 }
 
 /// §30.4.4.1: a condition that is x or z enables its path, so the path is
-/// on unless the condition is a known 0 — `(cond) !== 0`, which the
+/// on unless the condition is a known 0 — `(cond) !== 1'b0`, which the
 /// timing-check condition evaluator (enabled only for a known nonzero)
-/// then decides.
+/// then decides. The constant is one bit wide so that the condition keeps
+/// its own width (§11.6.1): a 32-bit `0` extends the operand of `~b`, whose
+/// inverted upper bits are never 0.
 fn path_enable_expr(cond: Expression) -> Arc<Expression> {
     let span = cond.span;
+    // §30.4.4.1: a concatenation keeps the condition self-determined
+    // before comparison with zero, including for bitwise negation.
+    let cond = Expression::new(ExprKind::Concatenation(vec![cond]), span);
     let zero = Expression::new(
         ExprKind::Number(Box::new(NumberLiteral::Integer {
-            size: None,
-            signed: true,
-            base: NumberBase::Decimal,
+            size: Some(1),
+            signed: false,
+            base: NumberBase::Binary,
             value: "0".to_string(),
             cached_val: Default::default(),
         })),
@@ -254,8 +334,11 @@ fn normalize_sdf_condition(expr: &str) -> String {
         .to_owned()
 }
 
-fn annotate_path_delays(current: [u64; 12], arc: &crate::compiler::sdf::PinDelay) -> [u64; 12] {
-    let values = &arc.values;
+fn annotate_path_delays(
+    current: [u64; 12],
+    values: &[Option<i64>],
+    increment: bool,
+) -> [u64; 12] {
     let get = |i: usize| values.get(i).copied().flatten();
     let min = |a: Option<i64>, b: Option<i64>| Some(a?.min(b?));
     let max = |a: Option<i64>, b: Option<i64>| Some(a?.max(b?));
@@ -286,7 +369,7 @@ fn annotate_path_delays(current: [u64; 12], arc: &crate::compiler::sdf::PinDelay
     std::array::from_fn(|i| {
         apply_delay_mode(match patch[i] {
             None => current[i],
-            Some(d) if arc.increment => current[i].saturating_add_signed(d),
+            Some(d) if increment => current[i].saturating_add_signed(d),
             Some(d) => d.max(0) as u64,
         })
     })
@@ -340,6 +423,18 @@ impl Simulator {
         let dsts: Vec<&String> = self.module.module_paths.keys().collect();
         let moved = self.path_output_connections(&dsts);
         let mut paths = std::mem::take(&mut self.module.module_paths);
+        // Annex E: before the outputs move up, while each path is named by
+        // an output of its own instance.
+        for (dst, list) in paths.iter_mut() {
+            let mode = self.directive_delay_mode(dst);
+            if mode != 0 {
+                for p in list {
+                    let map = |d| super::delay_mode_directives::mode_delay(mode, d);
+                    p.delays = p.delays.map(map).into();
+                    p.pulse_limits = p.pulse_limits.map(|l| l.map(map));
+                }
+            }
+        }
         let mut moved_ids = HashMap::default();
         for (dst, parent) in moved {
             if let Some(p) = paths.remove(&dst) {
@@ -369,6 +464,10 @@ impl Simulator {
         // `usize` values: a new `HashMap<usize, u32>::insert` caller changed
         // how that map's hot users in the NBA path were inlined.
         let mut src_of: HashMap<usize, usize> = HashMap::default();
+        // The mapped delays and the resolved terminals of the last path,
+        // which the paths of a cell repeat.
+        let mut last_delays: Option<(Arc<[u64; 12]>, Arc<[u64; 12]>)> = None;
+        let mut last_srcs: Option<(Arc<[String]>, Arc<[u32]>)> = None;
         let use_limits = PATH_PULSE.load(Ordering::Relaxed);
         for name in names {
             let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
@@ -376,32 +475,48 @@ impl Simulator {
             };
             let mut rts = Vec::new();
             for p in &paths[name] {
-                let mut srcs = Vec::new();
-                for s in &p.srcs {
-                    let Some(&sig) = self.signal_name_to_id.get(s.as_str()) else {
-                        continue;
-                    };
-                    let slot = match src_of.get(&sig) {
-                        Some(&k) => k as u32,
-                        None => {
-                            let k = mp.srcs.len() as u32;
-                            let watch = self.path_source_watch(sig, k);
-                            mp.srcs.push(PathSrc {
-                                sig,
-                                watch,
-                                last: 0,
-                                transition: 0,
-                            });
-                            src_of.insert(sig, k as usize);
-                            k
+                let srcs = match &last_srcs {
+                    Some((of, srcs)) if Arc::ptr_eq(of, &p.srcs) => Arc::clone(srcs),
+                    _ => {
+                        let mut srcs = Vec::new();
+                        for s in p.srcs.iter() {
+                            let Some(&sig) = self.signal_name_to_id.get(s.as_str()) else {
+                                continue;
+                            };
+                            let slot = match src_of.get(&sig) {
+                                Some(&k) => k as u32,
+                                None => {
+                                    let k = mp.srcs.len() as u32;
+                                    let watch = self.path_source_watch(sig, k);
+                                    mp.srcs.push(PathSrc {
+                                        sig,
+                                        watch,
+                                        last: 0,
+                                        transition: 0,
+                                    });
+                                    src_of.insert(sig, k as usize);
+                                    k
+                                }
+                            };
+                            srcs.push(slot);
                         }
-                    };
-                    srcs.push(slot);
-                }
+                        Arc::from(srcs)
+                    }
+                };
+                last_srcs = Some((Arc::clone(&p.srcs), Arc::clone(&srcs)));
+                let delays = match &last_delays {
+                    Some((of, delays)) if **of == *p.delays => Arc::clone(delays),
+                    _ => Arc::new(p.delays.map(&map_delay)),
+                };
+                last_delays = Some((Arc::clone(&p.delays), Arc::clone(&delays)));
                 rts.push(PathRt {
-                    delays: p.delays.map(&map_delay),
+                    delays,
                     srcs,
-                    cond: p.cond.clone().map(path_enable_expr),
+                    cond: p.cond.clone().map(|c| PathCond {
+                        source: Some(c),
+                        terms: Default::default(),
+                        enable: Default::default(),
+                    }),
                     cond_text: p.cond_text.clone(),
                     edge: p.edge.clone(),
                     ifnone: p.ifnone,
@@ -409,6 +524,7 @@ impl Simulator {
                         .pulse_limits
                         .filter(|_| use_limits)
                         .map(|l| l.map(&map_delay)),
+                    pulse_percent: None,
                     pulse_style: p.pulse_style,
                 });
             }
@@ -432,7 +548,7 @@ impl Simulator {
         mut sdf: crate::compiler::sdf::SdfFile,
         select: crate::compiler::sdf::DelaySelect,
         scope: Option<&str>,
-    ) -> crate::compiler::sdf::SdfAnnotation {
+    ) -> crate::compiler::sdf::ResolvedSdf {
         let base = scope
             .map(|s| self.instance_relative_scope(s))
             .unwrap_or_else(|| {
@@ -529,115 +645,202 @@ impl Simulator {
                 sdf_examples(&missed)
             );
         }
-        crate::compiler::sdf::annotate_sdf(&sdf, self.tick_s, select)
+        crate::compiler::sdf::ResolvedSdf::new(sdf, self.tick_s, select)
     }
 
     /// Apply annotations to individual specify arcs. A missing selected value
     /// leaves that transition alone. Increment entries add to the current path
     /// delay so successive annotation calls compose in file order.
     pub(super) fn apply_sdf_path_delays(&mut self) {
-        let Some(ann) = &self.sdf_annotation else {
+        // Put back below: the timing checks take their limits from it too.
+        let Some(ann) = self.sdf_annotation.take() else {
             return;
         };
-        let mut matched = 0;
+        // The annotated names, as signal id and one more than the bit.
+        let mut matched: HashSet<(usize, usize)> = HashSet::default();
+        let mut matched_loads: HashSet<(usize, usize)> = HashSet::default();
         let mut unmatched = 0;
         let mut missed: Vec<String> = Vec::new();
-        for (name, arcs) in &ann.pin_delays {
-            let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
-                unmatched += arcs.len();
-                keep_sdf_example(&mut missed, name.clone());
-                continue;
+        let missed_name = |missed: &mut Vec<String>, name: &str| {
+            if !missed.iter().any(|m| m == name) {
+                keep_sdf_example(missed, name.to_string());
+            }
+        };
+        let full_name = |scope: &str, terminal: &str| {
+            if scope.is_empty() {
+                terminal.to_owned()
+            } else {
+                format!("{scope}.{terminal}")
+            }
+        };
+        // Annotated paths often get equal delays; they share them.
+        let mut delay_sets: HashMap<[u64; 12], Arc<[u64; 12]>> = HashMap::default();
+        for cell in &ann.cells {
+            let same_output = |a: &SdfDelay, b: &SdfDelay| {
+                matches!(
+                    (a, b),
+                    (SdfDelay::IoPath { output: a, .. }, SdfDelay::IoPath { output: b, .. })
+                        if a == b
+                )
             };
-            let id = self
-                .module_paths
-                .as_ref()
-                .map_or(id, |mp| mp.delayed_signal(id));
-            if let Some(mp) = &mut self.module_paths
-                && let Some(table) = mp.table_of(id)
-            {
+            for arcs in cell.delays.chunk_by(same_output) {
+                let SdfDelay::IoPath { output, .. } = &arcs[0] else {
+                    continue;
+                };
+                let name = full_name(&cell.instance, output);
+                let Some(&named) = self.signal_name_to_id.get(name.as_str()) else {
+                    unmatched += arcs.len();
+                    missed_name(&mut missed, &name);
+                    continue;
+                };
+                matched.insert((named, 0));
+                let id = self
+                    .module_paths
+                    .as_ref()
+                    .map_or(named, |mp| mp.delayed_signal(named));
+                let mut paths = self
+                    .module_paths
+                    .as_mut()
+                    .and_then(|mp| mp.table_of(id).map(|table| (mp, table)));
                 for arc in arcs {
+                    let SdfDelay::IoPath {
+                        input,
+                        values,
+                        increment,
+                        ifnone,
+                        ..
+                    } = arc
+                    else {
+                        continue;
+                    };
+                    let values: Vec<_> = values.iter().map(|t| ann.ticks(t)).collect();
+                    let Some((mp, table)) = &mut paths else {
+                        // Xezim also accepts annotations on designs with no specify
+                        // paths. Retain that destination-level compatibility path.
+                        self.sdf_delays[id] =
+                            annotate_path_delays([self.sdf_delays[id]; 12], &values, *increment)
+                                .into_iter()
+                                .max()
+                                .unwrap_or(0);
+                        continue;
+                    };
                     // §32.4.1: a DEVICE delay names no input, and delays every
                     // path into the output.
-                    let any_src = arc.input.port.is_empty();
-                    let src = self.signal_name_to_id.get(arc.input.port.as_str()).copied();
+                    let any_src = input.port.is_empty();
+                    let port = if any_src {
+                        String::new()
+                    } else {
+                        full_name(&cell.instance, &input.port)
+                    };
+                    let src = self.signal_name_to_id.get(port.as_str()).copied();
+                    let cond = input.cond.as_deref().map(normalize_sdf_condition);
                     let mut hit = false;
-                    for path in &mut mp.tables[table] {
+                    for path in &mut mp.tables[*table] {
                         if !any_src
                             && src.is_none_or(|src| {
                                 !path.srcs.iter().any(|&i| mp.srcs[i as usize].sig == src)
                             })
-                            || arc
-                            .input
-                            .edge
-                            .as_deref()
-                            .is_some_and(|e| path.edge.as_deref() != Some(e))
-                            || path.ifnone != arc.ifnone
-                            || arc.input.cond.as_ref().is_some_and(|c| {
-                                path.cond_text.as_ref().is_none_or(|p| {
-                                    normalize_sdf_condition(c) != normalize_sdf_condition(p)
-                                })
+                            || input
+                                .edge
+                                .as_deref()
+                                .is_some_and(|e| path.edge.as_deref() != Some(e))
+                            || path.ifnone != *ifnone
+                            || cond.as_ref().is_some_and(|c| {
+                                path.cond_text
+                                    .as_ref()
+                                    .is_none_or(|p| *c != normalize_sdf_condition(p))
                             })
                         {
                             continue;
                         }
                         hit = true;
-                        path.delays = annotate_path_delays(path.delays, arc);
+                        let delays = annotate_path_delays(*path.delays, &values, *increment);
+                        path.delays = Arc::clone(
+                            delay_sets
+                                .entry(delays)
+                                .or_insert_with(|| Arc::new(delays)),
+                        );
                     }
                     if !hit {
                         unmatched += 1;
-                        keep_sdf_example(&mut missed, format!("{} -> {}", arc.input.port, name));
+                        keep_sdf_example(&mut missed, format!("{port} -> {name}"));
                     }
                 }
-                self.sdf_delays[id] = mp.tables[table]
-                    .iter()
-                    .flat_map(|p| p.delays)
-                    .max()
-                    .unwrap_or(0);
-            } else {
-                // Xezim also accepts annotations on designs with no specify
-                // paths. Retain that destination-level compatibility path.
-                for arc in arcs {
-                    self.sdf_delays[id] = annotate_path_delays([self.sdf_delays[id]; 12], arc)
-                        .into_iter()
+                if let Some((mp, table)) = paths {
+                    self.sdf_delays[id] = mp.tables[table]
+                        .iter()
+                        .flat_map(|p| *p.delays)
                         .max()
                         .unwrap_or(0);
                 }
             }
-            matched += 1;
         }
-        for (name, arcs) in &ann.interconnect_delays {
-            let Some((id, bit)) = self.sdf_interconnect_terminal(name) else {
-                unmatched += arcs.len();
-                keep_sdf_example(&mut missed, name.clone());
-                continue;
-            };
-            let mut hit = false;
-            for arc in arcs {
+        drop(delay_sets);
+        // After the paths: an interconnect delay adds to the delay of its load.
+        for cell in &ann.cells {
+            for delay in &cell.delays {
+                let SdfDelay::Interconnect {
+                    source,
+                    dest,
+                    values,
+                    increment,
+                } = delay
+                else {
+                    continue;
+                };
+                let name = full_name(&cell.instance, dest);
+                let Some((id, bit)) = self.sdf_interconnect_terminal(&name) else {
+                    unmatched += 1;
+                    missed_name(&mut missed, &name);
+                    continue;
+                };
                 // §32.4.4: PORT and NETDELAY name no source; the delay is from
                 // every source on the net.
-                if !arc.input.port.is_empty()
-                    && self.sdf_interconnect_terminal(&arc.input.port)
+                if !source.is_empty() {
+                    let source = full_name(&cell.instance, source);
+                    if self
+                        .sdf_interconnect_terminal(&source)
                         .is_none_or(|(src, _)| src == id)
-                {
-                    unmatched += 1;
-                    keep_sdf_example(&mut missed, format!("{} -> {}", arc.input.port, name));
-                    continue;
+                    {
+                        unmatched += 1;
+                        keep_sdf_example(&mut missed, format!("{source} -> {name}"));
+                        continue;
+                    }
                 }
-                hit = true;
+                let values: Vec<_> = values.iter().map(|t| ann.ticks(t)).collect();
+                // §32.4.4: preserve both edge delays across INCREMENT annotations.
+                let rise = self.interconnect_rise(id, self.sdf_delays[id]);
+                let mut current = [rise; 12];
+                current[1] = self.gate_fall_delay_by_id.get(&id).copied().unwrap_or(rise);
                 if let Some(bit) = bit {
                     let bits = self.sdf_interconnect_bits.entry(id).or_default();
-                    let delay = Arc::make_mut(bits)
-                        .entry(bit)
-                        .or_insert([self.sdf_delays[id]; 12]);
-                    *delay = annotate_path_delays(*delay, arc);
+                    let delay = Arc::make_mut(bits).entry(bit).or_insert(current);
+                    *delay = annotate_path_delays(*delay, &values, *increment);
                 } else {
-                    let delays = annotate_path_delays([self.sdf_delays[id]; 12], arc);
+                    let delays = annotate_path_delays(current, &values, *increment);
                     self.sdf_delays[id] = delays.into_iter().max().unwrap_or(0);
+                    if delays[0] != self.sdf_delays[id] {
+                        self.sdf_interconnect_rise.insert(id, delays[0]);
+                    } else {
+                        self.sdf_interconnect_rise.remove(&id);
+                    }
                     self.gate_fall_delay_by_id.insert(id, delays[1]);
                 }
+                matched_loads.insert((id, bit.map_or(0, |b| b + 1)));
             }
-            matched += usize::from(hit);
         }
+        let (pulsed, missed_pulse) = self.apply_sdf_pulse_limits(&ann.pulse_limits());
+        unmatched += missed_pulse.len();
+        for m in missed_pulse {
+            keep_sdf_example(&mut missed, m);
+        }
+        let matched = matched.len() + matched_loads.len() + pulsed;
+        let no_checks = !ann
+            .cells
+            .iter()
+            .flat_map(|c| &c.delays)
+            .any(|d| matches!(d, SdfDelay::TimingCheck { .. }));
+        self.sdf_annotation = Some(ann);
         eprintln!("[SDF] annotated {matched} signals with delays");
         if unmatched != 0 {
             eprintln!(
@@ -649,11 +852,80 @@ impl Simulator {
         // its specify value. Say so plainly, as the run otherwise looks like
         // an annotated one. A file of TIMINGCHECK entries alone carries no
         // delays to apply.
-        if matched == 0 && (unmatched != 0 || ann.timing_limits.is_empty()) {
+        if matched == 0 && (unmatched != 0 || no_checks) {
             eprintln!(
                 "Warning: SDF annotation applied no delays: no delay entry matched the design. Check the annotation scope, and that the SDF instance and signal names and its DIVIDER match the netlist"
             );
         }
+    }
+
+    /// §30.7.3: PATHPULSE and PATHPULSEPERCENT set the reject and error
+    /// limits of the matching paths, over their `PATHPULSE$` values and the
+    /// pulse options, and turn the pulse model on for those outputs. Returns
+    /// the outputs annotated and the entries that matched no path.
+    fn apply_sdf_pulse_limits(
+        &mut self,
+        entries: &[crate::compiler::sdf::SdfPulseLimit],
+    ) -> (usize, Vec<String>) {
+        let mut missed = Vec::new();
+        let mut outputs: HashSet<usize> = HashSet::default();
+        let Some(mp) = self.module_paths.as_deref_mut() else {
+            missed.extend(entries.iter().map(|e| format!("PATHPULSE {}", e.instance)));
+            return (0, missed);
+        };
+        for e in entries {
+            let mut hit = false;
+            let prefix = if e.instance.is_empty() { String::new() } else { format!("{}.", e.instance) };
+            let src = self.signal_name_to_id.get(e.input.as_str()).copied();
+            // The cell's own names: a path output may be known by the name
+            // of the net it drives above.
+            let cell: HashSet<usize> = if e.output.is_empty() {
+                self.signal_name_to_id
+                    .iter()
+                    .filter(|(n, _)| {
+                        n.strip_prefix(prefix.as_str()).is_some_and(|rest| !rest.contains('.'))
+                    })
+                    .map(|(_, &id)| id)
+                    .collect()
+            } else {
+                self.signal_name_to_id.get(e.output.as_str()).copied().into_iter().collect()
+            };
+            for (&id, &table) in &mp.dst {
+                if !cell.contains(&id) {
+                    continue;
+                }
+                for path in &mut mp.tables[table] {
+                    if !e.input.is_empty()
+                        && src.is_none_or(|s| !path.srcs.iter().any(|&i| mp.srcs[i as usize].sig == s))
+                    {
+                        continue;
+                    }
+                    hit = true;
+                    if e.percent {
+                        let old = path.pulse_percent.unwrap_or([100.0; 2]);
+                        path.pulse_percent = Some([0, 1].map(|k| e.limits[k].unwrap_or(old[k])));
+                    } else {
+                        let own = path.pulse_limits.unwrap_or([u64::MAX; 2]);
+                        path.pulse_limits = Some([0, 1].map(|k| {
+                            e.limits[k].map_or(own[k], |v| v.max(0.0) as u64)
+                        }));
+                        path.pulse_percent = None;
+                    }
+                    outputs.insert(id);
+                }
+            }
+            if !hit {
+                missed.push(format!("PATHPULSE {} -> {}", e.input, e.output));
+            }
+        }
+        if !outputs.is_empty() {
+            mp.pulsed.resize(mp.tables.len(), false);
+            for id in &outputs {
+                let table = mp.dst[id];
+                mp.pulsed[table] = true;
+            }
+        }
+        (outputs.len(), missed)
     }
 
     /// A selected SDF terminal identifies a storage bit of the vector
@@ -691,6 +963,10 @@ impl Simulator {
             })
     }
 
+    pub(super) fn interconnect_rise(&self, id: usize, fallback: u64) -> u64 {
+        self.sdf_interconnect_rise.get(&id).copied().unwrap_or(fallback)
+    }
+
     pub(super) fn has_sdf_interconnect_bits(&self, id: usize) -> bool {
         !self.sdf_interconnect_bits.is_empty() && self.sdf_interconnect_bits.contains_key(&id)
     }
@@ -698,7 +974,7 @@ impl Simulator {
     /// Keep the per-bit transition delay and the pending pulse state independent
     /// for each bit. The same scheduler handles transitions of a specify path.
     pub(super) fn schedule_sdf_interconnect_bits(&mut self, id: usize, value: Value) {
-        let rise = self.sdf_delays[id];
+        let rise = self.interconnect_rise(id, self.sdf_delays[id]);
         let fall = self.gate_fall_delay_by_id.get(&id).copied().unwrap_or(rise);
         let delays = self.sdf_interconnect_bits[&id].clone();
         self.schedule_transition_bits(id, value, |bit, transition| {
@@ -747,23 +1023,116 @@ impl Simulator {
             .max()
     }
 
+    fn path_cond_terms(&self, cond: &PathCond) -> Option<Box<[CondTerm]>> {
+        match (&cond.source, cond.enable.get().map(|e| &e.kind)) {
+            (Some(source), _) => self.cond_terms(&source.flat()),
+            // `path_enable_expr` of the condition, restored.
+            (None, Some(ExprKind::Binary { left, .. })) => self.cond_terms(left),
+            _ => None,
+        }
+    }
+
+    /// `e` as terms, when it is an `&&` of one-bit signals, `!signal`, and
+    /// signals compared with `1'b0` or `1'b1`. It is a known 0, which disables
+    /// a module path (§30.4.4.1), exactly when an operand is, and a known 1,
+    /// which enables a timing check (§31.7), exactly when all are.
+    pub(super) fn cond_terms(&self, e: &Expression) -> Option<Box<[CondTerm]>> {
+        let mut terms = Vec::new();
+        self.add_cond_terms(e, &mut terms)?;
+        Some(terms.into())
+    }
+
+    fn add_cond_terms(&self, e: &Expression, terms: &mut Vec<CondTerm>) -> Option<()> {
+        const ZERO: u8 = 1 << 0;
+        const ONE: u8 = 1 << 1;
+        const UNKNOWN: u8 = 1 << 2 | 1 << 3;
+        let bit_signal = |e: &Expression| {
+            let ExprKind::Ident(name) = &e.kind else {
+                return None;
+            };
+            if name.path.iter().any(|part| !part.selects.is_empty()) {
+                return None;
+            }
+            let sig = self.resolve_ident_id(name, None)?;
+            let one_bit = self.signal_widths[sig] == 1
+                && self.signal_table[sig].width == 1
+                && !self.signal_real[sig];
+            one_bit.then_some(sig as u32)
+        };
+        // An unsigned literal, so the comparison is unsigned as well.
+        let bit_literal = |e: &Expression| match &e.kind {
+            ExprKind::Number(n) => match &**n {
+                NumberLiteral::Integer {
+                    size: Some(1),
+                    signed: false,
+                    value,
+                    ..
+                } => match value.as_str() {
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let e = super::timing_checks::strip_parens(e);
+        let (sig, off) = match &e.kind {
+            ExprKind::Binary { op, left, right } => {
+                if matches!(op, BinaryOp::LogAnd) {
+                    self.add_cond_terms(left, terms)?;
+                    return self.add_cond_terms(right, terms);
+                }
+                let left = super::timing_checks::strip_parens(left);
+                let right = super::timing_checks::strip_parens(right);
+                let (sig, one) = match bit_literal(right) {
+                    Some(one) => (bit_signal(left)?, one),
+                    None => (bit_signal(right)?, bit_literal(left)?),
+                };
+                let other = if one { ZERO } else { ONE };
+                match op {
+                    BinaryOp::Eq => (sig, other),
+                    BinaryOp::CaseEq => (sig, other | UNKNOWN),
+                    _ => return None,
+                }
+            }
+            ExprKind::Unary { op, operand } if matches!(op, UnaryOp::LogNot) => {
+                (bit_signal(super::timing_checks::strip_parens(operand))?, ONE)
+            }
+            ExprKind::Ident(_) => (bit_signal(e)?, ZERO),
+            _ => return None,
+        };
+        terms.push(CondTerm { sig, off });
+        Some(())
+    }
+
     /// The paths of table `k` that apply to the next change of its net:
-    /// enabled, and with the latest input change; `None` when there is none.
-    fn active_module_paths(&mut self, k: usize) -> Option<Vec<usize>> {
+    /// enabled, and with the latest input change, with the time of that
+    /// change; `None` when there is none.
+    fn active_module_paths(&mut self, k: usize) -> Option<(Vec<usize>, u64)> {
         let mp = self.module_paths.as_ref()?;
         let cond_true = mp.cond_true;
-        let conds: Vec<(Option<Arc<Expression>>, bool)> = mp.tables[k]
-            .iter()
-            .map(|p| (p.cond.clone(), p.ifnone))
-            .collect();
-        let n = conds.len();
+        let n = mp.tables[k].len();
         let mut enabled = vec![false; n];
-        for (i, (cond, ifnone)) in conds.into_iter().enumerate() {
-            enabled[i] = match cond {
-                _ if ifnone => false,
-                c @ Some(_) => cond_true(self, &c),
+        // The conditions to evaluate as expressions.
+        let mut exprs: Vec<(usize, Arc<Expression>)> = Vec::new();
+        for (i, path) in mp.tables[k].iter().enumerate() {
+            enabled[i] = match &path.cond {
+                _ if path.ifnone => false,
                 None => true,
+                Some(cond) => match cond.terms.get_or_init(|| self.path_cond_terms(cond)) {
+                    Some(terms) => !terms
+                        .iter()
+                        .any(|t| t.is_false(&self.signal_table[t.sig as usize])),
+                    None => {
+                        exprs.push((i, cond.enable()));
+                        false
+                    }
+                },
             };
+        }
+        for (i, expr) in exprs {
+            enabled[i] = cond_true(self, &Some(expr));
         }
         let mp = self.module_paths.as_ref()?;
         let paths = &mp.tables[k];
@@ -784,21 +1153,26 @@ impl Simulator {
             })
             .collect();
         let latest = times.iter().copied().flatten().max()?;
-        Some((0..n).filter(|&i| times[i] == Some(latest)).collect())
+        Some(((0..n).filter(|&i| times[i] == Some(latest)).collect(), latest))
     }
 
     /// The per-transition delays that apply to the next change of the net
-    /// with path table `k`; `None` when no path is enabled.
+    /// with path table `k`, from now; `None` when no path is enabled.
+    ///
+    /// §30.6: the path delay counts from the input change, so the
+    /// distributed delays inside the module that the change has already
+    /// taken count towards it, and the larger of the two applies.
     fn module_path_delays(&mut self, k: usize) -> Option<[u64; 12]> {
-        let active = self.active_module_paths(k)?;
+        let (active, input_time) = self.active_module_paths(k)?;
+        let elapsed = self.time.saturating_sub(input_time);
         let paths = &self.module_paths.as_ref()?.tables[k];
         let mut out = [u64::MAX; 12];
         for i in active {
-            for (o, d) in out.iter_mut().zip(paths[i].delays) {
+            for (o, d) in out.iter_mut().zip(*paths[i].delays) {
                 *o = (*o).min(d);
             }
         }
-        Some(out)
+        Some(out.map(|d| d.saturating_sub(elapsed)))
     }
 
     /// Schedule `val` onto the path-delayed net `id` (path table `k`): each
@@ -855,7 +1229,8 @@ impl Simulator {
         if (0..width).all(|b| last.get_bit_code(b) == val.get_bit_code(b)) {
             return;
         }
-        let active = self.active_module_paths(k);
+        let (active, input_time) = self.active_module_paths(k).unwrap_or((Vec::new(), self.time));
+        let elapsed = self.time.saturating_sub(input_time);
         // (when, bit, level) of every pending change of the net.
         let mut changes: Vec<(u64, usize, u8)> = Vec::new();
         for b in 0..width {
@@ -871,12 +1246,14 @@ impl Simulator {
             let from = edges.last().map_or(level, |e| e.1);
             if let Some(t) = xezim_core::elaborate::path_transition_index(from, to) {
                 // The shortest delay of the paths that apply; none: no delay.
-                let rule = active
+                let mut rule = active
                     .iter()
-                    .flatten()
                     .filter_map(|&i| Some(self.module_paths.as_ref()?.tables[k][i].pulse_rule(t)))
                     .min_by_key(|r| r.delay)
                     .unwrap_or_default();
+                // §30.6: count time spent inside the module once. Keep the
+                // pulse limits based on the full path delay (§30.7.3).
+                rule.delay = rule.delay.saturating_sub(elapsed);
                 add_path_edge(&mut edges, level, to, self.time, rule);
             }
             changes.extend(edges.into_iter().map(|(t, to)| (t, b, to)));

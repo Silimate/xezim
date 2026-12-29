@@ -3,6 +3,18 @@
 use super::*;
 use crate::ast::Span;
 
+/// What one `triggered` / `matched` application tracks
+/// (`Simulator::seq_endpoint_spec`).
+pub(super) struct SeqEndpointSpec {
+    pub(super) key: String,
+    pub(super) events: Vec<EventExpr>,
+    pub(super) body: Expression,
+    /// The actuals a match's values flow out into, with their types;
+    /// they take the end-point site's first local-variable slots.
+    pub(super) flow: Vec<(String, (u32, bool))>,
+    pub(super) scope: String,
+}
+
 thread_local! {
     /// §16.13.6: the sequences whose end-point sites are being registered
     /// (`ensure_seq_endpoint`), so a cycle of method reads ends.
@@ -470,101 +482,360 @@ impl Simulator {
         }
     }
 
-    /// §16.13.6: the `property_decls` key of the named sequence `head` names
-    /// in `head.triggered` / `head.matched`, when its end points can be
-    /// tracked: a sequence without formal arguments and with its own clock.
-    /// Any other (one with arguments, an unclocked one) is left as before.
-    pub(super) fn seq_endpoint_key(&self, head: &Expression) -> Option<String> {
+    /// §16.9.11 / §16.13.5 / §16.13.6: what a `head.triggered` /
+    /// `head.matched` application tracks: the instance body to run as a
+    /// hidden cover-sequence site, the clock it runs on (its own, or the
+    /// one inferred from the context where the method appears), and the
+    /// actual arguments a match's local values flow out into (§16.10),
+    /// each with the width and signedness of the receiving variable.
+    /// `None` when `head` names no sequence: a struct or class member, an
+    /// event, a plain signal.
+    pub(super) fn seq_endpoint_spec(
+        &self,
+        head: &Expression,
+        context: Option<&[EventExpr]>,
+        flow_types: &HashMap<String, (u32, bool)>,
+    ) -> Option<SeqEndpointSpec> {
         let mut e = head;
         while let ExprKind::Paren(inner) = &e.kind {
             e = inner;
         }
-        let ExprKind::Ident(h) = &e.kind else {
-            return None;
+        // The declaration key a reference names, including an inlined
+        // instance's path key (`dut.s`).
+        let decl_key = |x: &Expression| -> Option<String> {
+            if let Some(k) = self.sva_named_key(x)
+                && self.module.property_decls.contains_key(k.as_str())
+            {
+                return Some(k);
+            }
+            let ExprKind::Ident(h) = &x.kind else {
+                return None;
+            };
+            if h.root.is_some() || h.path.iter().any(|s| !s.selects.is_empty()) {
+                return None;
+            }
+            let joined = h
+                .path
+                .iter()
+                .map(|s| s.name.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            self.module
+                .property_decls
+                .contains_key(joined.as_str())
+                .then_some(joined)
         };
-        if h.root.is_some() || h.path.iter().any(|s| !s.selects.is_empty()) {
+        let mut flow: Vec<(String, (u32, bool))> = Vec::new();
+        let mut named_key: Option<String> = None;
+        let body = match &e.kind {
+            // `s.triggered`: a named sequence read without arguments takes
+            // every default actual argument (§16.8).
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
+                let key = decl_key(e)?;
+                let params: &[String] = self
+                    .module
+                    .property_params
+                    .get(key.as_str())
+                    .map_or(&[], |v| v.as_ref());
+                if !params.is_empty() {
+                    // Every formal needs a default, or the instance is
+                    // not legal and there is nothing to track.
+                    let defaults = self.module.property_param_defaults.get(key.as_str())?;
+                    if params
+                        .iter()
+                        .zip(defaults.iter())
+                        .any(|(_, d)| d.is_none())
+                    {
+                        return None;
+                    }
+                }
+                named_key = Some(key.clone());
+                self.sva_body_with_defaults(&key)?
+            }
+            // `s(actuals).triggered` (§16.9.11): the declaration body with
+            // the actuals substituted, as a plain instance expands.
+            ExprKind::Call(bx_call) => {
+                let (func, args) = (&bx_call.func, &bx_call.args);
+                let key = decl_key(func)?;
+                let decl = self.module.property_decls.get(key.as_str())?.clone();
+                let map = self.sva_bind_actuals(&key, args);
+                // §16.10: a local variable passed as an entire actual
+                // argument flows out of the application when the formal
+                // it binds is assigned in the sequence and the
+                // application is a maximal boolean expression (the
+                // caller decides maximality; the values are recorded
+                // either way). A module variable passed the same way
+                // receives the value when the reading thread passes.
+                let assigned = self.seq_assigned_formals(&key, 0, &mut Vec::new());
+                let formals: &[String] = self
+                    .module
+                    .property_params
+                    .get(key.as_str())
+                    .map_or(&[], |v| v.as_ref());
+                for formal in formals.iter().filter(|f| assigned.contains(*f)) {
+                    let Some(actual) = map.get(formal) else {
+                        continue;
+                    };
+                    let mut a = actual;
+                    while let ExprKind::Paren(inner) = &a.kind {
+                        a = inner;
+                    }
+                    let ExprKind::Ident(h) = &a.kind else {
+                        continue;
+                    };
+                    if h.root.is_some()
+                        || h.path.len() != 1
+                        || !h.path[0].selects.is_empty()
+                    {
+                        continue;
+                    }
+                    let name = h.path[0].name.name.clone();
+                    if flow.iter().any(|(n, _)| *n == name) {
+                        continue;
+                    }
+                    let ty = flow_types
+                        .get(name.as_str())
+                        .copied()
+                        .unwrap_or((64, false));
+                    flow.push((name, ty));
+                }
+                super::elaborate::rewrite_expr(
+                    &decl,
+                    "",
+                    &map,
+                    &std::collections::HashSet::new(),
+                    &HashMap::default(),
+                )
+            }
+            // A formal argument of type sequence, or an untyped formal,
+            // after substitution: the actual sequence expression itself
+            // (§16.9.11). A plain boolean actual arrives as an identifier
+            // and is not told apart from a variable here.
+            ExprKind::SvaClocked(_)
+            | ExprKind::Binary { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::SystemCall(_) => e.clone(),
+            _ => return None,
+        };
+        // The ending clock: the sequence's own when it has one, else the
+        // clock of the context where the method appears (§16.13.6: the
+        // sequence shall either be clocked or infer the clock from the
+        // context; `$inferred_clock` binds to that same clock).
+        let own_clock = match &body.kind {
+            ExprKind::SvaClocked(bx_sva_clocked) => Some((
+                bx_sva_clocked.events.clone(),
+                (*bx_sva_clocked.body).clone(),
+            )),
+            _ => None,
+        };
+        let (events, body) = match own_clock {
+            Some((mut events, inner)) => {
+                if events.iter().any(Self::sva_is_inferred_clock) {
+                    let inferred = context.and_then(|c| c.first());
+                    self.sva_resolve_inferred_events(&mut events, inferred, body.span);
+                    if events.iter().any(Self::sva_is_inferred_clock) {
+                        return None;
+                    }
+                }
+                (events, inner)
+            }
+            None => (context?.to_vec(), body),
+        };
+        if events.is_empty() {
             return None;
         }
-        let decls = &self.module.property_decls;
-        let key = self
-            .sva_named_key(e)
-            .filter(|k| decls.contains_key(k.as_str()))
-            .or_else(|| {
-                // A sequence of an inlined instance is keyed by its path.
-                let joined = h
-                    .path
-                    .iter()
-                    .map(|s| s.name.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                decls.contains_key(joined.as_str()).then_some(joined)
-            })?;
-        if self
+        // A clocked named sequence read without arguments keeps its
+        // declaration key, so the standalone-sequence monitor
+        // (`register_sequence_monitors`) and the end-point site are one.
+        let scope = self.active_instance_scope();
+        let key = match named_key {
+            Some(k)
+                if flow.is_empty()
+                    && matches!(
+                        self.module.property_decls.get(k.as_str()).map(|b| &b.kind),
+                        Some(ExprKind::SvaClocked(_))
+                    ) =>
+            {
+                k
+            }
+            _ => {
+                let mut ev_key = String::new();
+                for ev in &events {
+                    ev_key.push_str(&Self::sva_event_key(ev));
+                    ev_key.push(';');
+                }
+                format!(
+                    "{scope}|{ev_key}|{}",
+                    Self::seq_endpoint_body_key(&body)
+                )
+            }
+        };
+        Some(SeqEndpointSpec {
+            key,
+            events,
+            body,
+            flow,
+            scope,
+        })
+    }
+
+    /// A span-free structural key for an instance body, so two readings
+    /// of the same instance share one end-point site and two instances
+    /// with different actuals do not.
+    fn seq_endpoint_body_key(body: &Expression) -> String {
+        let dbg = format!("{body:?}");
+        let mut out = String::with_capacity(dbg.len());
+        let mut rest = dbg.as_str();
+        // Drop `start: N` / `end: N` span fields; literal values stay.
+        loop {
+            let cut = ["start: ", "end: "]
+                .iter()
+                .filter_map(|pat| rest.find(pat).map(|i| (i, pat.len())))
+                .min_by_key(|(i, _)| *i);
+            let Some((i, len)) = cut else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..i]);
+            let after = &rest[i + len..];
+            let digits = after
+                .char_indices()
+                .find(|(_, c)| !c.is_ascii_digit())
+                .map_or(after.len(), |(j, _)| j);
+            rest = &after[digits..];
+        }
+        out
+    }
+
+    /// §16.10: the formal arguments of the named sequence `key` that a
+    /// match assigns: a match-item lvalue or increment (§16.10), an
+    /// actual argument of a nested instance whose formal is assigned,
+    /// or an actual of a nested `triggered` / `matched` application.
+    fn seq_assigned_formals(
+        &self,
+        key: &str,
+        depth: u32,
+        seen: &mut Vec<String>,
+    ) -> HashSet<String> {
+        use crate::ast::expr::{BinaryOp, UnaryOp};
+        let mut out: HashSet<String> = HashSet::default();
+        if depth > 8 || seen.iter().any(|k| k == key) {
+            return out;
+        }
+        let Some(decl) = self.module.property_decls.get(key) else {
+            return out;
+        };
+        let formals: &[String] = self
             .module
             .property_params
-            .get(key.as_str())
-            .is_some_and(|p| !p.is_empty())
-        {
-            return None;
+            .get(key)
+            .map_or(&[], |v| v.as_ref());
+        if formals.is_empty() {
+            return out;
         }
-        let body = decls.get(key.as_str())?;
-        matches!(body.kind, ExprKind::SvaClocked(_)).then_some(key)
-    }
-
-    /// §16.13.6: the tracked sequences whose `triggered` or `matched` method
-    /// `e` reads, clocked sub-bodies included.
-    pub(super) fn seq_method_refs(&self, e: &Expression, out: &mut Vec<String>) {
-        Self::walk_operands(e, &mut |x| match &x.kind {
-            ExprKind::Ident(h)
-                if h.path.len() >= 2
-                    && h.path.last().is_some_and(|s| {
-                        s.selects.is_empty()
-                            && matches!(s.name.name.as_str(), "triggered" | "matched")
-                    }) =>
+        let is_formal = |e: &Expression| -> Option<String> {
+            let mut e = e;
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            let ExprKind::Ident(h) = &e.kind else {
+                return None;
+            };
+            if h.path.len() != 1 || !h.path[0].selects.is_empty() {
+                return None;
+            }
+            let n = &h.path[0].name.name;
+            formals.contains(n).then(|| n.clone())
+        };
+        seen.push(key.to_string());
+        Self::walk_operands(decl, &mut |x| match &x.kind {
+            // `(seq, lv = e, lv++)`: the match items after the sequence.
+            ExprKind::SystemCall(bx_system_call)
+                if bx_system_call.name == "$sva_match" =>
             {
-                let head = Expression::new(ExprKind::Ident(Box::new(hier_prefix(h))), x.span);
-                if let Some(k) = self.seq_endpoint_key(&head) {
-                    out.push(k);
+                for item in bx_system_call.args.iter().skip(1) {
+                    match &item.kind {
+                        ExprKind::AssignExpr { lvalue, .. }
+                        | ExprKind::Binary {
+                            op: BinaryOp::Assign,
+                            left: lvalue,
+                            ..
+                        } => {
+                            if let Some(f) = is_formal(lvalue) {
+                                out.insert(f);
+                            }
+                        }
+                        ExprKind::Unary { op, operand }
+                            if matches!(
+                                op,
+                                UnaryOp::PostIncr
+                                    | UnaryOp::PreIncr
+                                    | UnaryOp::PostDecr
+                                    | UnaryOp::PreDecr
+                            ) =>
+                        {
+                            if let Some(f) = is_formal(operand) {
+                                out.insert(f);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
-            ExprKind::MemberAccess(bx_member_access4)
-                if matches!(bx_member_access4.member.name.as_str(), "triggered" | "matched") =>
-            {let (expr, _member) = (&bx_member_access4.expr, &bx_member_access4.member);
-                if let Some(k) = self.seq_endpoint_key(expr) {
-                    out.push(k);
+            // `inner(lv)` / `inner(lv).triggered`: `lv` is assigned when
+            // the formal it binds in `inner` is.
+            ExprKind::Call(bx_call) => {
+                let (func, args) = (&bx_call.func, &bx_call.args);
+                let Some(inner_key) = self
+                    .sva_named_key(func)
+                    .filter(|k| self.module.property_decls.contains_key(k.as_str()))
+                else {
+                    return;
+                };
+                let inner_assigned =
+                    self.seq_assigned_formals(&inner_key, depth + 1, seen);
+                if inner_assigned.is_empty() {
+                    return;
+                }
+                let map = self.sva_bind_actuals(&inner_key, args);
+                for formal in &inner_assigned {
+                    if let Some(actual) = map.get(formal)
+                        && let Some(f) = is_formal(actual)
+                    {
+                        out.insert(f);
+                    }
                 }
             }
-            ExprKind::SvaClocked(bx_sva_clocked5) => { let body = &bx_sva_clocked5.body; self.seq_method_refs(body, out) },
-            ExprKind::NamedArg(bx_named_arg1) if bx_named_arg1.expr.is_some() => { let Some(a) = bx_named_arg1.expr.as_ref() else { unreachable!() }; self.seq_method_refs(a, out) },
             _ => {}
         });
+        seen.pop();
+        out
     }
 
-    /// §16.13.6: the hidden site that tracks the end points of the named
-    /// sequence `key` on the sequence's own clock, registered on first use.
-    /// It runs every attempt of the sequence like `cover sequence` (§16.14.3)
-    /// and reports nothing: no tally, action block, assertion control
-    /// (§20.12) or VPI callback, and no `default disable iff` (§16.15).
-    pub(super) fn ensure_seq_endpoint(&mut self, key: &str) -> Option<usize> {
+    /// §16.13.6: the hidden site that tracks the end points of one
+    /// sequence instance, registered on first use. It runs every attempt
+    /// of the instance like `cover sequence` (§16.14.3) and reports
+    /// nothing: no tally, action block, assertion control (§20.12) or
+    /// VPI callback, and no `default disable iff` (§16.15).
+    pub(super) fn ensure_seq_endpoint_spec(
+        &mut self,
+        spec: SeqEndpointSpec,
+    ) -> Option<usize> {
         if let Some(i) = self
             .sva_sites
             .iter()
-            .position(|s| s.seq_endpoint.as_ref().is_some_and(|ep| ep.key == key))
+            .position(|s| s.seq_endpoint.as_ref().is_some_and(|ep| ep.key == spec.key))
         {
             return Some(i);
         }
         // A sequence reading its own methods, directly or through another
-        // one, registers once.
-        if SEQ_ENDPOINTS_REGISTERING.with(|r| r.borrow().iter().any(|k| k == key)) {
+        // one, registers once (§16.13.6: no circular dependencies).
+        if SEQ_ENDPOINTS_REGISTERING.with(|r| r.borrow().iter().any(|k| *k == spec.key)) {
             return None;
         }
-        let decl = self.module.property_decls.get(key)?.clone();
-        let ExprKind::SvaClocked(bx_sva_clocked6) = &decl.kind else {
-            return None;
-        };let (events, body) = (&bx_sva_clocked6.events, &bx_sva_clocked6.body);
         let stmt = crate::ast::stmt::AssertionStatement {
             kind: crate::ast::stmt::AssertionKind::Cover,
-            expr: (**body).clone(),
+            expr: spec.body.clone(),
             action: None,
             else_action: None,
             is_property: true,
@@ -573,21 +844,27 @@ impl Simulator {
             label: None,
             procedural: false,
             inferred_clock: None,
-            span: decl.span,
+            span: spec.body.span,
         };
-        // A sequence lives in a module or interface, never in a class: as at
-        // a tick, register it without the reading process's class context,
-        // in the scope that declares it (its key's instance path), not the
-        // reader's.
-        let decl_scope = key.rsplit_once('.').map_or("", |(p, _)| p).to_string();
+        // A sequence lives in a module or interface, never in a class: as
+        // at a tick, register it without the reading process's class
+        // context. A named sequence's body resolves in the scope that
+        // declares it (its key's instance path); an instance with
+        // actuals, or a substituted formal, in the reader's scope, where
+        // the actuals were written.
+        let decl_scope = if spec.key.contains('|') {
+            spec.scope.clone()
+        } else {
+            spec.key.rsplit_once('.').map_or("", |(p, _)| p).to_string()
+        };
         let saved_this = std::mem::take(&mut self.this_stack);
         let saved_cls = std::mem::take(&mut self.class_context_stack);
         let saved_scope = std::mem::replace(&mut self.current_scope, decl_scope.clone());
         let saved_block = std::mem::replace(&mut self.m_block_scope, decl_scope.clone());
         let saved_m = std::mem::take(&mut self.m_scope_stack);
         let saved_act = self.activation_scope.replace(Some(decl_scope));
-        SEQ_ENDPOINTS_REGISTERING.with(|r| r.borrow_mut().push(key.to_string()));
-        self.register_sva_site(&stmt, events.clone(), (**body).clone(), None);
+        SEQ_ENDPOINTS_REGISTERING.with(|r| r.borrow_mut().push(spec.key.clone()));
+        self.register_sva_site(&stmt, spec.events, spec.body, None, &spec.flow);
         SEQ_ENDPOINTS_REGISTERING.with(|r| r.borrow_mut().pop());
         *self.activation_scope.borrow_mut() = saved_act;
         self.m_scope_stack = saved_m;
@@ -608,31 +885,315 @@ impl Simulator {
         site.quiet_disable = false;
         site.guard_memo = None;
         site.seq_endpoint = Some(Box::new(SeqEndpoint {
-            key: key.to_string(),
+            key: spec.key,
             last_end: None,
+            ends: Vec::new(),
             consumed: Vec::new(),
         }));
         Some(i)
     }
 
-    /// §16.13.6: `head.triggered` / `head.matched` on a tracked named
-    /// sequence (`seq_endpoint_key`); `None` for anything else. The caller
-    /// has checked the head's last name against `seq_endpoint_leaves`.
-    ///
-    /// `triggered` is true in the time step in which a match of the sequence
-    /// ends, from the Observed region (where the match is found) on, so a
-    /// `wait (s.triggered)` resumes then. `matched`, read by a sequence or
-    /// property, holds the end until the reader's first clock tick at or
-    /// after it: true at that tick only (`seq_note_reader_tick`). Elsewhere
-    /// it reads as `triggered`.
-    pub(super) fn seq_method_value(&mut self, head: &Expression, method: &str) -> Option<Value> {
-        let ExprKind::Ident(h) = &head.kind else {
-            return None;
+    /// §16.9.11 / §16.13.5: replace every `head.triggered` /
+    /// `head.matched` in an assertion body with a marker naming the
+    /// hidden end-point site that tracks the instance, registering that
+    /// site first so it ticks before the reader at a shared clock tick.
+    /// The marker's remaining arguments are the actuals the match values
+    /// flow out into (§16.10), still spelled as names for the reader's
+    /// local-variable binding to slot. `context` is the clock flow
+    /// reaches this point on.
+    pub(super) fn sva_transform_seq_methods(
+        &mut self,
+        e: &mut Expression,
+        context: &[EventExpr],
+        seq_reads: &mut Vec<usize>,
+        flow_types: &HashMap<String, (u32, bool)>,
+    ) {
+        // `s.triggered` / `s(actuals).matched`, with or without `()`.
+        let method_of = |x: &Expression| -> Option<(Expression, bool)> {
+            let mut x = x;
+            if let ExprKind::Call(bx_call) = &x.kind
+                && bx_call.args.is_empty()
+            {
+                x = &bx_call.func;
+            }
+            match &x.kind {
+                ExprKind::MemberAccess(bx_member_access)
+                    if matches!(
+                        bx_member_access.member.name.as_str(),
+                        "triggered" | "matched"
+                    ) =>
+                {
+                    Some((
+                        (*bx_member_access.expr).clone(),
+                        bx_member_access.member.name == "matched",
+                    ))
+                }
+                ExprKind::Ident(h)
+                    if h.path.len() >= 2
+                        && h.path.last().is_some_and(|s| {
+                            s.selects.is_empty()
+                                && matches!(s.name.name.as_str(), "triggered" | "matched")
+                        }) =>
+                {
+                    let matched = h.path.last().unwrap().name.name == "matched";
+                    let head = Expression::new(
+                        ExprKind::Ident(Box::new(hier_prefix(h))),
+                        x.span,
+                    );
+                    Some((head, matched))
+                }
+                _ => None,
+            }
         };
+        if let Some((head, matched)) = method_of(e)
+            && let Some(spec) = self.seq_endpoint_spec(&head, Some(context), flow_types)
+        {
+            let flow_names: Vec<String> =
+                spec.flow.iter().map(|(n, _)| n.clone()).collect();
+            if let Some(site) = self.ensure_seq_endpoint_spec(spec) {
+                if !seq_reads.contains(&site) {
+                    seq_reads.push(site);
+                }
+                let span = e.span;
+                let num = |v: usize| {
+                    Expression::new(
+                        ExprKind::Number(Box::new(NumberLiteral::Integer {
+                            size: None,
+                            signed: false,
+                            base: NumberBase::Decimal,
+                            value: v.to_string(),
+                            cached_val: crate::ast::cache::LiteralCache::new(None),
+                        })),
+                        span,
+                    )
+                };
+                let mut args = vec![num(site), num(usize::from(matched))];
+                for name in flow_names {
+                    args.push(Self::hier_ident_expr(
+                        vec![HierPathSegment {
+                            name: crate::ast::Identifier { name, span },
+                            selects: Vec::new(),
+                            scoped: false,
+                        }],
+                        span,
+                    ));
+                }
+                *e = Expression::new(
+                    ExprKind::SystemCall(Box::new(SystemCallData {
+                        name: SEQ_ENDPOINT_MARKER.to_string(),
+                        args,
+                    })),
+                    span,
+                );
+                return;
+            }
+        }
+        match &mut e.kind {
+            ExprKind::SvaClocked(bx_sva_clocked) => {
+                let (events, body) = (&bx_sva_clocked.events, &mut bx_sva_clocked.body);
+                let inner_context;
+                let context = if events.iter().any(Self::sva_is_inferred_clock) {
+                    context
+                } else {
+                    inner_context = events.clone();
+                    &inner_context
+                };
+                self.sva_transform_seq_methods(body, context, seq_reads, flow_types);
+            }
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                self.sva_transform_seq_methods(x, context, seq_reads, flow_types)
+            }
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::AssignExpr {
+                lvalue: left,
+                rvalue: right,
+            }
+            | ExprKind::Range(left, right) => {
+                self.sva_transform_seq_methods(left, context, seq_reads, flow_types);
+                self.sva_transform_seq_methods(right, context, seq_reads, flow_types);
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.sva_transform_seq_methods(condition, context, seq_reads, flow_types);
+                self.sva_transform_seq_methods(then_expr, context, seq_reads, flow_types);
+                self.sva_transform_seq_methods(else_expr, context, seq_reads, flow_types);
+            }
+            ExprKind::Call(bx_call) => {
+                for a in &mut bx_call.args {
+                    self.sva_transform_seq_methods(a, context, seq_reads, flow_types);
+                }
+            }
+            ExprKind::SystemCall(bx_system_call) => {
+                for a in &mut bx_system_call.args {
+                    self.sva_transform_seq_methods(a, context, seq_reads, flow_types);
+                }
+            }
+            ExprKind::MemberAccess(bx_member_access) => {
+                self.sva_transform_seq_methods(
+                    &mut bx_member_access.expr,
+                    context,
+                    seq_reads,
+                    flow_types,
+                );
+            }
+            ExprKind::Concatenation(args) => {
+                for a in args {
+                    self.sva_transform_seq_methods(a, context, seq_reads, flow_types);
+                }
+            }
+            ExprKind::Index { expr, index } => {
+                self.sva_transform_seq_methods(expr, context, seq_reads, flow_types);
+                self.sva_transform_seq_methods(index, context, seq_reads, flow_types);
+            }
+            ExprKind::RangeSelect(bx_range_select) => {
+                self.sva_transform_seq_methods(
+                    &mut bx_range_select.expr,
+                    context,
+                    seq_reads,
+                    flow_types,
+                );
+            }
+            ExprKind::Inside(bx_inside) => {
+                self.sva_transform_seq_methods(
+                    &mut bx_inside.expr,
+                    context,
+                    seq_reads,
+                    flow_types,
+                );
+                for r in &mut bx_inside.ranges {
+                    self.sva_transform_seq_methods(r, context, seq_reads, flow_types);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The declared types of the local variables an assertion body
+    /// declares (§16.10), by name: the width a value flowing out of a
+    /// `triggered` / `matched` application is assigned with.
+    pub(super) fn sva_local_decl_types(
+        &self,
+        e: &Expression,
+        out: &mut HashMap<String, (u32, bool)>,
+    ) {
+        Self::walk_operands(e, &mut |x| {
+            let ExprKind::SystemCall(bx_system_call) = &x.kind else {
+                return;
+            };
+            if bx_system_call.name != "$sva_locals" {
+                return;
+            }
+            for decl in &bx_system_call.args {
+                let ExprKind::SystemCall(bx_decl) = &decl.kind else {
+                    continue;
+                };
+                let d = &bx_decl.args;
+                let (Some(ExprKind::TypeLiteral(dt)), Some(ExprKind::Ident(h))) =
+                    (d.first().map(|x| &x.kind), d.get(1).map(|x| &x.kind))
+                else {
+                    continue;
+                };
+                let Some(seg) = h.path.last() else {
+                    continue;
+                };
+                let w = super::elaborate::resolve_type_width(
+                    dt,
+                    Some(&self.module.parameters),
+                    Some(&self.module.typedefs),
+                )
+                .max(1);
+                out.entry(seg.name.name.clone())
+                    .or_insert((w, self.type_is_signed_concrete(dt)));
+            }
+        });
+    }
+
+    /// §16.13.6: the match valuations a `triggered` / `matched` read of
+    /// end-point site `site` reports now: for `triggered`, the matches
+    /// that ended in this time step; for `matched` read by a sequence or
+    /// property, the matches stored for the reader's current tick
+    /// (§16.13.5). Empty when the method is false.
+    pub(super) fn seq_endpoint_envs(&self, site: usize, matched: bool) -> Vec<SvaEnv> {
+        let Some(ep) = self
+            .sva_sites
+            .get(site)
+            .and_then(|s| s.seq_endpoint.as_deref())
+        else {
+            return Vec::new();
+        };
+        let now = self.time;
+        let reader = self
+            .active_sva_site
+            .filter(|&r| matched && r != site);
+        match reader {
+            None => ep
+                .ends
+                .iter()
+                .filter(|(t, _)| *t == now)
+                .flat_map(|(_, envs)| envs.iter().cloned())
+                .collect(),
+            Some(r) => {
+                let Some(&(_, watermark, tick, last)) =
+                    ep.consumed.iter().find(|c| c.0 == r)
+                else {
+                    return Vec::new();
+                };
+                if tick != now {
+                    return Vec::new();
+                }
+                ep.ends
+                    .iter()
+                    .filter(|(t, _)| {
+                        watermark.is_none_or(|w| *t > w)
+                            && last.is_some_and(|l| *t <= l)
+                    })
+                    .flat_map(|(_, envs)| envs.iter().cloned())
+                    .collect()
+            }
+        }
+    }
+
+    /// §16.13.6: the boolean value of a `triggered` / `matched` marker
+    /// (`SEQ_ENDPOINT_MARKER`) in a boolean context, where no local
+    /// values flow out (the application is not a maximal boolean
+    /// expression, §16.10).
+    pub(super) fn seq_endpoint_marker_value(&self, args: &[Expression]) -> Value {
+        let num = |a: Option<&Expression>| -> usize {
+            match a.map(|x| &x.kind) {
+                Some(ExprKind::Number(bx_number))
+                    if matches!(&**bx_number, NumberLiteral::Integer { .. }) =>
+                {
+                    let NumberLiteral::Integer { value, .. } = &**bx_number else {
+                        unreachable!()
+                    };
+                    value.parse().unwrap_or(usize::MAX)
+                }
+                _ => usize::MAX,
+            }
+        };
+        let site = num(args.first());
+        let matched = num(args.get(1)) != 0;
+        if self.seq_endpoint_envs(site, matched).is_empty() {
+            Value::zero(1)
+        } else {
+            Value::ones(1)
+        }
+    }
+
+    /// §16.13.6: `head.triggered` / `head.matched` read outside an
+    /// assertion body (a procedure, a wait statement): the instance is
+    /// tracked on its own clock, or on the default clocking where the
+    /// context infers one. `None` for anything that names no sequence.
+    pub(super) fn seq_method_value(&mut self, head: &Expression, method: &str) -> Option<Value> {
         // A name bound in a class method (a property of `this`) or in a
         // procedural frame (a local struct or handle) hides the sequence.
         // Concurrent assertions run without either (`tick_sva_sites`).
-        if self.active_sva_site.is_none() {
+        if self.active_sva_site.is_none()
+            && let ExprKind::Ident(h) = &head.kind
+        {
             if self
                 .this_stack
                 .last()
@@ -663,27 +1224,22 @@ impl Simulator {
                 }
             }
         }
-        let key = self.seq_endpoint_key(head)?;
-        let site = self.ensure_seq_endpoint(&key)?;
-        let now = self.time;
-        let reader = self
-            .active_sva_site
-            .filter(|&r| method == "matched" && r != site);
-        let ep = self.sva_sites[site].seq_endpoint.as_ref()?;
-        let hit = match (ep.last_end, reader) {
-            (None, _) => false,
-            (Some(end), None) => end == now,
-            (Some(end), Some(r)) => ep
-                .consumed
-                .iter()
-                .any(|&(c, e, t)| c == r && e == end && t == now),
-        };
+        let context = self
+            .sva_assertion_clock(None, head.span)
+            .map(|ev| vec![ev]);
+        let spec = self.seq_endpoint_spec(
+            head,
+            context.as_deref(),
+            &HashMap::default(),
+        )?;
+        let site = self.ensure_seq_endpoint_spec(spec)?;
+        let hit = !self.seq_endpoint_envs(site, method == "matched").is_empty();
         Some(if hit { Value::ones(1) } else { Value::zero(1) })
     }
 
     /// §16.13.6: `seq_method_value` for a member access `head.<method>`,
-    /// turning away a head whose last name is no tracked sequence's before
-    /// any work.
+    /// turning away a head that names no sequence before any work: the
+    /// last name of a named instance must be a declared sequence's.
     pub(super) fn seq_method_read(&mut self, head: &Expression, method: &str) -> Option<Value> {
         if self.seq_endpoint_leaves.is_empty() {
             return None;
@@ -692,22 +1248,40 @@ impl Simulator {
         while let ExprKind::Paren(inner) = &e.kind {
             e = inner;
         }
-        let ExprKind::Ident(h) = &e.kind else {
-            return None;
+        let leaf = match &e.kind {
+            ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
+            ExprKind::Call(bx_call) => match &bx_call.func.kind {
+                ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
+                ExprKind::MemberAccess(bx_member_access) => {
+                    Some(bx_member_access.member.name.as_str())
+                }
+                _ => None,
+            },
+            ExprKind::MemberAccess(bx_member_access) => {
+                Some(bx_member_access.member.name.as_str())
+            }
+            _ => None,
         };
-        if !self
-            .seq_endpoint_leaves
-            .contains(h.path.last()?.name.name.as_str())
-        {
+        if !leaf.is_some_and(|n| self.seq_endpoint_leaf_listed(n)) {
             return None;
         }
         self.seq_method_value(e, method)
     }
 
-    /// §16.13.6: record a tick of site `r` on each end-point site whose
-    /// `matched` it reads: the first tick at or after the sequence's last
-    /// match end is the one at which `matched` is true, whether or not the
-    /// body reads it there (a short-circuited operand, an attempt that ended).
+    /// Whether the name before `.triggered` / `.matched` ends in a
+    /// declared sequence's name. A reference inside an inlined instance
+    /// names the sequence by its instance-prefixed key (`dut.qa2b`) in
+    /// one segment, so compare its last dotted part.
+    pub(super) fn seq_endpoint_leaf_listed(&self, name: &str) -> bool {
+        let leaf = name.rsplit('.').next().unwrap_or(name);
+        self.seq_endpoint_leaves.contains(leaf)
+    }
+
+    /// §16.13.5: record a tick of site `r` on each end-point site whose
+    /// `matched` it reads: the matches stored since the reader's last
+    /// tick are the ones true at this tick, whether or not the body
+    /// reads the method there (a short-circuited operand, an attempt
+    /// that ended).
     pub(super) fn seq_note_reader_tick(&mut self, r: usize) {
         let now = self.time;
         let reads = std::mem::take(&mut self.sva_sites[r].seq_reads);
@@ -719,38 +1293,93 @@ impl Simulator {
             else {
                 continue;
             };
-            let Some(end) = ep.last_end else {
-                continue;
-            };
+            let last = ep.last_end;
             match ep.consumed.iter_mut().find(|c| c.0 == r) {
-                Some(c) if c.1 == end => {}
-                Some(c) => *c = (r, end, now),
-                None => ep.consumed.push((r, end, now)),
+                Some(c) => {
+                    let watermark = c.3;
+                    *c = (r, watermark, now, last);
+                }
+                None => ep.consumed.push((r, None, now, last)),
             }
         }
         self.sva_sites[r].seq_reads = reads;
     }
 
-    /// §16.13.6: at setup, find the tracked named sequences (clocked, no
-    /// formal arguments) and register an end-point site for each one whose
-    /// `triggered` or `matched` an initial or always procedure reads, so it
-    /// runs from the first clock tick: registered at the first read, a
-    /// sequence read late (`#7 wait (s.triggered)`) lost the attempts that
-    /// started before. A read elsewhere (a subroutine) registers at its
-    /// first evaluation.
+    /// §16.13.6: record the matches that ended at end-point site `i`
+    /// in this time step, with their local valuations (§16.10).
+    pub(super) fn seq_endpoint_record(&mut self, i: usize, envs: Vec<SvaEnv>) {
+        let now = self.time;
+        let Some(ep) = self.sva_sites[i].seq_endpoint.as_deref_mut() else {
+            return;
+        };
+        ep.last_end = Some(now);
+        match ep.ends.iter_mut().find(|(t, _)| *t == now) {
+            Some((_, have)) => {
+                for env in envs {
+                    if !have.contains(&env) {
+                        have.push(env);
+                    }
+                }
+            }
+            None => ep.ends.push((now, envs)),
+        }
+        // A reader ticking slower than the source clock still sees the
+        // matches stored since its last tick (§16.13.5); keep a bounded
+        // window of recent ends.
+        if ep.ends.len() > 64 {
+            let drop = ep.ends.len() - 64;
+            ep.ends.drain(..drop);
+        }
+    }
+
+    /// §16.13.6: the heads of the `triggered` / `matched` applications
+    /// `e` reads, clocked sub-bodies included.
+    pub(super) fn seq_method_refs(&self, e: &Expression, out: &mut Vec<Expression>) {
+        Self::walk_operands(e, &mut |x| match &x.kind {
+            ExprKind::Ident(h)
+                if h.path.len() >= 2
+                    && h.path.last().is_some_and(|s| {
+                        s.selects.is_empty()
+                            && matches!(s.name.name.as_str(), "triggered" | "matched")
+                    }) =>
+            {
+                out.push(Expression::new(
+                    ExprKind::Ident(Box::new(hier_prefix(h))),
+                    x.span,
+                ));
+            }
+            ExprKind::MemberAccess(bx_member_access)
+                if matches!(
+                    bx_member_access.member.name.as_str(),
+                    "triggered" | "matched"
+                ) =>
+            {
+                out.push((*bx_member_access.expr).clone());
+            }
+            ExprKind::SvaClocked(bx_sva_clocked) => {
+                self.seq_method_refs(&bx_sva_clocked.body, out)
+            }
+            ExprKind::NamedArg(bx_named_arg) if bx_named_arg.expr.is_some() => {
+                let Some(a) = bx_named_arg.expr.as_ref() else {
+                    unreachable!()
+                };
+                self.seq_method_refs(a, out)
+            }
+            _ => {}
+        });
+    }
+
+    /// §16.13.6: at setup, register an end-point site for each sequence
+    /// instance whose `triggered` or `matched` an initial or always
+    /// procedure reads, so it runs from the first clock tick: registered
+    /// at the first read, a sequence read late (`#7 wait (s.triggered)`)
+    /// lost the attempts that started before. A read elsewhere (a
+    /// subroutine) registers at its first evaluation.
     pub(super) fn register_seq_endpoints(&mut self) {
         let mut leaves: HashSet<String> = HashSet::default();
-        for (key, body) in &self.module.property_decls {
-            if matches!(body.kind, ExprKind::SvaClocked(_))
-                && !self
-                    .module
-                    .property_params
-                    .get(key.as_str())
-                    .is_some_and(|p| !p.is_empty())
-            {
-                let leaf = key.rsplit(['.', ':']).next().unwrap_or(key.as_str());
-                leaves.insert(leaf.to_string());
-            }
+        for key in self.module.property_decls.keys() {
+            let leaf = key.rsplit(['.', ':']).next().unwrap_or(key.as_str());
+            leaves.insert(leaf.to_string());
         }
         self.seq_endpoint_leaves = leaves;
         if self.seq_endpoint_leaves.is_empty() {
@@ -772,13 +1401,22 @@ impl Simulator {
         for (st, ..) in &self.proc_sampled_blocks {
             self.seq_method_refs_stmt(st, &mut refs);
         }
-        for key in refs {
-            self.ensure_seq_endpoint(&key);
+        let context = self
+            .sva_assertion_clock(None, Span::dummy())
+            .map(|ev| vec![ev]);
+        for head in refs {
+            if let Some(spec) = self.seq_endpoint_spec(
+                &head,
+                context.as_deref(),
+                &HashMap::default(),
+            ) {
+                self.ensure_seq_endpoint_spec(spec);
+            }
         }
     }
 
     /// `seq_method_refs` over the expressions of a procedural statement.
-    pub(super) fn seq_method_refs_stmt(&self, st: &Statement, out: &mut Vec<String>) {
+    pub(super) fn seq_method_refs_stmt(&self, st: &Statement, out: &mut Vec<Expression>) {
         use crate::ast::stmt::StatementKind as SK;
         match &st.kind {
             SK::SeqBlock { stmts, .. } | SK::ParBlock { stmts, .. } => {
@@ -1148,6 +1786,54 @@ impl Simulator {
                         Self::sva_concat(SvaSeq::Assign(items), self.sva_seq_from_expr(body))
                     }
                     _ => SvaSeq::Bool(e.clone()),
+                }
+            }
+            // §16.9.11 / §16.13.5: a maximal `triggered` / `matched`
+            // application is its own sequence term, so the thread forks
+            // over the matches' local valuations (§16.10).
+            ExprKind::SystemCall(bx_system_call)
+                if bx_system_call.name == SEQ_ENDPOINT_MARKER =>
+            {
+                let args = &bx_system_call.args;
+                let num = |a: Option<&Expression>| -> usize {
+                    match a.map(|x| &x.kind) {
+                        Some(ExprKind::Number(bx_number))
+                            if matches!(&**bx_number, NumberLiteral::Integer { .. }) =>
+                        {
+                            let NumberLiteral::Integer { value, .. } = &**bx_number
+                            else {
+                                unreachable!()
+                            };
+                            value.parse().unwrap_or(usize::MAX)
+                        }
+                        _ => usize::MAX,
+                    }
+                };
+                let mut flow = Vec::new();
+                for (slot, actual) in args.iter().skip(2).enumerate() {
+                    let target = if let Some(k) = Self::sva_lv_slot(actual) {
+                        Some(SvaEndpointFlow::Local(k))
+                    } else if let ExprKind::SystemCall(bx_sig) = &actual.kind
+                        && bx_sig.name == SVA_SIG_MARKER
+                        && bx_sig.args.len() == 1
+                    {
+                        Self::sva_signal_marker_id(&bx_sig.args)
+                            .map(SvaEndpointFlow::Signal)
+                    } else if let ExprKind::Ident(h) = &actual.kind {
+                        Some(SvaEndpointFlow::Name(
+                            self.resolve_hier_name(h).into_owned(),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        flow.push((slot, target));
+                    }
+                }
+                SvaSeq::Endpoint {
+                    site: num(args.first()),
+                    matched: num(args.get(1)) != 0,
+                    flow,
                 }
             }
             _ => SvaSeq::Bool(e.clone()),
@@ -1621,8 +2307,9 @@ impl Simulator {
             self.sva_report_outcomes(i, settled, settled_meta);
             if disabled {
                 // Cancelled by the guard, as `sva_cancel_disabled` counts them.
-                let inst = self.sva_sites[i].inst;
-                self.assert_insts[inst].disabled += attempts.len() as u64;
+                if let Some(ai) = self.sva_inst_tally(i) {
+                    ai.disabled += attempts.len() as u64;
+                }
                 self.finished = was_finished;
                 self.active_sva_site = prev_active;
                 continue;
@@ -1765,11 +2452,24 @@ impl Simulator {
         disabled
     }
 
+    // silimate: the results file lists every assertion per instance
+    /// The tally of site `i` in `assert_insts`. `None` for a sequence
+    /// monitor, which has none, and while coverage control has the
+    /// assertion stopped (§40.3.2.1).
+    fn sva_inst_tally(&mut self, i: usize) -> Option<&mut AssertInst> {
+        let site = &self.sva_sites[i];
+        if self.coverage_control.assertion_stopped(&site.scope, site.stat_key) {
+            return None;
+        }
+        self.assert_insts.get_mut(site.inst)
+    }
+    // /silimate
+
     /// Drop the attempts in flight a `disable iff` disables.
     pub(super) fn sva_drop_attempts(&mut self, i: usize) {
-        // silimate: the instance's tally; a sequence monitor has no `assert_insts` entry
+        // silimate: count them in the instance's tally
         let n = self.sva_sites[i].attempts.len() as u64;
-        if let Some(ai) = self.assert_insts.get_mut(self.sva_sites[i].inst) {
+        if let Some(ai) = self.sva_inst_tally(i) {
             ai.disabled += n;
         }
         // /silimate
@@ -1949,9 +2649,32 @@ impl Simulator {
                 }
                 None => {
                     let stmt = Statement::new(StatementKind::Expr(it.expr.clone()), it.expr.span);
+                    // §21.2.1.7: the call runs in the assertion's scope, as
+                    // its action block does, so `%m` names the instance
+                    // (and the assertion's label), not the root.
+                    let site = self
+                        .active_sva_site
+                        .and_then(|i| self.sva_sites.get(i))
+                        .map(|s| (s.action_pid, s.scope.clone(), s.m_chain.clone()));
+                    let saved = site.map(|(pid, scope, m_chain)| {
+                        (
+                            std::mem::replace(&mut self.current_pid, pid),
+                            std::mem::replace(&mut self.current_scope, scope),
+                            std::mem::take(&mut self.m_block_scope),
+                            std::mem::replace(&mut self.m_block_active, false),
+                            std::mem::replace(&mut self.m_scope_stack, m_chain),
+                        )
+                    });
                     std::mem::swap(&mut self.sva_lv, &mut env);
                     self.exec_statement(&stmt);
                     std::mem::swap(&mut self.sva_lv, &mut env);
+                    if let Some((pid, scope, block_scope, block_active, m_scope)) = saved {
+                        self.current_pid = pid;
+                        self.current_scope = scope;
+                        self.m_block_scope = block_scope;
+                        self.m_block_active = block_active;
+                        self.m_scope_stack = m_scope;
+                    }
                 }
             }
         }
@@ -1976,19 +2699,52 @@ impl Simulator {
     /// Advance a sequence automaton by one clock tick (the first call is the
     /// start tick). Returns the local variables of each thread that matched
     /// at this tick (none: no match), and whether the run is still alive.
-    /// With `first_match` the run stops at its first match.
+    /// With `first_match` the run stops after the tick of its first match:
+    /// every match ending at that tick is still explored (§16.9.8), so the
+    /// match items attached to each of them run (§16.11), but no thread is
+    /// carried into a later tick.
     pub(super) fn sva_run_advance(
         &mut self,
         nfa: &SvaNfa,
         run: &mut SvaRun,
         first_match: bool,
     ) -> (Vec<SvaEnv>, bool) {
-        let mut work: Vec<(usize, SvaEnv)> = Vec::new();
+        self.sva_run_advance_ex(nfa, run, first_match, false)
+    }
+
+    /// `sva_run_advance` for an implication or followed-by antecedent:
+    /// with `nonempty` an empty match (one reached at the start tick
+    /// without checking a boolean) is not reported. Annex F (§F.5.3, the
+    /// `|->` and `#-#` clauses range over nonempty prefixes) and §16.12.7:
+    /// an empty match of the antecedent starts no consequent.
+    pub(super) fn sva_run_advance_ex(
+        &mut self,
+        nfa: &SvaNfa,
+        run: &mut SvaRun,
+        first_match: bool,
+        nonempty: bool,
+    ) -> (Vec<SvaEnv>, bool) {
+        self.sva_run_paths(nfa, run, first_match, nonempty, &mut Vec::new())
+    }
+
+    // Preserve zero-length paths across a compound edge. Only the outer
+    // antecedent discards them, since a following term can consume a tick.
+    fn sva_run_paths(
+        &mut self,
+        nfa: &SvaNfa,
+        run: &mut SvaRun,
+        first_match: bool,
+        nonempty: bool,
+        empty_hits: &mut Vec<SvaEnv>,
+    ) -> (Vec<SvaEnv>, bool) {
+        // Each work item carries whether its path is still empty: only
+        // tracked for a `nonempty` run at its start tick.
+        let mut work: Vec<(usize, SvaEnv, bool)> = Vec::new();
         let mut subs: Vec<SvaSubRun> = Vec::new();
         let mut carried: Vec<(usize, SvaEnv)> = Vec::new();
         if !run.started {
             run.started = true;
-            work.push((nfa.start, std::mem::take(&mut run.init_env)));
+            work.push((nfa.start, std::mem::take(&mut run.init_env), nonempty));
         } else {
             // §16.13: a thread waiting for a clock that did not tick goes on
             // waiting.
@@ -2000,7 +2756,7 @@ impl Simulator {
                 }
                 for e in &nfa.states[pc] {
                     if let SvaEdge::Tick(t) | SvaEdge::Sync(t) = e {
-                        work.push((*t, env.clone()));
+                        work.push((*t, env.clone(), false));
                     }
                 }
             }
@@ -2009,9 +2765,9 @@ impl Simulator {
                     subs.push(sub);
                     continue;
                 }
-                let (m, alive) = self.sva_sub_advance(nfa, &mut sub);
+                let (m, alive) = self.sva_sub_advance(nfa, &mut sub, false, &mut Vec::new());
                 for env in m {
-                    work.push((sub.target, env));
+                    work.push((sub.target, env, false));
                 }
                 if alive {
                     subs.push(sub);
@@ -2020,36 +2776,45 @@ impl Simulator {
         }
         // A state is visited once per distinct set of local values; a run
         // with no locals (every env empty) needs only the state.
-        let mut visited = vec![false; nfa.states.len()];
-        let mut seen: Vec<(usize, SvaEnv)> = Vec::new();
+        // An empty path and a nonempty one through the same state are
+        // visited separately.
+        let mut visited = vec![[false; 2]; nfa.states.len()];
+        let mut seen: Vec<(usize, SvaEnv, bool)> = Vec::new();
         let mut tick_pcs: Vec<(usize, SvaEnv)> = Vec::new();
         let mut matched: Vec<SvaEnv> = Vec::new();
-        while let Some((pc, mut env)) = work.pop() {
+        while let Some((pc, mut env, empty)) = work.pop() {
             if env.is_empty() {
-                if visited[pc] {
+                if visited[pc][empty as usize] {
                     continue;
                 }
-                visited[pc] = true;
+                visited[pc][empty as usize] = true;
             } else {
-                if seen.iter().any(|(p, e)| *p == pc && *e == env) {
+                if seen.iter().any(|(p, e, m)| *p == pc && *e == env && *m == empty) {
                     continue;
                 }
-                seen.push((pc, env.clone()));
+                seen.push((pc, env.clone(), empty));
             }
-            if pc == nfa.accept {
-                if !matched.contains(&env) {
-                    matched.push(env.clone());
-                }
-                if first_match {
-                    break;
-                }
+            if pc == nfa.accept && empty {
+                empty_hits.push(env.clone());
             }
+            if pc == nfa.accept && !empty && !matched.contains(&env) {
+                matched.push(env.clone());
+            }
+            // §16.9.7 / §16.9.8 / §16.11: a `first_match` run (a sequence
+            // used as a property, §16.12.2, or an explicit `first_match`)
+            // is decided by its earliest ending tick, but every match
+            // ending at that tick counts: the union of `or` operands can
+            // hold two matches at one tick, each with its own attached
+            // subroutine calls, and all of them execute. So the rest of
+            // this tick's paths are explored even after a match; the run
+            // is then terminated below instead of carrying threads into a
+            // later tick, whose matches `first_match` discards.
             for ei in 0..nfa.states[pc].len() {
                 match &nfa.states[pc][ei] {
-                    SvaEdge::Eps(t) => work.push((*t, env.clone())),
+                    SvaEdge::Eps(t) => work.push((*t, env.clone(), empty)),
                     SvaEdge::Check(c, t) => {
                         if self.sva_eval_env(c, &mut env).is_true() {
-                            work.push((*t, env.clone()));
+                            work.push((*t, env.clone(), false));
                         }
                     }
                     SvaEdge::Tick(_) => {
@@ -2061,15 +2826,64 @@ impl Simulator {
                     // time step, else at its next tick.
                     SvaEdge::Sync(t) => {
                         if self.sva_clk_mask & (1u64 << nfa.clock_of(pc)) != 0 {
-                            work.push((*t, env.clone()));
+                            work.push((*t, env.clone(), empty));
                         } else if !tick_pcs.iter().any(|(p, e)| *p == pc && *e == env) {
                             tick_pcs.push((pc, env.clone()));
+                        }
+                    }
+                    // §16.9.11 / §16.13.5: the thread forks over the
+                    // matches the end-point site reports at this cycle,
+                    // each with its flowing local values (§16.10).
+                    SvaEdge::Endpoint {
+                        site,
+                        matched,
+                        flow,
+                        target,
+                    } => {
+                        let (site, matched, target) = (*site, *matched, *target);
+                        let flow = flow.clone();
+                        for menv in self.seq_endpoint_envs(site, matched) {
+                            let mut next = env.clone();
+                            for (slot, tgt) in &flow {
+                                let Some(v) = menv.get(*slot) else {
+                                    continue;
+                                };
+                                match tgt {
+                                    SvaEndpointFlow::Local(k) => {
+                                        if let Some(dst) = next.get_mut(*k) {
+                                            let (w, signed) =
+                                                (dst.width, dst.is_signed);
+                                            let mut v = v.clone().resize_for_assign(w);
+                                            v.is_signed = signed;
+                                            *dst = v;
+                                        }
+                                    }
+                                    SvaEndpointFlow::Signal(id) => {
+                                        if *id < self.signal_table.len() {
+                                            let w = self
+                                                .signal_widths
+                                                .get(*id)
+                                                .copied()
+                                                .unwrap_or(32);
+                                            let v =
+                                                v.clone().resize_for_assign(w);
+                                            self.signal_table[*id] = v;
+                                            self.mark_dirty_id(*id);
+                                        }
+                                    }
+                                    SvaEndpointFlow::Name(name) => {
+                                        let name = name.clone();
+                                        self.set_signal_value_by_name(&name, v.clone());
+                                    }
+                                }
+                            }
+                            work.push((target, next, false));
                         }
                     }
                     SvaEdge::Assign(items, t) => {
                         let items = items.clone();
                         let next = self.sva_run_match_items(&items, &env);
-                        work.push((*t, next));
+                        work.push((*t, next, empty));
                     }
                     SvaEdge::Sub(comp, t) => {
                         let n = match &**comp {
@@ -2087,9 +2901,13 @@ impl Simulator {
                             ticks: 0,
                             repeated: Vec::new(),
                         };
-                        let (m, alive) = self.sva_sub_advance(nfa, &mut sub);
+                        let mut zero = Vec::new();
+                        let (m, alive) = self.sva_sub_advance(nfa, &mut sub, empty, &mut zero);
+                        for menv in zero {
+                            work.push((*t, menv, true));
+                        }
                         for menv in m {
-                            work.push((*t, menv));
+                            work.push((*t, menv, false));
                         }
                         if alive {
                             subs.push(sub);
@@ -2120,16 +2938,18 @@ impl Simulator {
         &mut self,
         nfa: &SvaNfa,
         sub: &mut SvaSubRun,
+        track: bool,
+        zero: &mut Vec<SvaEnv>,
     ) -> (Vec<SvaEnv>, bool) {
         // §16.13: a compound is stepped only at ticks of its own clock, and
         // everything inside it is on that clock.
         let mask = std::mem::replace(&mut self.sva_clk_mask, u64::MAX);
-        let out = self.sva_sub_step(nfa, sub);
+        let out = self.sva_sub_step(nfa, sub, track, zero);
         self.sva_clk_mask = mask;
         out
     }
 
-    fn sva_sub_step(&mut self, nfa: &SvaNfa, sub: &mut SvaSubRun) -> (Vec<SvaEnv>, bool) {
+    fn sva_sub_step(&mut self, nfa: &SvaNfa, sub: &mut SvaSubRun, track: bool, zero: &mut Vec<SvaEnv>) -> (Vec<SvaEnv>, bool) {
         let SvaEdge::Sub(comp, _) = &nfa.states[sub.at.0][sub.at.1] else {
             return (Vec::new(), false);
         };
@@ -2148,7 +2968,9 @@ impl Simulator {
                 let mut out = Vec::new();
                 if sub.ticks == 0 {
                     sub.ticks = 1;
-                    if *min == 0 {
+                    if *min == 0 && track {
+                        zero.push(sub.env.clone());
+                    } else if *min == 0 {
                         out.push(sub.env.clone());
                     }
                     if *max > 0 {
@@ -2157,7 +2979,7 @@ impl Simulator {
                 }
                 let mut keep = Vec::new();
                 for (count, mut run) in std::mem::take(&mut sub.repeated) {
-                    let (matches, alive) = self.sva_run_advance(unit, &mut run, false);
+                    let (matches, alive) = self.sva_run_paths(unit, &mut run, false, track, zero);
                     if alive {
                         keep.push((count, run));
                     }
@@ -2180,8 +3002,12 @@ impl Simulator {
                 (out, !sub.repeated.is_empty())
             }
             SvaCompound::FirstMatch(inner) => {
-                let (m, alive) = self.sva_run_advance(inner, &mut sub.runs[0], true);
-                if !m.is_empty() {
+                let (m, alive) = self.sva_run_paths(inner, &mut sub.runs[0], true, track, zero);
+                if !zero.is_empty() {
+                    // §16.9.8: the empty match ends before any that takes a
+                    // tick, so it is the only first match.
+                    (Vec::new(), false)
+                } else if !m.is_empty() {
                     (m, false)
                 } else {
                     (m, alive)
@@ -2194,11 +3020,21 @@ impl Simulator {
                 if !holds {
                     return (Vec::new(), false);
                 }
-                self.sva_run_advance(inner, &mut sub.runs[0], false)
+                self.sva_run_paths(inner, &mut sub.runs[0], false, track, zero)
             }
             SvaCompound::And(n1, n2) => {
-                let (m1, a1) = self.sva_run_advance(n1, &mut sub.runs[0], false);
-                let (m2, a2) = self.sva_run_advance(n2, &mut sub.runs[1], false);
+                let (mut z1, mut z2) = (Vec::new(), Vec::new());
+                let (m1, a1) = self.sva_run_paths(n1, &mut sub.runs[0], false, track, &mut z1);
+                let (m2, a2) = self.sva_run_paths(n2, &mut sub.runs[1], false, track, &mut z2);
+                if let (Some(l), Some(r)) = (z1.first(), z2.first()) {
+                    zero.push(Self::sva_merge_env(l, r, &sub.env));
+                }
+                for (i, hits) in [z1, z2].into_iter().enumerate() {
+                    if let Some(e) = hits.into_iter().next() {
+                        sub.ever[i] = true;
+                        sub.ever_env[i] = e;
+                    }
+                }
                 let mut out: Vec<SvaEnv> = Vec::new();
                 if !m1.is_empty() && !m2.is_empty() {
                     out.push(Self::sva_merge_env(&m1[0], &m2[0], &sub.env));
@@ -2219,8 +3055,12 @@ impl Simulator {
                 (out, !dead)
             }
             SvaCompound::Intersect(n1, n2) => {
-                let (m1, a1) = self.sva_run_advance(n1, &mut sub.runs[0], false);
-                let (m2, a2) = self.sva_run_advance(n2, &mut sub.runs[1], false);
+                let (mut z1, mut z2) = (Vec::new(), Vec::new());
+                let (m1, a1) = self.sva_run_paths(n1, &mut sub.runs[0], false, track, &mut z1);
+                let (m2, a2) = self.sva_run_paths(n2, &mut sub.runs[1], false, track, &mut z2);
+                if let (Some(l), Some(r)) = (z1.first(), z2.first()) {
+                    zero.push(Self::sva_merge_env(l, r, &sub.env));
+                }
                 let out = if !m1.is_empty() && !m2.is_empty() {
                     vec![Self::sva_merge_env(&m1[0], &m2[0], &sub.env)]
                 } else {
@@ -2320,7 +3160,7 @@ impl Simulator {
                 // consequent, with the local variables of that match.
                 let mut fresh: Vec<SvaState> = Vec::new();
                 if *ante_alive && !abort_step {
-                    let (m, alive) = self.sva_run_advance(ante, arun, false);
+                    let (m, alive) = self.sva_run_advance_ex(ante, arun, false, true);
                     *ante_alive = alive;
                     if !m.is_empty() {
                         for env in &m {
@@ -2409,7 +3249,7 @@ impl Simulator {
                 // one consequent must not discard other possible match points.
                 let mut fresh = Vec::new();
                 if *ante_alive && !abort_step {
-                    let (matches, alive) = self.sva_run_advance(ante, arun, false);
+                    let (matches, alive) = self.sva_run_advance_ex(ante, arun, false, true);
                     *ante_alive = alive;
                     for env in matches {
                         fresh.push(Self::sva_new_state(cons_node, &env));
@@ -2716,7 +3556,7 @@ impl Simulator {
         let mut live_meta = Vec::with_capacity(metas.len());
         let mut k = 0;
         attempts.retain_mut(|st| {
-            let meta = metas[k];
+            let meta = metas[k].clone();
             k += 1;
             match self.sva_advance(&node, st) {
                 Some(r) => {
@@ -2743,6 +3583,7 @@ impl Simulator {
             SvaAttemptMeta {
                 start_time: now,
                 clock_steps: 0,
+                locals: None,
             },
         );
         self.sva_sites[i].settled.extend(settled);
@@ -2937,6 +3778,96 @@ impl Simulator {
         }
     }
 
+    /// §16.13, §14.13: resolve the names of a clock event. A clocking block
+    /// (`@(cb)`) stands for its clocking event, and a clocking input
+    /// (`@(posedge cb.a)`) for its sample, which changes when the block
+    /// samples and not with the net.
+    fn sva_resolve_clock(&mut self, event: &mut EventExpr) {
+        if !self.clocking_meta.is_empty() {
+            if event.edge.is_none()
+                && let Some(segs) = Self::flatten_member_path(&event.expr)
+                && let Some(cb) =
+                    self.resolve_clocking_key(&segs.iter().map(String::as_str).collect::<Vec<_>>())
+                && let Some((clk, _)) = self.clocking_meta.get(&cb)
+            {
+                event.edge = match self.clocking_edge.get(&cb) {
+                    Some(EdgeKind::Negedge) => Some(Edge::Negedge),
+                    Some(EdgeKind::LsbEdge) => Some(Edge::Edge),
+                    Some(EdgeKind::AnyEdge) => None,
+                    _ => Some(Edge::Posedge),
+                };
+                event.expr = Self::flat_name_ident(clk.clone(), event.expr.span);
+            }
+            self.sva_sample_clockvars(&mut event.expr);
+            if let Some(guard) = &mut event.iff {
+                self.sva_sample_clockvars(guard);
+            }
+        }
+        self.sva_resolve_signals(&mut event.expr);
+        if let Some(guard) = &mut event.iff {
+            self.sva_resolve_signals(guard);
+        }
+    }
+
+    /// Does one of a site's clocks read a clocking input's sample?
+    fn sva_by_sample<'e>(&self, clocks: impl Iterator<Item = &'e SvaClockEvent>) -> bool {
+        let mut sampled = false;
+        for clock in clocks {
+            Self::walk_operands(&clock.event.expr, &mut |x| {
+                sampled |= match &x.kind {
+                    ExprKind::SystemCall(c) if c.name == SVA_SIG_MARKER => {
+                        Self::sva_signal_marker_id(&c.args)
+                            .is_some_and(|id| self.name_for_id(id).starts_with(CB_SAMPLE_PREFIX))
+                    }
+                    ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
+                        self.clocking_input_path(x).is_some()
+                    }
+                    _ => false,
+                }
+            });
+        }
+        sampled
+    }
+
+    /// The hidden sample a whole clocking input path (`cb.a`, `i.cb.a`)
+    /// reads, or for a member of a packed structure input or an element of an
+    /// array input the name of the sample it is part of.
+    fn clocking_input_path(&self, e: &Expression) -> Option<(String, bool)> {
+        let segs = Self::flatten_member_path(e).or_else(|| Self::clocking_term_segs(e))?;
+        let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        if let Some((cb, k)) = self.clocking_member_split(&segs) {
+            return Some((Self::clocking_mirror_name(&self.module, &cb, segs[k]), false));
+        }
+        let (leaf, owner) = segs.split_last()?;
+        let cb = self.resolve_clocking_key(owner)?;
+        let sample = Self::clocking_mirror_name(&self.module, &cb, leaf);
+        if self.signal_name_to_id.contains_key(sample.as_str()) {
+            return Some((sample, true));
+        }
+        self.clocking_array_leaves
+            .contains(*leaf)
+            .then_some((sample, false))
+    }
+
+    /// Replace each clocking input `e` reads whole by its hidden sample. A
+    /// select or a member of one stays as written: it is read from the
+    /// block's last samples.
+    fn sva_sample_clockvars(&self, e: &mut Expression) {
+        match &mut e.kind {
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_) => {
+                if let Some((sample, true)) = self.clocking_input_path(e) {
+                    *e = Self::flat_name_ident(sample, e.span);
+                }
+            }
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.sva_sample_clockvars(x),
+            ExprKind::Binary { left, right, .. } => {
+                self.sva_sample_clockvars(left);
+                self.sva_sample_clockvars(right);
+            }
+            _ => {}
+        }
+    }
+
     /// The clock events of a site, each with the value it is compared with
     /// at the next edge.
     pub(super) fn sva_clock_events(
@@ -2948,12 +3879,12 @@ impl Simulator {
         let mut clock_events = Vec::with_capacity(events.len());
         for mut event in events {
             self.sva_fold_scopes(&mut event.expr);
-            self.sva_resolve_signals(&mut event.expr);
-            if let Some(guard) = &mut event.iff {
-                self.sva_resolve_signals(guard);
-            }
+            self.sva_resolve_clock(&mut event);
             let signal = match &event.expr.kind {
-                ExprKind::Ident(h) if h.path.iter().all(|p| p.selects.is_empty()) => {
+                ExprKind::Ident(h)
+                    if h.path.iter().all(|p| p.selects.is_empty())
+                        && self.clocking_input_path(&event.expr).is_none() =>
+                {
                     Some(self.resolve_hier_name(h).into_owned())
                 }
                 _ => None,
@@ -3007,6 +3938,10 @@ impl Simulator {
         events: Vec<EventExpr>,
         body: Expression,
         label: Option<&str>,
+        // §16.10: for an end-point site, the actuals a match's values
+        // flow out into; they take the site's first local slots, bound
+        // by name ahead of the body's own local declarations.
+        pre_locals: &[(String, (u32, bool))],
     ) {
         use crate::ast::stmt::AssertionKind;
         let span_key = a.span.start as usize;
@@ -3019,29 +3954,49 @@ impl Simulator {
         // expand here, once.
         let mut body_expanded = self.sva_expand_named(&body, 0);
         self.sva_fold_scopes(&mut body_expanded);
-        // §16.13.6: the end-point sites of the sequences whose `triggered`
-        // or `matched` the body reads come first, so a match ending at this
-        // site's tick is seen at it.
+        // §16.9.11 / §16.13.5: the end-point sites of the sequence
+        // instances whose `triggered` or `matched` the body reads are
+        // registered first, so a match ending at this site's tick is
+        // seen at it; each application becomes a marker naming its site.
         let mut seq_reads = Vec::new();
         if !self.module.property_decls.is_empty() {
-            let mut refs = Vec::new();
-            self.seq_method_refs(&body_expanded, &mut refs);
-            for key in refs {
-                if let Some(e) = self.ensure_seq_endpoint(&key)
-                    && !seq_reads.contains(&e)
-                {
-                    seq_reads.push(e);
-                }
-            }
+            let mut flow_types = HashMap::default();
+            self.sva_local_decl_types(&body_expanded, &mut flow_types);
+            self.sva_transform_seq_methods(
+                &mut body_expanded,
+                &events,
+                &mut seq_reads,
+                &flow_types,
+            );
         }
         let mut lv_init: Vec<Value> = Vec::new();
-        let mut lv_types =
-            self.sva_bind_locals(&mut body_expanded, &HashMap::default(), &mut lv_init);
+        let mut pre_names: HashMap<String, usize> = HashMap::default();
+        let mut pre_types: Vec<(u32, bool, bool)> = Vec::new();
+        for (name, (w, signed)) in pre_locals {
+            pre_names.insert(name.clone(), lv_init.len());
+            let mut v = Value::new(*w);
+            v.is_signed = *signed;
+            lv_init.push(v);
+            pre_types.push((*w, *signed, false));
+        }
+        let mut lv_types = pre_types;
+        self.sva_bind_locals_in(
+            &mut body_expanded,
+            &pre_names,
+            &mut lv_init,
+            &mut lv_types,
+        );
         let procedural = a.procedural;
         let mut captured: Vec<(usize, String)> = Vec::new();
         if procedural {
             self.sva_capture_proc_locals(
                 &mut body_expanded,
+                &mut captured,
+                &mut lv_init,
+                &mut lv_types,
+            );
+            self.sva_capture_action_locals(
+                [a.action.as_deref(), a.else_action.as_deref()],
                 &mut captured,
                 &mut lv_init,
                 &mut lv_types,
@@ -3098,6 +4053,14 @@ impl Simulator {
                 None => self.sva_all_cells_with_names(&e, &mut sampled_ids, &mut sampled_names),
             }
         }
+        for action in [&a.action, &a.else_action].into_iter().flatten() {
+            let mut args = Vec::new();
+            Self::collect_procedural_sampled(action, "", &mut args);
+            for (e, _) in &args {
+                self.sampled_static_names(e, &mut sampled_names);
+            }
+        }
+        self.sampled_static_names(&body_expanded, &mut sampled_names);
         sampled_ids.sort_unstable();
         sampled_ids.dedup();
         sampled_names.sort_unstable();
@@ -3122,7 +4085,7 @@ impl Simulator {
         }
         for name in &sampled_names {
             if !self.sva_preponed_names.contains_key(name.as_str()) {
-                if let Some(v) = self.get_signal_value_by_name(name) {
+                if let Some(v) = self.sampled_name_value(name) {
                     self.sva_preponed_names.insert(name.clone(), v);
                 }
             }
@@ -3168,7 +4131,10 @@ impl Simulator {
         // disable condition applies.
         let explicit_disable = disable.is_some();
         let disable_scope = self.m_path();
-        let disable = disable.or_else(|| self.sva_default_disable_for(&disable_scope));
+        let mut disable = disable.or_else(|| self.sva_default_disable_for(&disable_scope));
+        if let Some(guard) = &mut disable {
+            self.sva_resolve_rooted_reads(guard);
+        }
         let mut m_chain = self.m_scope_stack.clone();
         if let Some(l) = &a.label {
             m_chain.push(l.name.clone());
@@ -3217,10 +4183,15 @@ impl Simulator {
             a.label.as_ref().map(|l| l.name.as_str()),
             true,
         );
+        self.assert_insts[inst].cov_scope = scope.trim_matches('.').to_owned();
         let stat_key = self.assert_insts[inst].key;
         self.note_assert_label(stat_key, label);
         let async_abort = Self::sva_has_async_abort(&node);
+        let by_sample =
+            self.sva_by_sample(clock_events.iter().chain(sub_clocks.iter().flatten()));
+        self.sva_clocked_by_sample |= by_sample;
         self.sva_sites.push(SvaClockedSite {
+            by_sample,
             span_key,
             stat_key,
             stat_loc: self.assert_insts[inst].loc,
@@ -3346,6 +4317,7 @@ impl Simulator {
                 Box::new(SeqEndpoint {
                     key: name.clone(),
                     last_end: None,
+                    ends: Vec::new(),
                     consumed: Vec::new(),
                 })
             });
@@ -3389,6 +4361,19 @@ impl Simulator {
                 // never-fired event, but no monitor can advance it.
                 continue;
             };
+            // §16.9.11: a `triggered` / `matched` read inside the
+            // declaration tracks its instance on this monitor's clock.
+            let mut seq_reads = Vec::new();
+            {
+                let mut flow_types = HashMap::default();
+                self.sva_local_decl_types(&seq_body, &mut flow_types);
+                self.sva_transform_seq_methods(
+                    &mut seq_body,
+                    &events,
+                    &mut seq_reads,
+                    &flow_types,
+                );
+            }
             // §16.10: each attempt of the monitor has its own local variables.
             let mut lv_init: Vec<Value> = Vec::new();
             let lv_types = self.sva_bind_locals(&mut seq_body, &HashMap::default(), &mut lv_init);
@@ -3403,6 +4388,7 @@ impl Simulator {
             self.collect_sva_signal_ids(&seq_body, &mut sampled_ids);
             let mut sampled_names = Vec::new();
             self.sva_all_cells_with_names(&seq_body, &mut sampled_ids, &mut sampled_names);
+            self.sampled_static_names(&seq_body, &mut sampled_names);
             let fixed = sampled_ids.len();
             let mut sampled_names_all = sampled_names.clone();
             self.sva_cells_with_names(&seq_body, &mut sampled_ids, &mut sampled_names_all);
@@ -3418,7 +4404,7 @@ impl Simulator {
             }
             for name in &sampled_names {
                 if !self.sva_preponed_names.contains_key(name.as_str()) {
-                    if let Some(v) = self.get_signal_value_by_name(name) {
+                    if let Some(v) = self.sampled_name_value(name) {
                         self.sva_preponed_names.insert(name.clone(), v);
                     }
                 }
@@ -3434,12 +4420,12 @@ impl Simulator {
             let mut clock_events = Vec::with_capacity(events.len());
             for mut event in events {
                 self.sva_fold_scopes(&mut event.expr);
-                self.sva_resolve_signals(&mut event.expr);
-                if let Some(guard) = &mut event.iff {
-                    self.sva_resolve_signals(guard);
-                }
+                self.sva_resolve_clock(&mut event);
                 let signal = match &event.expr.kind {
-                    ExprKind::Ident(h) if h.path.iter().all(|p| p.selects.is_empty()) => {
+                    ExprKind::Ident(h)
+                        if h.path.iter().all(|p| p.selects.is_empty())
+                            && self.clocking_input_path(&event.expr).is_none() =>
+                    {
                         Some(self.resolve_hier_name(h).into_owned())
                     }
                     _ => None,
@@ -3471,7 +4457,10 @@ impl Simulator {
             std::hash::Hasher::write(&mut h, name.as_bytes());
             let stat_key = std::hash::Hasher::finish(&h) as usize;
             let async_abort = Self::sva_has_async_abort(&node);
+            let by_sample = self.sva_by_sample(clock_events.iter());
+            self.sva_clocked_by_sample |= by_sample;
             self.sva_sites.push(SvaClockedSite {
+                by_sample,
                 span_key: stat_key,
                 stat_key,
                 stat_loc: (None, 0),
@@ -3515,7 +4504,7 @@ impl Simulator {
                 explicit_disable: false,
                 disable_scope: String::new(),
                 seq_endpoint,
-                seq_reads: Vec::new(),
+                seq_reads,
                 future: None,
                 ctl: assert_ctl::CtlSite::new(assert_ctl::CtlIdent::default()),
             });
@@ -3540,12 +4529,16 @@ impl Simulator {
         stat.kind = kind;
         let ai = &mut self.assert_insts[self.sva_sites[site_idx].inst];
         if outcome {
-            stat.pass_count += 1;
-            ai.pass += 1;
+            if self.coverage_control.record(&self.sva_sites[site_idx].scope, span_key, true) {
+                stat.pass_count = stat.pass_count.saturating_add(1);
+                ai.pass += 1;
+            }
             self.fire_sva_action(site_idx, true, false);
         } else if kind != 2 {
-            stat.fail_count += 1;
-            ai.fail += 1;
+            if self.coverage_control.record(&self.sva_sites[site_idx].scope, span_key, false) {
+                stat.fail_count = stat.fail_count.saturating_add(1);
+                ai.fail += 1;
+            }
             self.fire_sva_action(site_idx, false, false);
         }
     }
@@ -3598,7 +4591,13 @@ impl Simulator {
         let saved_m_scope = std::mem::replace(&mut self.m_scope_stack, m_chain);
         // §16.14.1/§6.21: action-block declarations are local to the
         // action, including names that shadow the declaring module's signals.
-        self.push_local_frame(HashMap::default());
+        // §16.14.6.1: a procedural instance's actions see the automatic
+        // variables of its procedure with the values it captured.
+        let mut frame = HashMap::default();
+        if let Some(locals) = self.sva_action_locals.take() {
+            frame.extend(locals.iter().cloned());
+        }
+        self.push_local_frame(frame);
         self.push_queue_frame();
         self.open_decl_shadow_frame();
         self.exec_statement(&stmt);
@@ -3702,7 +4701,7 @@ impl Simulator {
             // §7.12: an array method (`m.sum()`, `m.and()`, `m[1].min()`)
             // reads the cells of its receiver.
             ExprKind::Call(bx_call4) => {let (func, args) = (&bx_call4.func, &bx_call4.args);
-                if let Some(recv) = Self::sva_method_receiver(func) {
+                if let Some(recv) = Self::method_call_receiver(func) {
                     sub(&recv);
                 }
                 args.iter().for_each(&mut sub);
@@ -3734,7 +4733,7 @@ impl Simulator {
     /// The receiver of method call `func` (`m` of `m.sum()`, `m[1]` of
     /// `m[1].min()`) as an expression `collect_sva_sels` can take: a select
     /// chain over the array's name. `None` when `func` names no receiver.
-    fn sva_method_receiver(func: &Expression) -> Option<Expression> {
+    pub(super) fn method_call_receiver(func: &Expression) -> Option<Expression> {
         match &func.kind {
             ExprKind::MemberAccess(bx_member_access8) => { let expr = &bx_member_access8.expr; Some((**expr).clone()) },
             ExprKind::Ident(h) if h.path.len() >= 2 => {
@@ -4006,6 +5005,29 @@ impl Simulator {
                 out_names.push(format!("{root}[{k}]"));
             }
         }
+    }
+
+    /// §6.21, §16.9.3: the static variables of a block that `e`, the operand
+    /// of a procedural `$sampled`, reads. They are stored by name and have no
+    /// signal of their own.
+    pub(super) fn block_static_names(&self, e: &Expression, out: &mut Vec<String>) {
+        super::elaborate::for_each_sub_expr(e, &mut |x| {
+            if let ExprKind::Ident(h) = &x.kind {
+                let name = self.resolve_hier_name(h);
+                if self.signal_name_to_id.contains_key(name.as_ref()) {
+                    return;
+                }
+                if self.sig_get(&name).is_some() {
+                    out.push(name.into_owned());
+                } else if let Some((lo, hi, _)) = self.array_bounds_opt(&name) {
+                    out.extend(
+                        (lo..=hi)
+                            .map(|i| format!("{name}[{i}]"))
+                            .filter(|n| self.sig_get(n).is_some()),
+                    );
+                }
+            }
+        });
     }
 
     /// LRM §16.5.1 — walk an SVA property body and collect the ids of every
@@ -4345,7 +5367,17 @@ impl Simulator {
     /// regions run. `tick_clocking_blocks` reads these on a posedge so the
     /// `#1step` input skew samples pre-edge values. No-op with no clocking
     /// blocks.
+    #[inline]
     pub(super) fn refresh_clocking_preponed(&mut self) {
+        // Idle: the body below would return at once.
+        if self.clocking_meta.is_empty() || self.clocking_preponed_slot == Some(self.time) {
+            return;
+        }
+        self.refresh_clocking_preponed_slow()
+    }
+
+    #[inline(never)]
+    fn refresh_clocking_preponed_slow(&mut self) {
         if self.clocking_meta.is_empty() || self.clocking_preponed_slot == Some(self.time) {
             return;
         }
@@ -4437,32 +5469,53 @@ impl Simulator {
         h.init.clone()
     }
 
+    #[inline]
     pub(super) fn refresh_sva_preponed(&mut self) {
+        // Idle: the body below would return at once.
+        if (self.sva_sites.is_empty() && !self.proc_sampled)
+            || self.sva_preponed_slot == Some(self.time)
+        {
+            return;
+        }
+        self.refresh_sva_preponed_slow()
+    }
+
+    #[inline(never)]
+    fn refresh_sva_preponed_slow(&mut self) {
         // Once per slot (§4.4.2.1): a later delta of the slot keeps them.
-        if self.sva_sites.is_empty() || self.sva_preponed_slot == Some(self.time) {
+        if (self.sva_sites.is_empty() && !self.proc_sampled)
+            || self.sva_preponed_slot == Some(self.time)
+        {
             return;
         }
         self.sva_preponed_slot = Some(self.time);
-        // §16.5.1: every cell a site samples keeps its entry from slot to
-        // slot and is refreshed in place, so a slot costs a comparison per
-        // distinct cell, not a hash insert and a copy per cell of each site
-        // (#1654). A cell no site samples any more keeps an entry that
-        // nothing reads.
-        let table = &self.signal_table;
-        for (&id, v) in self.sva_preponed.iter_mut() {
-            if let Some(cur) = table.get(id) {
-                if cur != v {
-                    v.clone_from(cur);
-                }
-            } else if is_packed_id(id) {
-                *v = self.packed.read(id);
-            }
-        }
         // Sites registered since the last slot add their cells; the cells of
         // a variable select move with its index and are taken again.
         let resync = self.sva_preponed_sites != self.sva_sites.len();
+        if self.sva_preponed_watched && !resync {
+            self.sva_take_written_cells();
+        } else {
+            // §16.5.1: every cell a site samples keeps its entry from slot to
+            // slot and is refreshed in place, so a slot costs a comparison per
+            // distinct cell, not a hash insert and a copy per cell of each
+            // site (#1654). A cell no site samples any more keeps an entry
+            // that nothing reads.
+            self.sva_preponed_watched = false;
+            self.sva_preponed_counts[0] += 1;
+            let table = &self.signal_table;
+            for (&id, v) in self.sva_preponed.iter_mut() {
+                if let Some(cur) = table.get(id) {
+                    if cur != v {
+                        v.clone_from(cur);
+                    }
+                } else if is_packed_id(id) {
+                    *v = self.packed.read(id);
+                }
+            }
+        }
         self.sva_preponed_sites = self.sva_sites.len();
         self.sva_preponed_names.clear();
+        self.sva_static_before.clear();
         for i in 0..self.sva_sites.len() {
             let site = &self.sva_sites[i];
             let sels = !site.sels.is_empty();
@@ -4475,19 +5528,140 @@ impl Simulator {
             if resync || sels {
                 for j in 0..self.sva_sites[i].sampled_ids.len() {
                     let id = self.sva_sites[i].sampled_ids[j];
-                    if let Some(cur) = self.signal_table.get(id) {
-                        self.sva_preponed.insert(id, cur.clone());
+                    let old = if let Some(cur) = self.signal_table.get(id) {
+                        self.sva_preponed.insert(id, cur.clone())
                     } else if is_packed_id(id) {
-                        self.sva_preponed.insert(id, self.packed.read(id));
+                        self.sva_preponed.insert(id, self.packed.read(id))
+                    } else {
+                        continue;
+                    };
+                    if old.is_none() && self.sva_preponed_watched {
+                        self.sva_watch_new_cell(id);
                     }
                 }
             }
             for j in 0..self.sva_sites[i].sampled_names.len() {
                 let name = self.sva_sites[i].sampled_names[j].clone();
-                if let Some(v) = self.get_signal_value_by_name(&name) {
+                if let Some(v) = self.sampled_name_value(&name) {
                     self.sva_preponed_names.insert(name, v);
                 }
             }
+        }
+        // §16.9.3: the elements a procedural `$sampled` of a dynamic array,
+        // queue or associative array reads are the ones it has now.
+        if !self.proc_sampled_dyn.is_empty() {
+            let saved_scope = self.activation_scope.borrow().clone();
+            for i in 0..self.proc_sampled_dyn.len() {
+                let (e, scope) = self.proc_sampled_dyn[i].clone();
+                *self.activation_scope.borrow_mut() = Some(scope);
+                let (mut ids, mut names) = (Vec::new(), Vec::new());
+                self.sva_all_cells_with_names(&e, &mut ids, &mut names);
+                self.block_static_names(&e, &mut names);
+                self.sampled_static_names(&e, &mut names);
+                for name in names {
+                    if let Some(v) = self.sampled_name_value(&name) {
+                        self.sva_preponed_names.insert(name, v);
+                    }
+                }
+            }
+            *self.activation_scope.borrow_mut() = saved_scope;
+        }
+        // Past time 0, whose samples are the default sampled values rather
+        // than the cells' values (§16.5.1), every cell now holds its sample.
+        if !self.sva_preponed_watched && self.time > 0 && self.waiter_index_on && !self.settling {
+            self.sva_watch_cells();
+        }
+    }
+
+    /// §16.5.1: take again the Preponed samples of the cells written since
+    /// the last slot, which the write notes queued (`EventWaiters::note_write`,
+    /// reached from every write path through `write_sig!`,
+    /// `after_signal_write` and the gate-lane and fused commits of a signal
+    /// made observable), and of the cells no write note reaches
+    /// (`sva_preponed_retake`). Every other cell still holds the value it
+    /// was sampled with.
+    fn sva_take_written_cells(&mut self) {
+        let mut written = std::mem::take(&mut self.event_waiters.sva_dirty);
+        self.sva_preponed_counts[1] += written.len() as u64;
+        for &id in &written {
+            let id = id as usize;
+            if let Some(f) = self.event_waiters.watch.get_mut(id) {
+                *f = (*f & !event_waiters::QUEUED_SVA) | event_waiters::WATCH_SVA;
+            }
+            if let (Some(v), Some(cur)) =
+                (self.sva_preponed.get_mut(&id), self.signal_table.get(id))
+                && cur != v
+            {
+                v.clone_from(cur);
+            }
+        }
+        written.clear();
+        self.event_waiters.sva_dirty = written;
+        self.sva_preponed_counts[1] += self.sva_preponed_retake.len() as u64;
+        for &id in &self.sva_preponed_retake {
+            if let Some(v) = self.sva_preponed.get_mut(&id) {
+                if let Some(cur) = self.signal_table.get(id) {
+                    if cur != v {
+                        v.clone_from(cur);
+                    }
+                } else {
+                    *v = self.packed.read(id);
+                }
+            }
+        }
+    }
+
+    /// Watch every signal-table cell of `sva_preponed`, each of which now
+    /// holds its value: a write to one queues it for the next slot. A cell
+    /// is made observable for the parked-waiter index (`hook_waiter_signal`)
+    /// so that the in-place, gate-lane and fused commit paths note its
+    /// writes too; the write-observer tables are rebuilt by the next settle.
+    #[inline(never)]
+    fn sva_watch_cells(&mut self) {
+        let nsig = self.signal_table.len();
+        if self.event_waiters.watch.len() < nsig {
+            self.event_waiters.watch.resize(nsig, 0);
+        }
+        self.event_waiters.sva_dirty.clear();
+        self.sva_preponed_retake.clear();
+        let ids: Vec<usize> = self.sva_preponed.keys().copied().collect();
+        for id in ids {
+            if id < nsig {
+                let f = &mut self.event_waiters.watch[id];
+                *f = (*f & !event_waiters::QUEUED_SVA) | event_waiters::WATCH_SVA;
+                if !self.waiter_signal_hooked(id) {
+                    self.hook_waiter_signal(id);
+                }
+            } else if is_packed_id(id) {
+                self.sva_preponed_retake.push(id);
+            }
+        }
+        self.event_waiters.sva_on = true;
+        self.sva_preponed_watched = true;
+    }
+
+    /// §16.5.1: a cell that a variable select names for the first time
+    /// once the samples are watched, whose entry holds its value now. Its
+    /// entry stays after the index moves on, and `$sampled` and a site
+    /// registered later read it, so it must not go stale: the cell is
+    /// watched like the others when its writes are observable or may be
+    /// made so now (`may_hook_waiter_signal` bounds the rebuilds that a
+    /// select moving to a new cell at every slot would cost), and otherwise
+    /// taken again at every slot.
+    #[inline(never)]
+    fn sva_watch_new_cell(&mut self, id: usize) {
+        let nsig = self.signal_table.len();
+        if id < nsig && (self.waiter_signal_hooked(id) || self.may_hook_waiter_signal()) {
+            if !self.waiter_signal_hooked(id) {
+                self.hook_waiter_signal(id);
+            }
+            if self.event_waiters.watch.len() < nsig {
+                self.event_waiters.watch.resize(nsig, 0);
+            }
+            let f = &mut self.event_waiters.watch[id];
+            *f = (*f & !event_waiters::QUEUED_SVA) | event_waiters::WATCH_SVA;
+        } else {
+            self.sva_preponed_retake.push(id);
         }
     }
 
@@ -4549,6 +5723,17 @@ impl Simulator {
     pub(super) fn install_preponed(&mut self, ids: &[usize]) -> Vec<(usize, Value)> {
         let mut saved: Vec<(usize, Value)> = Vec::new();
         for &id in ids {
+            // A watched cell not written since the slot began holds its
+            // sample already.
+            if self.sva_preponed_watched
+                && self
+                    .event_waiters
+                    .watch
+                    .get(id)
+                    .is_some_and(|f| f & event_waiters::WATCH_SVA != 0)
+            {
+                continue;
+            }
             // Only cells of the signal table or the packed arena are sampled.
             if let Some(pre) = self.sva_preponed.get(&id) {
                 let pre = pre.clone();
@@ -4577,19 +5762,157 @@ impl Simulator {
         }
     }
 
+    /// §8.9, §16.5.1: add to `out` the storage name of every static class
+    /// property that `e` reads (`C::p`, `C#(args)::p`, `obj.p`, a bare `p` in
+    /// a method of its class), or of each element of one that is an array or a
+    /// queue. A static property is no signal, so its Preponed sample is kept
+    /// under that name in `sva_preponed_names`.
+    pub(super) fn sampled_static_names(&self, e: &Expression, out: &mut Vec<String>) {
+        if self.class_member_names().static_or_param.is_empty() {
+            return;
+        }
+        super::elaborate::for_each_sub_expr(e, &mut |x| {
+            let key = self.static_vif_key(x).or_else(|| {
+                // A member of a static struct property may be parsed as part
+                // of the name (`C::st.a`), and so may a select of it.
+                let ExprKind::Ident(h) = &x.kind else {
+                    return None;
+                };
+                let mut head = (**h).clone();
+                while !head.path.is_empty() {
+                    if let Some(last) = head.path.last_mut() {
+                        last.selects.clear();
+                    }
+                    head.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                    head.cached_resolved_name = crate::ast::cache::NameCache::new();
+                    let owner = Expression::new(ExprKind::Ident(Box::new(head.clone())), x.span);
+                    if let Some(k) = self.static_vif_key(&owner) {
+                        return Some(k);
+                    }
+                    head.path.pop();
+                }
+                None
+            });
+            let Some(key) = key else {
+                return;
+            };
+            if let Some(dims) = self.static_class_array_dims(&key) {
+                let mut names = vec![key];
+                for (l, r) in dims {
+                    names = names
+                        .iter()
+                        .flat_map(|n| {
+                            (l.min(r)..=l.max(r)).map(move |i| Self::name_with_index(n, i))
+                        })
+                        .collect();
+                }
+                out.extend(names);
+            } else if self.has_queue_var(&key) || self.has_dynamic_array(&key) {
+                let size = self.get_queue_size(&key) as i64;
+                out.extend((0..size).map(|i| Self::name_with_index(&key, i)));
+            } else if self.is_associative_array(&key) {
+                let keys = self.assoc_top_level_keys(&key);
+                out.extend(keys.into_iter().map(|k| format!("{key}[{k}]")));
+            } else {
+                out.push(key);
+            }
+        });
+    }
+
+    /// The static class property whose storage name is `key`, as an
+    /// expression that reads it from any scope.
+    pub(super) fn static_key_expression(
+        key: &str,
+        span: crate::ast::Span,
+    ) -> Option<Expression> {
+        let (cls, prop) = key.rsplit_once("::")?;
+        let ident = |name: &str| crate::ast::Identifier { name: name.to_string(), span };
+        let (base, args) = match cls.split_once('#') {
+            Some((base, sig)) => (base, Some(sig.to_string())),
+            None => (cls, None),
+        };
+        let class = crate::ast::expr::HierPathSegment {
+            name: ident(base),
+            selects: Vec::new(),
+            scoped: false,
+        };
+        let mut head = Self::hier_ident_expr(vec![class], span);
+        if let Some(type_args_text) = args {
+            head = Expression::new(
+                ExprKind::Specialization(Box::new(crate::ast::expr::SpecializationData {
+                    base: Box::new(head),
+                    type_args_text,
+                })),
+                span,
+            );
+        }
+        Some(Expression::new(
+            ExprKind::MemberAccess(Box::new(MemberAccessData {
+                expr: Box::new(head),
+                member: ident(prop.split('[').next()?),
+                scoped: true,
+            })),
+            span,
+        ))
+    }
+
+    /// §16.9.3: sample the static properties `names` from the next time slot
+    /// on, those that no slot samples yet: a `$sampled` in a method of a
+    /// parameterized class reads the ones of a specialization that is only
+    /// known when it runs.
+    pub(super) fn sample_statics_from_now(&mut self, names: &[String], span: crate::ast::Span) {
+        for name in names {
+            if !name.contains("::") || self.sva_preponed_names.contains_key(name.as_str()) {
+                continue;
+            }
+            if let Some(e) = Self::static_key_expression(name, span) {
+                self.proc_sampled_dyn.push((e, String::new()));
+                self.proc_sampled = true;
+            }
+        }
+    }
+
+    /// The value now of `name`, a name `sva_preponed_names` holds: a static
+    /// class property's storage key or a collection element.
+    pub(super) fn sampled_name_value(&mut self, name: &str) -> Option<Value> {
+        if !name.ends_with(']')
+            && let Some((cls, prop)) = name.rsplit_once("::")
+        {
+            if !self.class_statics.contains_key(name) {
+                // Not read yet, so its initializer has not been stored.
+                // `C#args::p` (`spec_member_key`).
+                let (base, spec) = match cls.split_once('#') {
+                    Some((base, sig)) => (base, Some((base.to_string(), sig.to_string()))),
+                    None => (cls, None),
+                };
+                let saved = std::mem::replace(&mut self.current_spec, spec);
+                self.class_static_get(base, prop);
+                self.current_spec = saved;
+            }
+            if let Some(v) = self.class_statics.get(name) {
+                return Some(v.clone());
+            }
+        }
+        self.get_signal_value_by_name(name)
+    }
+
     /// Swap in the Preponed sample for each named collection element; returns
     /// the saved live values for `restore_preponed_names`.
     pub(super) fn install_preponed_names(
         &mut self,
         names: &[String],
     ) -> Vec<(String, Option<Value>)> {
+        self.sva_sample_depth += 1;
         if self.sva_preponed_names.is_empty() || names.is_empty() {
             return Vec::new();
         }
         let mut saved: Vec<(String, Option<Value>)> = Vec::new();
         for name in names {
             if let Some(pre) = self.sva_preponed_names.get(name).cloned() {
-                if name.ends_with(']')
+                if let Some(live) = self.class_statics.get(name).cloned() {
+                    self.class_statics.insert(name.clone(), pre);
+                    saved.push((name.clone(), Some(live)));
+                } else if name.ends_with(']')
                     && let Some((base, rest)) = name.rsplit_once('[')
                     && self.assoc_table_contains(base)
                 {
@@ -4609,8 +5932,11 @@ impl Simulator {
 
     /// Restore the live named collection elements swapped out by `install_preponed_names`.
     pub(super) fn restore_preponed_names(&mut self, saved: Vec<(String, Option<Value>)>) {
+        self.sva_sample_depth -= 1;
         for (name, v) in saved.into_iter().rev() {
-            if name.ends_with(']')
+            if let Some(live) = v.as_ref().filter(|_| self.class_statics.contains_key(&name)) {
+                self.class_statics.insert(name, live.clone());
+            } else if name.ends_with(']')
                 && let Some((base, rest)) = name.rsplit_once('[')
                 && self.assoc_table_contains(base)
             {
@@ -4646,6 +5972,11 @@ impl Simulator {
         let saved_cls = std::mem::take(&mut self.class_context_stack);
         self.finish_action_sampled_watches();
         self.tick_sva_sites_inner();
+        // §16.13.6: `triggered` is set in the Observed region, after the
+        // Preponed sampler: correct this slot's samples that read it.
+        if !self.sampled_watches.is_empty() {
+            self.refresh_triggered_samples();
+        }
         self.this_stack = saved_this;
         self.class_context_stack = saved_cls;
     }
@@ -4658,14 +5989,29 @@ impl Simulator {
     /// assertions pays one emptiness check per delta.
     #[inline(always)]
     pub(super) fn sva_observed(&mut self) {
+        self.sva_observed_part(false);
+    }
+
+    /// The same for the sites clocked by a clocking input (§16.13), once the
+    /// clocking blocks have sampled and the processes their samples woke have
+    /// run (§14.13).
+    pub(super) fn sva_observed_samples(&mut self) {
+        if self.sva_clocked_by_sample {
+            self.sva_observed_part(true);
+        }
+    }
+
+    fn sva_observed_part(&mut self, samples: bool) {
         if self.sva_sites.is_empty() {
             return;
         }
+        let saved = std::mem::replace(&mut self.sva_tick_samples, samples);
         if self.sva_post_nba_busy || self.vpi_synch_due() {
             self.sva_post_nba();
         } else {
             self.tick_sva_sites();
         }
+        self.sva_tick_samples = saved;
     }
 
     /// Record the assertion clocks' events now, for a tick deferred until
@@ -4684,54 +6030,284 @@ impl Simulator {
 
     /// Mark each site whose clock event happened since the last call, with
     /// its `iff` guard checked then.
+    ///
+    /// §16.5, #1654: no clock event without a clock that moved. The pass
+    /// visits the sites on the clock cells that moved since the last pass
+    /// (`SvaScan`), the sites with a clock that has no cell, and those whose
+    /// `disable iff` is looked at between ticks; any other site would find
+    /// its clocks unmoved and do nothing. A site evaluated in the pass that
+    /// can run a call has the cells read again, so a clock it moves reaches
+    /// the later sites in the same pass, as when every site was visited.
+    /// While VPI assertion callbacks are on, which can move a clock from any
+    /// site's cancel, every site is visited.
     pub(super) fn sva_note_edges(&mut self) {
-        self.sva_edge_counts[0] += self.sva_sites.len() as u64;
-        for i in 0..self.sva_sites.len() {
-            if self.sva_sites[i].future.is_some() {
-                self.sva_note_future_edge(i);
-            }
-            // §16.5: no clock event without a clock that moved. A scalar
-            // clock cell whose bit is the one the site saw last cannot have
-            // an edge or a change, and its `iff` is not looked at (#1654).
-            let site = &self.sva_sites[i];
-            if site
-                .events
-                .iter()
-                .chain(site.sub_clocks.iter().flatten())
-                .all(|e| self.sva_clock_cell_unmoved(e))
-            {
-                if !site.quiet_disable || !site.idle() {
-                    self.sva_cancel_disabled(i);
+        if self.vpi_assert_on {
+            self.sva_scan.built = None;
+            self.sva_edge_counts[0] += self.sva_sites.len() as u64;
+            for i in 0..self.sva_sites.len() {
+                if self.sva_sites[i].by_sample != self.sva_tick_samples {
+                    continue;
                 }
+                self.sva_note_site(i);
+            }
+            return;
+        }
+        let mut visit = std::mem::take(&mut self.sva_scan.visit);
+        visit.clear();
+        self.sva_scan_prepare(&mut visit);
+        let mut k = 0;
+        while k < visit.len() {
+            let i = visit[k];
+            k += 1;
+            if self.sva_sites[i].by_sample != self.sva_tick_samples {
                 continue;
             }
-            self.sva_edge_counts[1] += 1;
-            let mut events = std::mem::take(&mut self.sva_sites[i].events);
-            let mut mask = u64::from(self.sva_events_fired(&mut events));
-            self.sva_sites[i].events = events;
-            // §16.13: each clock of a multiclocked sequence keeps its own
-            // previous value, whichever of them ticked.
-            if !self.sva_sites[i].sub_clocks.is_empty() {
-                let mut subs = std::mem::take(&mut self.sva_sites[i].sub_clocks);
-                for (k, ev) in subs.iter_mut().enumerate() {
-                    if self.sva_events_fired(ev) {
-                        mask |= 1u64 << (k + 1);
+            self.sva_note_site(i);
+            if self.sva_scan.writes[i] {
+                self.sva_scan_moved_since(&mut visit, k, i);
+            }
+        }
+        self.sva_edge_counts[0] += visit.len() as u64;
+        self.sva_scan.visit = visit;
+    }
+
+    /// One site of `sva_note_edges`.
+    fn sva_note_site(&mut self, i: usize) {
+        if self.sva_sites[i].future.is_some() {
+            self.sva_note_future_edge(i);
+        }
+        // §16.5: no clock event without a clock that moved. A scalar
+        // clock cell whose bit is the one the site saw last cannot have
+        // an edge or a change, and its `iff` is not looked at (#1654).
+        let site = &self.sva_sites[i];
+        if site
+            .events
+            .iter()
+            .chain(site.sub_clocks.iter().flatten())
+            .all(|e| self.sva_clock_cell_unmoved(e))
+        {
+            if !site.quiet_disable || !site.idle() {
+                self.sva_cancel_disabled(i);
+            }
+            return;
+        }
+        self.sva_edge_counts[1] += 1;
+        let mut events = std::mem::take(&mut self.sva_sites[i].events);
+        let mut mask = u64::from(self.sva_events_fired(&mut events));
+        self.sva_sites[i].events = events;
+        // §16.13: each clock of a multiclocked sequence keeps its own
+        // previous value, whichever of them ticked.
+        if !self.sva_sites[i].sub_clocks.is_empty() {
+            let mut subs = std::mem::take(&mut self.sva_sites[i].sub_clocks);
+            for (k, ev) in subs.iter_mut().enumerate() {
+                if self.sva_events_fired(ev) {
+                    mask |= 1u64 << (k + 1);
+                }
+            }
+            self.sva_sites[i].sub_clocks = subs;
+        }
+        let fired = mask != 0;
+        if !fired {
+            let site = &self.sva_sites[i];
+            if !site.quiet_disable || !site.idle() {
+                self.sva_cancel_disabled(i);
+            }
+            return;
+        }
+        self.sva_sites[i].fired = true;
+        self.sva_sites[i].clk_mask |= mask;
+        self.sva_owed = true;
+        self.sva_scan.fired.push(i);
+    }
+
+    /// The sites `sva_note_edges` visits, in index order, into `visit`; the
+    /// index is extended for the sites registered since the last pass (which
+    /// are visited) or built again with every site visited.
+    fn sva_scan_prepare(&mut self, visit: &mut Vec<usize>) {
+        let n = self.sva_sites.len();
+        let from = match self.sva_scan.built {
+            Some((m, g)) if g == self.sva_sites_gen && m <= n => m,
+            _ => {
+                let mut fresh = SvaScan {
+                    visit: std::mem::take(&mut self.sva_scan.visit),
+                    ..SvaScan::default()
+                };
+                // The tick of a site recorded before the rebuild still waits.
+                fresh.fired = std::mem::take(&mut self.sva_scan.fired);
+                self.sva_scan = fresh;
+                0
+            }
+        };
+        for j in from..n {
+            self.sva_scan_add_site(j);
+            visit.push(j);
+        }
+        self.sva_scan.built = Some((n, self.sva_sites_gen));
+        let scan = &mut self.sva_scan;
+        for (k, cell) in scan.cells.iter_mut().enumerate() {
+            let now = self.signal_table[cell.0].get_bit_code(cell.1);
+            if now != cell.2 {
+                cell.2 = now;
+                visit.extend_from_slice(&scan.cell_sites[k]);
+            }
+        }
+        visit.extend_from_slice(&scan.every);
+        visit.extend_from_slice(&scan.loud);
+        let flags = &scan.busy_flag;
+        scan.busy.retain(|&i| flags[i]);
+        visit.extend_from_slice(&scan.busy);
+        visit.sort_unstable();
+        visit.dedup();
+    }
+
+    /// Index site `j` (`SvaScan`).
+    fn sva_scan_add_site(&mut self, j: usize) {
+        let site = &self.sva_sites[j];
+        let scan = &mut self.sva_scan;
+        // §16.13: the ordinary pass may already have recorded a clock
+        // transition before the sampled-input pass visits a mixed site.
+        // Recheck that site's own previous values in the latter pass.
+        let mut every = site.future.is_some() || site.by_sample;
+        let mut writes = site.future.is_some()
+            || site
+                .disable
+                .as_ref()
+                .is_some_and(|g| !Self::sva_expr_pure(g));
+        for e in site.events.iter().chain(site.sub_clocks.iter().flatten()) {
+            match e.scalar_clock_id {
+                Some(id) => {
+                    let key = (id, e.scalar_clock_bit.unwrap_or(0) as usize);
+                    let k = *scan.cell_of.entry(key).or_insert_with(|| {
+                        scan.cells.push((key.0, key.1, SVA_CELL_UNSEEN));
+                        scan.cell_sites.push(Vec::new());
+                        scan.cells.len() - 1
+                    });
+                    if scan.cell_sites[k].last() != Some(&j) {
+                        scan.cell_sites[k].push(j);
                     }
                 }
-                self.sva_sites[i].sub_clocks = subs;
-            }
-            let fired = mask != 0;
-            if !fired {
-                let site = &self.sva_sites[i];
-                if !site.quiet_disable || !site.idle() {
-                    self.sva_cancel_disabled(i);
+                None => {
+                    every = true;
+                    writes |= !Self::sva_expr_pure(&e.event.expr);
                 }
-                continue;
             }
-            self.sva_sites[i].fired = true;
-            self.sva_sites[i].clk_mask |= mask;
-            self.sva_owed = true;
+            writes |= e
+                .event
+                .iff
+                .as_ref()
+                .is_some_and(|g| !Self::sva_expr_pure(g));
         }
+        if every {
+            scan.every.push(j);
+        }
+        // `sva_cancel_disabled` does nothing for a site with no guard and no
+        // remembered result.
+        if !site.quiet_disable && (site.disable.is_some() || site.guard_memo.is_some()) {
+            scan.loud.push(j);
+        }
+        scan.writes.push(writes);
+        let busy = !site.idle();
+        scan.busy_flag.push(busy);
+        if busy {
+            scan.busy.push(j);
+        }
+    }
+
+    /// A call run at site `i` may have moved a clock cell: the sites after
+    /// `i` on a cell that moved since the pass began join `visit` from `k`.
+    /// The cell is marked unseen, so the next pass visits all its sites,
+    /// those before `i` among them, which have not seen the move.
+    fn sva_scan_moved_since(&mut self, visit: &mut Vec<usize>, k: usize, i: usize) {
+        let scan = &mut self.sva_scan;
+        let mut more = Vec::new();
+        for (c, cell) in scan.cells.iter_mut().enumerate() {
+            let now = self.signal_table[cell.0].get_bit_code(cell.1);
+            if now != cell.2 {
+                cell.2 = SVA_CELL_UNSEEN;
+                more.extend(scan.cell_sites[c].iter().copied().filter(|&j| j > i));
+            }
+        }
+        if !more.is_empty() {
+            let mut tail = visit.split_off(k);
+            tail.extend(more);
+            tail.sort_unstable();
+            tail.dedup();
+            visit.extend(tail);
+        }
+    }
+
+    /// Whether evaluating `e` runs no call and assigns nothing: reads,
+    /// operators and selects (§11.3).
+    fn sva_expr_pure(e: &Expression) -> bool {
+        use crate::ast::expr::UnaryOp as U;
+        let mut pure = true;
+        Self::walk_operands(e, &mut |x| {
+            pure &= match &x.kind {
+                ExprKind::Number(_)
+                | ExprKind::StringLiteral(_)
+                | ExprKind::Ident(_)
+                | ExprKind::Binary { .. }
+                | ExprKind::Conditional { .. }
+                | ExprKind::Concatenation(_)
+                | ExprKind::Replication(_)
+                | ExprKind::Inside(_)
+                | ExprKind::MemberAccess(_)
+                | ExprKind::Index { .. }
+                | ExprKind::RangeSelect(_)
+                | ExprKind::Range(..)
+                | ExprKind::Paren(_) => true,
+                ExprKind::Unary { op, .. } => {
+                    !matches!(op, U::PreIncr | U::PreDecr | U::PostIncr | U::PostDecr)
+                }
+                ExprKind::SystemCall(call) => call.name == SVA_SIG_MARKER,
+                _ => false,
+            };
+        });
+        pure
+    }
+
+    /// The sites `tick_sva_sites_inner` steps, in index order: those whose
+    /// clock event is recorded, those every pass visits and those that may
+    /// have something in flight. Any other site would only skip. `None`
+    /// while the index does not cover every site (one registered during the
+    /// edge pass, by a sequence end point read for the first time): then
+    /// all are stepped, and the next pass builds the index again with every
+    /// site visited, as the attempts this tick starts are not in
+    /// `SvaScan::busy`.
+    fn sva_tick_order(&mut self) -> Option<Vec<usize>> {
+        let fired = std::mem::take(&mut self.sva_scan.fired);
+        match self.sva_scan.built {
+            Some((m, g)) if m == self.sva_sites.len() && g == self.sva_sites_gen => {}
+            _ => {
+                self.sva_scan.built = None;
+                return None;
+            }
+        }
+        let mut order = fired;
+        order.extend_from_slice(&self.sva_scan.every);
+        let flags = &self.sva_scan.busy_flag;
+        order.extend(self.sva_scan.busy.iter().copied().filter(|&i| flags[i]));
+        order.sort_unstable();
+        order.dedup();
+        Some(order)
+    }
+
+    /// After a tick: whether each stepped site may still have something in
+    /// flight (`SvaScan::busy`).
+    fn sva_scan_note_busy(&mut self, order: &[usize]) {
+        for &i in order {
+            if i < self.sva_scan.busy_flag.len() {
+                self.sva_scan_set_busy(i, !self.sva_sites[i].idle());
+            }
+        }
+    }
+
+    fn sva_scan_set_busy(&mut self, i: usize, busy: bool) {
+        let scan = &mut self.sva_scan;
+        if busy && !scan.busy_flag[i] {
+            scan.busy.push(i);
+        }
+        scan.busy_flag[i] = busy;
     }
 
     pub(super) fn tick_sva_sites_inner(&mut self) {
@@ -4742,6 +6318,9 @@ impl Simulator {
             for (idx, _, env) in std::mem::take(&mut self.sva_proc_pending) {
                 if let Some(site) = self.sva_sites.get_mut(idx) {
                     site.matured.push(env);
+                    if idx < self.sva_scan.busy_flag.len() {
+                        self.sva_scan_set_busy(idx, true);
+                    }
                 }
             }
         }
@@ -4750,10 +6329,17 @@ impl Simulator {
         self.sva_note_edges();
         self.sva_owed = false;
         // Use indices so we can call &mut self methods inside the loop
-        // without holding a borrow on self.sva_sites.
-        for i in 0..self.sva_sites.len() {
+        // without holding a borrow on self.sva_sites. The sites any of whose
+        // steps below can do something (`sva_tick_order`), or all of them.
+        let order = self.sva_tick_order();
+        let steps = order.as_ref().map_or(self.sva_sites.len(), Vec::len);
+        for k in 0..steps {
+            let i = order.as_ref().map_or(k, |o| o[k]);
             if self.finished {
                 break;
+            }
+            if self.sva_sites[i].by_sample != self.sva_tick_samples {
+                continue;
             }
             if self.sva_sites[i].future.is_some() {
                 self.sva_run_deferred(i);
@@ -4826,18 +6412,15 @@ impl Simulator {
                 (true, true) => self.sva_sites[i].matured.len() as u64,
                 (true, false) => 1,
             };
-            let inst = self.sva_sites[i].inst;
-            // silimate: a sequence monitor has no `assert_insts` entry
-            if let Some(ai) = self.assert_insts.get_mut(inst) {
+            if let Some(ai) = self.sva_inst_tally(i) {
                 ai.attempts += fresh;
             }
-            // /silimate
             // On a sampling edge, refresh sampled-value history before
             // evaluating a disable condition that refers to that history.
             // §16.12: an asserted guard cancels the attempts this tick would
             // start along with those in flight.
             if self.sva_cancel_disabled(i) {
-                if let Some(ai) = self.assert_insts.get_mut(inst) {
+                if let Some(ai) = self.sva_inst_tally(i) {
                     ai.disabled += fresh;
                 }
                 self.sva_sites[i].sampled_ids = sampled_ids;
@@ -4859,6 +6442,7 @@ impl Simulator {
             let new_meta = SvaAttemptMeta {
                 start_time: self.time,
                 clock_steps: 0,
+                locals: None,
             };
             // Attempts restored from a checkpoint have no meta; pad into
             // lockstep before pushing the tick's new attempts.
@@ -4873,15 +6457,27 @@ impl Simulator {
                 for env in std::mem::take(&mut self.sva_sites[i].matured) {
                     if starts {
                         let st = Self::sva_new_state(&node, &env);
+                        let mut meta = new_meta.clone();
+                        // §16.14.6.1: the action blocks read the automatic
+                        // variables as the instance captured them.
+                        let captured = &self.sva_sites[i].captured;
+                        if !captured.is_empty() {
+                            meta.locals = Some(std::rc::Rc::new(
+                                captured
+                                    .iter()
+                                    .filter_map(|(k, n)| env.get(*k).map(|v| (n.clone(), v.clone())))
+                                    .collect(),
+                            ));
+                        }
                         self.sva_sites[i].attempts.push(st);
-                        self.sva_sites[i].attempt_meta.push(new_meta);
+                        self.sva_sites[i].attempt_meta.push(meta);
                         started += 1;
                     }
                 }
             } else if starts && lead {
                 let st = Self::sva_new_state(&node, &self.sva_sites[i].lv_init);
                 self.sva_sites[i].attempts.push(st);
-                self.sva_sites[i].attempt_meta.push(new_meta);
+                self.sva_sites[i].attempt_meta.push(new_meta.clone());
                 started = 1;
             }
             // IEEE 1800-2017 Clause 39: report Start where a new attempt is
@@ -4920,11 +6516,18 @@ impl Simulator {
             }
             if is_monitor {
                 if results.contains(&SvaOutcome::Pass) {
-                    let site = &mut self.sva_sites[i];
-                    if let Some(endpoint) = site.seq_endpoint.as_mut() {
-                        endpoint.last_end = Some(self.time);
-                        note_event_trigger();
+                    // A body that compiled to no plain sequence recorded
+                    // no valuations in `sva_step_attempts`; the end
+                    // itself still counts.
+                    if self.sva_sites[i]
+                        .seq_endpoint
+                        .as_ref()
+                        .is_some_and(|ep| ep.last_end != Some(self.time))
+                    {
+                        self.seq_endpoint_record(i, vec![Vec::new()]);
                     }
+                    note_event_trigger();
+                    let site = &mut self.sva_sites[i];
                     // Queue the event once per match tick (§16.9.5).
                     if let Some(name) = self.seq_monitor_names.get(&site.stat_key).cloned() {
                         self.seq_monitor_fired.push(name);
@@ -4936,6 +6539,9 @@ impl Simulator {
             }
             self.active_sva_site = prev_active;
             *self.activation_scope.borrow_mut() = prev_activation_scope;
+        }
+        if let Some(order) = order {
+            self.sva_scan_note_busy(&order);
         }
         // §16.9.5 (#1717): fire sequence-monitor events after the loop so no
         // `&mut self` conflicts with the `sva_sites` borrows. Dedup so aliased
@@ -4978,16 +6584,24 @@ impl Simulator {
             }
             meta.clock_steps += 1;
             if all_matches {
+                // §16.9.11: an empty match does not activate `triggered`
+                // or `matched`, so an end-point site (and a standalone
+                // sequence monitor) reports nonempty matches only, with
+                // their local valuations (§16.10).
+                let endpoint = self.sva_sites[i].seq_endpoint.is_some();
                 let step = match (node, &mut st) {
-                    (SvaNode::Seq(nfa, _), SvaState::Seq(run)) => {
-                        Some(self.sva_run_advance(nfa, run, false))
-                    }
+                    (SvaNode::Seq(nfa, _), SvaState::Seq(run)) => Some(
+                        self.sva_run_advance_ex(nfa, run, false, endpoint),
+                    ),
                     _ => None,
                 };
                 if let Some((matched, alive)) = step {
                     if !matched.is_empty() {
+                        if endpoint {
+                            self.seq_endpoint_record(i, matched);
+                        }
                         results.push(SvaOutcome::Pass);
-                        result_meta.push(meta);
+                        result_meta.push(meta.clone());
                     }
                     if alive {
                         live.push(st);
@@ -5024,6 +6638,7 @@ impl Simulator {
             SvaAttemptMeta {
                 start_time: self.time,
                 clock_steps: 0,
+                locals: None,
             },
         );
         metas
@@ -5041,10 +6656,11 @@ impl Simulator {
         let span_key = self.sva_sites[i].stat_key;
         let site_loc = self.sva_sites[i].stat_loc;
         let site_kind = self.sva_sites[i].kind;
-        let inst = self.sva_sites[i].inst;
         for (k, r) in results.into_iter().enumerate() {
             // The callback comes before the action block, which may end the
             // simulation.
+            // §16.14.6.1: the automatic variables this attempt's actions read.
+            self.sva_action_locals = metas.get(k).and_then(|m| m.locals.clone());
             if self.vpi_assert_on {
                 let start = metas.get(k).map_or(self.time, |m| m.start_time);
                 let reason = match r {
@@ -5061,7 +6677,9 @@ impl Simulator {
                 SvaOutcome::Pass => self.sva_tally(i, span_key, true),
                 SvaOutcome::Fail => self.sva_tally(i, span_key, false),
                 SvaOutcome::Vacuous => {
-                    self.assert_insts[inst].vacuous += 1;
+                    if let Some(ai) = self.sva_inst_tally(i) {
+                        ai.vacuous += 1;
+                    }
                     // #1885 / §16.14.8: a vacuous success is a bare implication
                     // (or followed/sequence) whose antecedent produced no
                     // match -- the reference reports it (runs the pass action)
@@ -5082,12 +6700,13 @@ impl Simulator {
                             });
                     stat.kind = site_kind;
                     if site_kind != 2 && vac_enabled {
-                        stat.pass_count += 1;
+                        if self.coverage_control.record(&self.sva_sites[i].scope, span_key, true) { stat.pass_count = stat.pass_count.saturating_add(1); }
                         self.fire_sva_action(i, true, true);
                     }
                 }
             }
         }
+        self.sva_action_locals = None;
     }
 
     /// Collect bare-signal `$past` argument names into the site's
@@ -5127,6 +6746,92 @@ impl Simulator {
         self.sva_sites[site_idx].past_names = names;
     }
 
+    /// The `SVA_SIG_MARKER` read of the signal `h` names, when it names a
+    /// whole signal of the table (not an array, a queue, an associative
+    /// array or a string): resolved as `fast_signal_read` resolves it, and
+    /// read as it reads the cell (`sva_signal_value`).
+    fn sva_whole_signal_marker(
+        &self,
+        h: &HierarchicalIdentifier,
+        span: Span,
+    ) -> Option<Expression> {
+        let name = self.resolve_hier_name(h).into_owned();
+        let &id = self.signal_name_to_id.get(name.as_str())?;
+        if self.has_array_entry(&name)
+            || self.has_array_2d_or_nd(&name)
+            || self.has_dynamic_array(&name)
+            || self.has_assoc_entry(&name)
+            || self.string_signals.contains(&name)
+        {
+            return None;
+        }
+        Some(Expression::new(
+            ExprKind::SystemCall(Box::new(SystemCallData {
+                name: SVA_SIG_MARKER.to_string(),
+                args: vec![Expression::new(
+                    ExprKind::Number(Box::new(NumberLiteral::Integer {
+                        size: None,
+                        signed: false,
+                        base: NumberBase::Decimal,
+                        value: id.to_string(),
+                        cached_val: crate::ast::cache::LiteralCache::new(None),
+                    })),
+                    span,
+                )],
+            })),
+            span,
+        ))
+    }
+
+    /// §16.12, §23.3.3: a `disable iff` guard's whole reads of the parent
+    /// nets that port connections pasted into the instance as rooted names
+    /// (`$root.<parent>.<net>`, see core's `mark_actual_rooted`), as signal
+    /// markers. When such a name's joined path is hierarchical (has a `.`)
+    /// and names a table entry, `resolve_hier_name_slow` returns that path
+    /// from every scope and at every time: the probes that depend on the
+    /// running frame match bare identifiers only. The guard can then count
+    /// as quiet (`sva_quiet_disable`) and keep its result while its cells
+    /// hold (`SvaClockedSite::guard_memo`), as a guard of the instance's own
+    /// names does. Only the operators of a quiet guard are walked; a
+    /// selected or bare rooted name, or one that resolves to anything but
+    /// its own path, stays a name, and the guard is then evaluated at every
+    /// pass as before.
+    fn sva_resolve_rooted_reads(&self, e: &mut Expression) {
+        match &mut e.kind {
+            ExprKind::Ident(h) => {
+                if h.root != Some(crate::ast::expr::HierRoot::Root)
+                    || h.path.iter().any(|s| !s.selects.is_empty())
+                {
+                    return;
+                }
+                let raw = h
+                    .path
+                    .iter()
+                    .map(|s| s.name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if !raw.contains('.') || self.resolve_hier_name(h) != raw.as_str() {
+                    return;
+                }
+                if let Some(marker) = self.sva_whole_signal_marker(h, e.span) {
+                    *e = marker;
+                }
+            }
+            ExprKind::Paren(inner) | ExprKind::Unary { operand: inner, .. } => {
+                self.sva_resolve_rooted_reads(inner)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                if !has_pattern(right) {
+                    self.sva_resolve_rooted_reads(left);
+                }
+                if !has_pattern(left) {
+                    self.sva_resolve_rooted_reads(right);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Replace each plain signal read in a concurrent assertion's body with
     /// an `SVA_SIG_MARKER` read of its signal id, resolved once in the
     /// registering scope: the generic identifier path re-ran its class,
@@ -5139,35 +6844,9 @@ impl Simulator {
                 if h.root.is_some() || h.path.iter().any(|s| !s.selects.is_empty()) {
                     return;
                 }
-                let name = self.resolve_hier_name(h).into_owned();
-                let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
-                    return;
-                };
-                if self.has_array_entry(&name)
-                    || self.has_array_2d_or_nd(&name)
-                    || self.has_dynamic_array(&name)
-                    || self.has_assoc_entry(&name)
-                    || self.string_signals.contains(&name)
-                {
-                    return;
+                if let Some(marker) = self.sva_whole_signal_marker(h, e.span) {
+                    *e = marker;
                 }
-                let span = e.span;
-                *e = Expression::new(
-                    ExprKind::SystemCall(Box::new(SystemCallData {
-                        name: SVA_SIG_MARKER.to_string(),
-                        args: vec![Expression::new(
-                            ExprKind::Number(Box::new(NumberLiteral::Integer {
-                                size: None,
-                                signed: false,
-                                base: NumberBase::Decimal,
-                                value: id.to_string(),
-                                cached_val: crate::ast::cache::LiteralCache::new(None),
-                            })),
-                            span,
-                        )],
-                    })),
-                    span,
-                );
             }
             ExprKind::SystemCall(bx_system_call24) => {let (name, args) = (&mut bx_system_call24.name, &mut bx_system_call24.args);
                 if matches!(
@@ -5480,6 +7159,44 @@ impl Simulator {
             }
             ExprKind::SvaClocked(bx_sva_clocked15) => { let body = &mut bx_sva_clocked15.body; self.sva_bind_locals_in(body, names, init, types) },
             _ => {}
+        }
+    }
+
+    /// §16.14.6.1: the automatic variables of the running procedure that the
+    /// action blocks of a procedural concurrent assertion read are captured
+    /// with the instance too, into slots of their own the property never
+    /// reads; `fire_sva_action` gives them to the action as locals.
+    fn sva_capture_action_locals(
+        &self,
+        actions: [Option<&Statement>; 2],
+        captured: &mut Vec<(usize, String)>,
+        init: &mut Vec<Value>,
+        types: &mut Vec<(u32, bool, bool)>,
+    ) {
+        let Some(frame) = self.local_stack.last() else {
+            return;
+        };
+        for st in actions.into_iter().flatten() {
+            super::elaborate::for_each_stmt_expr(st, &mut |e| {
+                super::elaborate::for_each_sub_expr(e, &mut |x| {
+                    let ExprKind::Ident(h) = &x.kind else {
+                        return;
+                    };
+                    if h.root.is_some() || h.path.len() != 1 {
+                        return;
+                    }
+                    let name = &h.path[0].name.name;
+                    if captured.iter().any(|(_, n)| n == name) {
+                        return;
+                    }
+                    if let Some(v) = frame.get(name.as_str()) {
+                        let k = init.len();
+                        init.push(v.clone());
+                        types.push((v.width, v.is_signed, false));
+                        captured.push((k, name.clone()));
+                    }
+                })
+            });
         }
     }
 

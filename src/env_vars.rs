@@ -213,7 +213,7 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_CODE_COVERAGE",
-        "Coverage: collect code coverage, like --code-coverage=<kinds> (stmt,branch,cond,expr,toggle,all); the flag wins",
+        "Coverage: collect code coverage, like --code-coverage=<kinds> (stmt,branch,cond,expr,toggle,fsm,all); the flag wins",
     ),
     (
         "XEZIM_CODE_COVERAGE_CONSTANT",
@@ -400,6 +400,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Merge same-sensitivity edge blocks into one compiled block (default 8; =0 disables; =census reports; =N sets the chunk cap)",
     ),
     ("XEZIM_EDGE_SCAN_STATS", "Print edge-scan cost statistics"),
+    (
+        "XEZIM_EDGE_SMALL_PASS",
+        "Scheduling: 0 sends every edge pass through the general detect instead of the lean pass for a few changed signals (default 1)",
+    ),
     (
         "XEZIM_ELAB_STATS",
         "Elab: print elaboration statistics (instances, signals, timing)",
@@ -608,12 +612,28 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "JIT: dump the insn stream of each compiled block",
     ),
     (
+        "XEZIM_JIT_EAGER",
+        "JIT: set to 1 to compile every eligible block at elaboration instead of on demand (XEZIM_JIT_HOT)",
+    ),
+    (
+        "XEZIM_JIT_HOT",
+        "JIT: wakes a block runs on the VM before it is compiled, at the end of that time slot (default 64; 0 compiles every block at elaboration, as XEZIM_JIT_EAGER=1)",
+    ),
+    (
         "XEZIM_JIT_ONLY",
         "JIT: run only JIT'd blocks (bail-audit mode)",
     ),
     (
+        "XEZIM_JIT_PLAIN_NATIVE",
+        "JIT: set to 0 to store plain reals through the bridge instead of in native code with deferred bookkeeping (differential A/B validation)",
+    ),
+    (
         "XEZIM_JIT_REAL",
         "JIT: set to 0 to keep edge blocks with real (f64) values, time reads, real math or delayed assignments off the cranelift JIT (differential A/B validation)",
+    ),
+    (
+        "XEZIM_JIT_SHARE",
+        "JIT: set to 0 to compile every edge block separately instead of sharing one native body between edge blocks of the same shape",
     ),
     (
         "XEZIM_JIT_SKIP_IDX",
@@ -640,6 +660,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "XEZIM_LARGE_ARRAY_NAME_THRESHOLD",
         "Elab: element-count threshold above which per-element names are lazy",
     ),
+    (
+        "XEZIM_LATE_ZERO_DELAYS",
+        "Same as --late-zero-delays: an explicit zero delay on a continuous assignment updates late in the Active region (§4.7, §10.3.3; 1 enables)",
+    ),
     ("XEZIM_LAYOUT", "Print signal-table memory layout summary"),
     (
         "XEZIM_LAZY_ALWAYS",
@@ -648,6 +672,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     (
         "XEZIM_LAZY_PROC_SETTLE",
         "Scheduling: defer comb settle across process boundaries (0/1)",
+    ),
+    (
+        "XEZIM_LEAN_RESUME",
+        "Scheduling: 0 resumes every process FSM the timing wheel wakes through the general process path, and runs every stage of a slot whose only work is such a resume or a clock generator toggle that wakes nothing (default 1)",
     ),
     (
         "XEZIM_LOOP_LIMIT",
@@ -852,6 +880,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Print function-purity classification statistics",
     ),
     (
+        "XEZIM_QUIET_TICK",
+        "Scheduling: 0 runs the Active region of a time step that only commits matured delayed NBAs (default 1)",
+    ),
+    (
         "XEZIM_RAND_DBG",
         "Debug: trace randomize()/constraint solving",
     ),
@@ -869,7 +901,7 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_REAL_MATH_BYTECODE",
-        "Bytecode: set to 0 to evaluate the real math functions ($exp, $sqrt, $pow, ...) on the AST interpreter instead of the RealMath bytecode (differential A/B validation)",
+        "Bytecode: set to 0 to evaluate the real math functions ($exp, $sqrt, $pow, ...) and the real conversions ($rtoi, $itor, $realtobits, ...) on the AST interpreter instead of the RealMath bytecode (differential A/B validation)",
     ),
     (
         "XEZIM_REF_DBG",
@@ -1083,7 +1115,7 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_TS_JIT",
-        "Two-state: compile straight-line streams to native code (jit feature; exploration)",
+        "Two-state: run hot edge-block and comb streams of the two-state executor as native code (jit feature; 1 enables)",
     ),
     (
         "XEZIM_TS_JIT_CLIF",
@@ -1091,11 +1123,15 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_TS_JIT_HOT",
-        "Two-state native code: compile a stream after this many evaluations (default 64)",
+        "Two-state native code: compile a stream after this many evaluations (default: 64, and at least 32 per instruction of the stream)",
     ),
     (
         "XEZIM_TS_JIT_RESERVE_MB",
         "Two-state native code: size of the reserved code region (default 256)",
+    ),
+    (
+        "XEZIM_TS_JIT_SHARE",
+        "Two-state native code: set to 0 to compile every stream separately instead of sharing one body between streams of the same shape",
     ),
     (
         "XEZIM_TS_MUX_STREAM",
@@ -1177,6 +1213,14 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     (
         "XEZIM_VERIFY_INLINE_BITS",
         "JIT: shadow-verify the inline-bits mirror against Values",
+    ),
+    (
+        "XEZIM_VHDL_DEBUG",
+        "VHDL: print why overload resolution rejected each candidate, and ambiguous literals",
+    ),
+    (
+        "XEZIM_VHDL_DUMP",
+        "VHDL: print each VHDL file's design units (kind and name) after parsing",
     ),
     (
         "XEZIM_VIRTUAL_NAME_MIN_CELLS",

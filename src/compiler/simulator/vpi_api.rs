@@ -9,8 +9,6 @@
 //! * `vpi_get_value_array` / `vpi_put_value_array` (§38.16 / §38.35);
 //! * `vpi_get_delays` / `vpi_put_delays` (§38.10 / §38.32) on nets, module
 //!   paths, timing checks and intermodule paths;
-//! * `vpi_get_data` / `vpi_put_data` (§38.9 / §38.31), defined outside a
-//!   save or restart — the only state xezim, which has neither, is ever in;
 //! * the value formats `vpi_get_value` / `vpi_put_value` hand off here:
 //!   vpiStrengthVal, vpiShortIntVal, vpiLongIntVal, vpiShortRealVal,
 //!   vpiRawTwoStateVal and vpiRawFourStateVal.
@@ -1273,7 +1271,9 @@ fn element_id(sim: &Simulator, view: &ArrayView, idx: &[i64]) -> Option<usize> {
 /// for a multi-dimensional array or a sub-array of one.
 fn array_handle(sim: &Simulator, view: &ArrayView) -> Option<VpiHandle> {
     let mut first: Vec<i64> = view.fixed.clone();
-    first.extend(view.remaining().iter().map(|&(l, _)| l));
+    // Memory iteration uses the lowest physical word as the object's
+    // representative. Declaration order is retained in the view.
+    first.extend(view.remaining().iter().map(|&(l, r)| l.min(r)));
     let id = element_id(sim, view, &first)?;
     let is_net = sim.module.nets.contains(&view.base);
     let type_code = if view.dims.len() == 1 {
@@ -2128,7 +2128,7 @@ fn net_delays(sim: &mut Simulator, id: usize, sdf_only: bool) -> [u64; 3] {
         // The net's own delay is none: its module paths carry the delays.
         return [0; 3];
     }
-    let mut rise = sim.sdf_delays.get(id).copied().unwrap_or(0);
+    let mut rise = sim.interconnect_rise(id, sim.sdf_delays.get(id).copied().unwrap_or(0));
     let mut fall = sim.gate_fall_delay_by_id.get(&id).copied();
     let mut off = sim.gate_off_delay_by_id.get(&id).copied();
     if !sdf_only && let Some(&index) = delayed_drivers(sim, id).first() {
@@ -2226,6 +2226,7 @@ fn set_net_delays(
             let n = sim.signal_table.len();
             sim.sdf_delays.resize(n, 0);
         }
+        sim.sdf_interconnect_rise.remove(&id);
         sim.sdf_delays[id] = rise;
         // Gate edges assume no delays (`comb_entry_read_masks`, `CtlGate`):
         // rebuild them at the next settle.
@@ -2501,45 +2502,6 @@ pub extern "C" fn vpi_put_delays(obj: *mut c_void, delay_p: *mut s_vpi_delay) {
             format!("vpi_put_delays: {} (nothing written)", msg),
         );
     }
-}
-
-// ===========================================================================
-// Save / restart data
-// ===========================================================================
-
-/// §38.9: data from a save/restart location, callable only from a
-/// cbStartOfRestart / cbEndOfRestart callback. xezim has no `$save` /
-/// `$restart`, so no restart is ever in progress: the call fails, returning
-/// 0 (no bytes) and reporting the error through `vpi_chk_error`.
-#[unsafe(no_mangle)]
-pub extern "C" fn vpi_get_data(id: c_int, data_loc: *mut libc::c_char, num_bytes: c_int) -> c_int {
-    let _ = (data_loc, num_bytes);
-    vpi_error(
-        vpi::ERROR,
-        format!(
-            "vpi_get_data(id {}): only callable while a restart is in progress, and xezim has \
-             no $save/$restart",
-            id
-        ),
-    );
-    0
-}
-
-/// §38.31: data into a save/restart location, callable only from a
-/// cbStartOfSave / cbEndOfSave callback. Fails outside one — always, in
-/// xezim — returning 0 and reporting through `vpi_chk_error`.
-#[unsafe(no_mangle)]
-pub extern "C" fn vpi_put_data(id: c_int, data_loc: *mut libc::c_char, num_bytes: c_int) -> c_int {
-    let _ = (data_loc, num_bytes);
-    vpi_error(
-        vpi::ERROR,
-        format!(
-            "vpi_put_data(id {}): only callable while a save is in progress, and xezim has no \
-             $save/$restart",
-            id
-        ),
-    );
-    0
 }
 
 #[cfg(test)]

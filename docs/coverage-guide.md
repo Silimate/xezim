@@ -247,6 +247,9 @@ axb : cross cp_a, cp_b {
 - **Automatic bins** (a coverpoint with no `bins`): one bin per value of the sampled
   expression's width, or `option.auto_bin_max` (default 64) equal ranges when there
   are more values than that. A 4-bit coverpoint has 16 bins; an `int` has 64.
+  An enum coverpoint instead has one bin per named constant, named
+  `auto[<constant>]`, however wide its base type is, and `option.auto_bin_max`
+  does not apply to it (§19.5.3).
   A coverpoint of a `real` expression has no automatic bins; its explicit bins
   match the sampled value numerically (`bins lo = {[0.0:1.5]};`) (§19.5).
 - **Array bins** `name[]`: one bin per value, named `name[<value>]`. `name[N]`: N bins
@@ -267,7 +270,11 @@ axb : cross cp_a, cp_b {
   combinations whose `cp` bin holds a value in `{v}`, and `with (expr)` those with a
   value tuple for which `expr` holds.
 - **Covergroup:** the average of its coverpoints and crosses, weighted by each
-  one's `option.weight` (default 1).
+  one's `option.weight` (default 1). A coverpoint or cross left with no bins
+  (every bin ignored, or an automatic bin emptied by `ignore_bins`) does not
+  contribute to that average; queried directly it returns 0.0, or 100.0 when
+  its `option.weight` is 0, with covered/total counts of 0/0 (§19.11.1,
+  §19.11.2).
 
 A hit on an `illegal_bins` value or transition is a run-time error: xezim prints
 `** Error: Illegal bin hit at value 7: cg.cp_s.bad` with the time and scope, like
@@ -391,6 +398,7 @@ The file for the [module example](#a-covergroup-in-a-module-sampled-on-a-clock):
 ```json
 {
   "sim_time": 40,
+  "test_status": true,
   "assertion_sites": 0,
   "assertion_pass_total": 0,
   "assertion_fail_total": 0,
@@ -407,6 +415,7 @@ The file for the [module example](#a-covergroup-in-a-module-sampled-on-a-clock):
 | Field | Meaning |
 |---|---|
 | `sim_time` | The time the run ended: the same number as the closing `Simulation finished at time N` line |
+| `test_status` | Whether the run ended cleanly: `false` after `$fatal` or `$stop`, `true` otherwise. `$error` is not included, because the process still exits 0 unless `--error-exit` asks otherwise. The value describes the run at the moment the file was written, so a `$coverage_save` snapshot taken before the failure says `true` |
 | `assertion_sites` | Number of entries in `assertions` |
 | `assertion_pass_total`, `assertion_fail_total` | The sums of the `pass` and `fail` fields of `assertions` |
 | `assertions` | One entry per assertion or cover statement, all instances added up; see below |
@@ -567,6 +576,12 @@ and line locations as the native results. Each term of a condition or expression
 is a `subExpr` with a bin for each of its rows, and a statement or arm that the
 JSON marks `excluded` is an excluded bin. A scope is located at its first counted
 line.
+
+The `historyNodes` record's `testStatus` is the run's own verdict: it follows
+`test_status` from the database, so a run that ended in `$fatal` or `$stop`
+exports `testStatus="false"` even when no assertion failed. A database written
+before `test_status` existed has no verdict, and only then does the export fall
+back to `assertion_fail_total == 0`.
 
 This is an export of the current run, not a UCISDB implementation. Toggle and
 covergroup XML export are not yet available: their native records currently
@@ -1521,13 +1536,24 @@ every run of a design. Toggles add up per bit in the same way, from
   UCIS databases. The XML exporter supports statement, branch, condition,
   expression, FSM and assertion records; see
   [UCIS 1.0 XML export](#ucis-10-xml-export).
-- Text or HTML coverage reports, and merging results across runs (the native
-  JSON files can be added up with `jq`: see [Several runs](#several-runs) and
-  [Adding runs together](#adding-code-coverage-runs-together)).
-- The coverage system functions `$coverage_control`, `$coverage_get`,
-  `$coverage_get_max`, `$coverage_merge`, `$coverage_save`, `$set_coverage_db_name`
-  and `$load_coverage_db`. They print `Warning: unknown system task '<name>' ignored`
-  once, and the functions return 0.
+- Text or HTML coverage reports, UCIS database read/merge, and the UCIS C
+  API are unsupported. Native JSON databases can still be added across runs
+  with `jq`: see [Several runs](#several-runs) and
+  [Adding code coverage runs together](#adding-code-coverage-runs-together).
+- `$load_coverage_db(<name>)` and `$coverage_merge(<type>, <name>)` restore
+  persisted counters into a later run of the matching design. The full
+  database path restores covergroup samples together with statement, FSM
+  state, toggle, assertion, branch, condition, expression and FSM
+  transition counters; the type-specific paths currently cover the standard
+  statement, FSM state, toggle and assertion kinds. Site identity is a
+  module/scope/source-and-counter-layout signature match, not yet a stable
+  source-level site id, and additional database metadata remains deferred to
+  later schema work.
+- The implemented coverage tasks/functions (`$coverage_control`,
+  `$coverage_get`, `$coverage_get_max`, `$coverage_save`,
+  `$set_coverage_db_name`) report the global aggregate only: the `scope` and
+  `name` arguments are accepted but ignored, and no per-scope or per-site
+  lookup is performed yet.
 - `coverage save` and `coverage report` in a `-do` script: ignored with a warning;
   the results are in `xezim_cov.json`.
 

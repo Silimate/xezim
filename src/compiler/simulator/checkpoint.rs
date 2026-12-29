@@ -69,6 +69,7 @@ use serde::ser::{SerializeSeq, Serializer};
 // §32.4.4: SDF receiver-bit interconnect delays.
 // §16.13: SvaClockedSite::sub_clocks, SvaNfa::clk and SvaEdge::Sync (multiclocked sequences).
 // §16.13.6: SvaClockedSite::seq_endpoint (a sequence's end-point record) and ::seq_reads.
+// §16.9.11 / §16.13.5: SeqEndpoint::ends and ::consumed windows; SvaEdge::Endpoint.
 // §38.34: PendingPut::sticky and active sticky deposits.
 // §6.21: block scopes retain reference-formal bindings hidden by local declarations.
 // §15.4: Expanded type records for queued and parked mailbox messages.
@@ -97,8 +98,33 @@ use serde::ser::{SerializeSeq, Serializer};
 // §32.4.1: ModulePaths::moved.
 // §8.25: PreboundCompiledMethod::is_type_param_result and ::returns_type_param.
 // §12.4–12.6: compiled case checks, delayed violations and pattern types.
-// Downstream assertion counts and coverage state accompany upstream's scheduler state.
-const MAGIC: &[u8; 8] = b"XZCKPT\x00\x81";
+// §40.3.2: per-instance coverage controls and assertion counts.
+// §16.14.6.1: per-attempt automatic locals and timing metadata.
+// §30.7.3: PathRt::pulse_percent.
+// §4.9.1, §10.3.3: CombItem::ContAssign records whether the source gives a delay.
+// §4.4.2.2: Simulator::late_dirty, the nets a zero-delay loop left stopped.
+// §31.4.3: TcKind::FullSkew::remain_active. §31.9: TimingCheckRt::neg, TcCold::delayed and
+// Simulator::neg_timing.
+// §38.36.3: CheckpointFile::vpi.
+// §20.16: Simulator::pla_calls.
+// §40.5.3: per-directive assertion coverage controls.
+// §40.5.3: assertion masks now override the enclosing scope in either direction.
+// §23.8: process bytecode stores the scope of hierarchical function calls.
+// 0x5d adds the sparse INTERCONNECT rise delays.
+// §13.5.2: PreboundCompiledMethod::frame_formals and the call insns' frame_args.
+// §31: TcCold::site, shared by the checks of an instance.
+// §13.5.2: PreboundCompiledMethod::frame_leaves.
+// Pending assertion scopes, delayed bit samples and sequence endpoint windows.
+// §10.4.2: pending class writes carry their scheduling specialization.
+// §7.8.4, §7.9.11: associative key state domains and compound defaults.
+// §19.3/§19.4: Simulator::cg_member_waiters and ::cg_member_polling.
+// §19.5.1.2: per-instance bin set values.
+// Virtual interface declarations in the method admission table.
+// Struct cells, formatted output operands and method admission layouts.
+// Clock event lists, sampled sites and the original clock for output skew.
+// Downstream assertion counts and coverage state accompany upstream's scheduler state: the
+// seventh byte is 1 downstream, so no number upstream takes later collides.
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xb7";
 
 #[derive(Default)]
 struct Session {
@@ -585,6 +611,8 @@ struct CheckpointFile {
     /// Each state field in `checkpoint_state!` order, then the special ones.
     fields: Vec<(String, Vec<u8>)>,
     files: Vec<OpenFile>,
+    /// The data and restart callbacks of the VPI applications.
+    vpi: super::vpi_save::SavedVpi,
 }
 
 /// A file the design had open, to open again at the same position.
@@ -1079,6 +1107,13 @@ impl Simulator {
 
     /// Write a checkpoint of the state at the end of the current slot.
     pub(super) fn checkpoint_save(&mut self, path: &str) -> Result<(), String> {
+        self.vpi_save_start(path);
+        let saved = self.checkpoint_write(path);
+        self.vpi_save_end();
+        saved
+    }
+
+    fn checkpoint_write(&mut self, path: &str) -> Result<(), String> {
         use std::io::Write as _;
         self.checkpoint_requested = true;
         self.flush_file_writes();
@@ -1111,12 +1146,13 @@ impl Simulator {
             out.push(("code_cov.rest".into(), enc(&rest)?));
             Ok(out)
         })?;
-        let file = CheckpointFile {
+        let mut file = CheckpointFile {
             build: build_id(),
             design: self.design_digest(),
             time: self.time,
             fields,
             files,
+            vpi: self.vpi_save_state(),
         };
         // Written beside the target and renamed over it, so a failed save
         // leaves an earlier checkpoint of the same name intact.
@@ -1126,16 +1162,21 @@ impl Simulator {
         )
         .map_err(|e| e.to_string())?;
         let tmp = stage.path().join("checkpoint");
-        let write = || -> std::io::Result<()> {
+        let write = |file: &CheckpointFile| -> std::io::Result<()> {
             let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             w.write_all(MAGIC)?;
             let mut z = zstd::stream::Encoder::new(w, 3)?;
-            bincode::serde::encode_into_std_write(&file, &mut z, xezim_core::xez_bincode_config())
+            bincode::serde::encode_into_std_write(file, &mut z, xezim_core::xez_bincode_config())
                 .map_err(std::io::Error::other)?;
             z.finish()?.flush()?;
             std::fs::rename(&tmp, path)
         };
-        write().map_err(|e| e.to_string())?;
+        write(&file).map_err(|e| e.to_string())?;
+        // cbEndOfSave runs once the file is there, and may add data to it.
+        if let Some(vpi) = self.vpi_save_written(&file.vpi) {
+            file.vpi = vpi;
+            write(&file).map_err(|e| e.to_string())?;
+        }
         audit::write_digests(self, &format!("{path}.save"));
         Ok(())
     }
@@ -1172,6 +1213,7 @@ impl Simulator {
         if file.design != self.design_digest() {
             return Err("taken from a different design".into());
         }
+        self.vpi_restart_start(path, file.vpi);
         // Open handles of a `$restart` close first.
         self.flush_file_writes();
         self.file_handles.clear();
@@ -1204,6 +1246,8 @@ impl Simulator {
                     *plan = CombPlan::Unresolved;
                 }
             }
+            // This run's native code has no annotated net delays (§32.9).
+            self.drop_annotated_plans();
             self.refill_inline_bits(inline_bits)?;
             refill_in_place(&mut self.signal_has_xz, has_xz, "signal_has_xz")?;
             #[cfg(feature = "jit")]
@@ -1251,8 +1295,12 @@ impl Simulator {
         self.rebuild_parent_children();
         self.event_queue.rebuild_index();
         self.rebuild_fork_signal_capture_index();
-        self.static_block_decl_names =
-            self.static_block_decls.values().flatten().cloned().collect();
+        self.static_block_decl_names = self
+            .static_block_decls
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         self.reopen_files(file.files)?;
         self.unresolved_force_count = self.active_force_exprs.iter()
             .filter(|entry| entry.has_unresolved_reads).count();
@@ -1267,6 +1315,11 @@ impl Simulator {
         self.proc_assign_refresh_done_gen = self.force_epoch_gen;
         // §10.6.2: the writers index is built from the restored entry table.
         self.comb_writer_index = None;
+        // §16.5: the clock cells of the restored sites are indexed again.
+        self.sva_scan = SvaScan::default();
+        // §16.5.1: the restored samples are compared with every cell at the
+        // next slot (the watch flags are not saved).
+        self.sva_preponed_watched = false;
         // Caches keyed by an address in the run that wrote the checkpoint.
         self.recv_call_memo.clear();
         // §23.10: the scopes that have parameters come from the restored table.
@@ -1289,6 +1342,9 @@ impl Simulator {
         self.rehook_cond_waiter_signals();
         self.build_mux_guards();
         self.method_plans.borrow_mut().clear();
+        self.two_state_name_memo.borrow_mut().clear();
+        self.class_scope_memo.borrow_mut().clear();
+        *self.type_name_index.borrow_mut() = None;
         self.fsm_clobber_cache.clear();
         // Annex D.9 / §8.3: this derived index borrows the class table.
         // Serializing its Arc values duplicates every declaring class for
@@ -1318,8 +1374,17 @@ impl Simulator {
             count.set(0);
         }
         super::super::interrupt::publish_sim_time(self.time);
+        // The restored processes are classified afresh by the lean resume.
+        self.lean_ineligible = PidBitSet::default();
+        self.lean_shape_ok = PidBitSet::default();
+        self.quiet_miss = PidBitSet::default();
+        self.quiet_miss_skips = 0;
+        // §4.4.2.2: what the stopped loops keep beside `late_dirty`, from
+        // the restored entry table and overrides.
+        self.rebuild_late_records();
         self.checkpoint_restored = true;
         audit::write_digests(self, &format!("{path}.restore"));
+        self.vpi_restart_done();
         Ok(())
     }
 
@@ -1525,6 +1590,7 @@ checkpoint_state!(
     queue_elem_ids,
     await_waiters,
     bit_sens_pending,
+    delayed_bit_reads,
     block_scope_saves,
     case_ctl,
     case_ctl_by_entry,
@@ -1533,6 +1599,8 @@ checkpoint_state!(
     cg_event_waiters,
     cg_heap,
     cg_instance_event_waiters,
+    cg_member_waiters,
+    cg_member_polling,
     cg_named_event_waiters,
     cg_tree_roots_buf,
     cg_type_options,
@@ -1574,6 +1642,7 @@ checkpoint_state!(
     clocking_snapshots,
     clocking_tick_cache,
     code_cov_hits,
+    coverage_control,
     coll_member_names,
     collection_dim_cache,
     comb_dep_edges,
@@ -1752,6 +1821,7 @@ checkpoint_state!(
     join_waiters,
     killed_pids,
     last_vif_return,
+    late_dirty,
     late_resume_epoch,
     lhs_leaf_width_cache,
     local_coll_rows_live,
@@ -1796,6 +1866,8 @@ checkpoint_state!(
     modclass_colls,
     modclass_insts,
     module_paths,
+    neg_timing,
+    pla_calls,
     monitor,
     monitor_arg_prev,
     monitor_m_suffix,
@@ -1944,6 +2016,7 @@ checkpoint_state!(
     saw_stop,
     scope_hint_ids,
     sdf_delays,
+    sdf_interconnect_rise,
     sdf_interconnect_bits,
     select_store_copies,
     self_latch,
@@ -2110,6 +2183,7 @@ checkpoint_state!(
     module.unpacked_decl_dims,
     module.var_decl_types,
     module.wildcard_assoc_arrays,
+    module.assoc_two_state_keys,
 );
 
 /// `XEZIM_CKPT_AUDIT=<file>`: the digest of each field of the simulator,

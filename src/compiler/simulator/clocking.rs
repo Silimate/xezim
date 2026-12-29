@@ -4,6 +4,22 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// An unpacked-array clocking input: its block's key, its name in the block,
+/// the net it samples and its number of unpacked dimensions.
+pub(super) struct ClockingArray {
+    pub(super) cb: String,
+    pub(super) vis: String,
+    pub(super) net: String,
+    pub(super) dims: usize,
+}
+
+impl ClockingArray {
+    /// The hidden sample's name without a select.
+    pub(super) fn sample(&self) -> String {
+        format!("{}{}.{}", CB_SAMPLE_PREFIX, self.cb, self.vis)
+    }
+}
+
 impl Simulator {
     /// §9.4.2, Table 9-2: edges use the clock's least significant bit,
     /// including transitions to and from X/Z. An unqualified event observes
@@ -16,7 +32,7 @@ impl Simulator {
         }
     }
 
-    fn clocking_level(value: &Value) -> u8 {
+    pub(super) fn clocking_level(value: &Value) -> u8 {
         match value.get_bit(0) {
             LogicBit::Zero => 0,
             LogicBit::One => 1,
@@ -81,7 +97,7 @@ impl Simulator {
             // The unified delayed-NBA map is ordered by (due_time, seq); only
             // the due-now window matters, and within it only partial entries
             // select bits (a whole write is handled as a plain whole drive).
-            for (&(t, seq), payload) in &self.delayed_nba_map {
+            for (&(t, seq), payload) in self.delayed_nba_map.iter() {
                 if t == when {
                     if let DelayedNba::Partial(e) = payload
                         && self.nba_entry_writes(e, id)
@@ -316,40 +332,330 @@ impl Simulator {
         range
     }
 
-    /// §14.3: the element signals (`net[i]`, with `i`) of clockvar net `net`
-    /// when it is a one-dimensional unpacked array, which has no signal under
-    /// its own name; `None` for any other net.
-    pub(super) fn clocking_array_elems(&self, net: &str) -> Option<Vec<(i64, String)>> {
+    /// §14.3: the element signals (`net[i]`, with their select `[i]`) of
+    /// clockvar net `net` when it is an unpacked array, which has no signal
+    /// under its own name; `None` for any other net.
+    pub(super) fn clocking_array_elems(&self, net: &str) -> Option<Vec<(String, String)>> {
         if self.signal_name_to_id.contains_key(net) {
             return None;
         }
-        let (lo, hi, _) = self.array_bounds_opt(net)?;
-        Some((lo..=hi).map(|i| (i, format!("{}[{}]", net, i))).collect())
+        let sels = Self::clocking_array_selects(&self.module, net).or_else(|| {
+            let (lo, hi, _) = self.array_bounds_opt(net)?;
+            Some((lo..=hi).map(|i| format!("[{i}]")).collect())
+        })?;
+        Some(
+            sels.into_iter()
+                .map(|s| {
+                    let elem = format!("{net}{s}");
+                    (s, elem)
+                })
+                .collect(),
+        )
+    }
+
+    /// The selects (`[1]`, `[1][0]`) of every element of the fixed unpacked
+    /// array `net`.
+    pub(super) fn clocking_array_selects(
+        module: &ElaboratedModule,
+        net: &str,
+    ) -> Option<Vec<String>> {
+        let dims: Vec<(i64, i64)> = if let Some(&(lo, hi, _)) = module.arrays.get(net) {
+            vec![(lo, hi)]
+        } else if let Some(&(a, b, _)) = module.arrays_2d.get(net) {
+            vec![a, b]
+        } else {
+            module.arrays_nd.get(net)?.0.clone()
+        };
+        let mut out = vec![String::new()];
+        for (lo, hi) in dims {
+            out = out
+                .iter()
+                .flat_map(|s| (lo..=hi).map(move |i| format!("{s}[{i}]")))
+                .collect();
+        }
+        Some(out)
+    }
+
+    /// The hidden sample `net`, the clock or the source of an input of a
+    /// clocking block declared in `scope`, names when it is an input of
+    /// another block (`c1.a`), else `None`.
+    pub(super) fn clocking_net_sample(&self, net: &str, scope: Option<&str>) -> Option<String> {
+        if self.signal_name_to_id.contains_key(net) {
+            return None;
+        }
+        let (block, input) = net.rsplit_once('.')?;
+        let sample = |block: &str| {
+            let decl = self.module.clocking_blocks.get(block)?;
+            decl.signals.iter().find(|s| {
+                !matches!(s.direction, crate::ast::types::PortDirection::Output)
+                    && s.name.name.rsplit('.').next() == Some(input)
+            })?;
+            let mirror = Self::clocking_mirror_name(&self.module, block, input);
+            self.signal_name_to_id
+                .contains_key(mirror.as_str())
+                .then_some(mirror)
+        };
+        sample(block)
+            .or_else(|| {
+                self.scopes_to_instance(scope?)
+                    .find_map(|s| sample(&format!("{s}.{block}")))
+            })
+            .or_else(|| {
+                let segs: Vec<&str> = block.split('.').collect();
+                sample(&Self::rooted_clocking_key(&self.module, &segs)?)
+            })
+    }
+
+    /// The net a clocking signal is bound to (§14.3 renaming included).
+    pub(super) fn clocking_signal_net(sig: &crate::ast::decl::ClockingSignal) -> String {
+        sig.bound_to
+            .as_ref()
+            .and_then(Self::flatten_member_path)
+            .map(|segs| segs.join("."))
+            .unwrap_or_else(|| sig.name.name.clone())
+    }
+
+    /// §14.13: a select chain over an unpacked-array clocking input
+    /// (`cb.v[1]`, `gen[0].cb.v[i][2]`): the input, the chain's indices,
+    /// outermost dimension first, and whether they are the whole chain. A
+    /// part select or a member ends the indices.
+    pub(super) fn clocking_array_chain<'e>(
+        &self,
+        e: &'e Expression,
+    ) -> Option<(ClockingArray, Vec<&'e Expression>, bool)> {
+        if self.clocking_array_leaves.is_empty() {
+            return None;
+        }
+        let mut indices: Vec<&Expression> = Vec::new();
+        let mut exact = true;
+        let mut cur = Self::peel_parens(e);
+        loop {
+            match &cur.kind {
+                ExprKind::Index { expr, index } => {
+                    indices.push(index);
+                    cur = expr;
+                }
+                ExprKind::RangeSelect(r) => {
+                    indices.clear();
+                    exact = false;
+                    cur = &r.expr;
+                }
+                // A member of a packed structure element (`cb.v[1].x`).
+                ExprKind::MemberAccess(m) if matches!(m.expr.kind, ExprKind::Index { .. }) => {
+                    if Self::clocking_term_segs(cur).is_some_and(|segs| {
+                        let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                        self.clocking_array_base(&segs).is_some()
+                    }) {
+                        break;
+                    }
+                    indices.clear();
+                    exact = false;
+                    cur = &m.expr;
+                }
+                _ => break,
+            }
+        }
+        indices.reverse();
+        let segs: Vec<String> = match &cur.kind {
+            // The flat spelling, with the selects on the segments. The array
+            // can be followed by a member of its element (`cb.v[1].x`).
+            ExprKind::Ident(h) => {
+                let last = h.path.len() - 1;
+                let at = (1..=last).find(|&k| {
+                    self.clocking_array_leaves.contains(h.path[k].name.name.as_str())
+                        && (k == last || !h.path[k].selects.is_empty())
+                })?;
+                if at < last {
+                    indices.clear();
+                    exact = false;
+                }
+                let mut head: Vec<&Expression> = h.path[at].selects.iter().collect();
+                head.extend(indices);
+                indices = head;
+                let mut segs = Vec::with_capacity(at + 1);
+                for (k, seg) in h.path[..=at].iter().enumerate() {
+                    let mut name = seg.name.name.clone();
+                    if k < at {
+                        for select in &seg.selects {
+                            use std::fmt::Write as _;
+                            let _ = write!(name, "[{}]", Self::try_const_u64(select)?);
+                        }
+                    }
+                    segs.push(name);
+                }
+                segs
+            }
+            _ => Self::flatten_member_path(cur).or_else(|| Self::clocking_term_segs(cur))?,
+        };
+        let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        Some((self.clocking_array_base(&segs)?, indices, exact))
+    }
+
+    fn clocking_array_base(&self, segs: &[&str]) -> Option<ClockingArray> {
+        let (leaf, owner) = segs.split_last()?;
+        if !self.clocking_array_leaves.contains(*leaf) {
+            return None;
+        }
+        // §23.8: a local handle or class property can hide a bare block
+        // name. Leave its array members to ordinary object lookup.
+        if let [name] = owner
+            && self.data_name_shadows_iface(name)
+        {
+            return None;
+        }
+        let cb = self.resolve_clocking_key(owner)?;
+        let signals = &self.module.clocking_blocks.get(&cb)?.signals;
+        let sig = signals.iter().find(|s| s.name.name == *leaf).or_else(|| {
+            signals
+                .iter()
+                .find(|s| s.name.name.rsplit('.').next() == Some(*leaf))
+        })?;
+        let net = Self::clocking_signal_net(sig);
+        let m = &self.module;
+        let dims = if m.arrays.contains_key(&net) {
+            1
+        } else if m.arrays_2d.contains_key(&net) {
+            2
+        } else {
+            m.arrays_nd.get(&net)?.0.len()
+        };
+        Some(ClockingArray {
+            cb,
+            vis: sig.name.name.clone(),
+            net,
+            dims,
+        })
+    }
+
+    /// Hand `f` every element of an array clocking input among the operands
+    /// of `e`.
+    pub(super) fn clocking_array_operands<'e>(
+        &self,
+        e: &'e Expression,
+        f: &mut impl FnMut(&'e Expression),
+    ) {
+        if self.clocking_array_leaves.is_empty() {
+            return;
+        }
+        if self.clocking_array_chain(e).is_some() {
+            return f(e);
+        }
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                self.clocking_array_operands(x, f)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.clocking_array_operands(left, f);
+                self.clocking_array_operands(right, f);
+            }
+            ExprKind::Conditional { condition, then_expr, else_expr } => {
+                self.clocking_array_operands(condition, f);
+                self.clocking_array_operands(then_expr, f);
+                self.clocking_array_operands(else_expr, f);
+            }
+            ExprKind::Concatenation(parts) => {
+                parts.iter().for_each(|x| self.clocking_array_operands(x, f));
+            }
+            ExprKind::SystemCall(call) => {
+                call.args.iter().for_each(|x| self.clocking_array_operands(x, f));
+            }
+            _ => {}
+        }
+    }
+
+    /// §14.13, §9.4.2: the terms of an event on `e`, an element of an
+    /// unpacked-array clocking input or bits of one, and whether the one term
+    /// is the whole element. The event is on the element's sample, which
+    /// changes at the clocking event only.
+    pub(super) fn clocking_array_event(
+        &self,
+        e: &Expression,
+        edge: EdgeKind,
+        iff: Option<Rc<Expression>>,
+    ) -> Option<(Vec<Sensitivity>, bool)> {
+        let (array, indices, exact) = self.clocking_array_chain(e)?;
+        let base = array.sample();
+        let term = |signal_name: String| Sensitivity {
+            signal_name,
+            edge,
+            iff: iff.clone(),
+            value_of: None,
+        };
+        // Every index constant: the one element, whose own sample carries
+        // the edge unless a further select picks bits of it.
+        if indices.len() >= array.dims
+            && let Some(elem) =
+                indices[..array.dims]
+                    .iter()
+                    .try_fold(base.clone(), |elem, index| {
+                        let i = Self::constant_array_index(index, &self.module)?;
+                        Some(format!("{elem}[{i}]"))
+                    })
+            && self.signal_name_to_id.contains_key(elem.as_str())
+        {
+            return Some((vec![term(elem)], exact && indices.len() == array.dims));
+        }
+        let mut out: Vec<Sensitivity> = Self::clocking_array_selects(&self.module, &array.net)?
+            .into_iter()
+            .map(|sel| term(format!("{base}{sel}")))
+            .collect();
+        for index in indices {
+            if matches!(index.kind, ExprKind::Number(_)) {
+                continue;
+            }
+            let on_index = EventControl::EventExpr(vec![crate::ast::stmt::EventExpr {
+                edge: None,
+                expr: index.clone(),
+                iff: None,
+                span: index.span,
+            }]);
+            for s in self.event_to_sens(&on_index) {
+                if self.signal_name_to_id.contains_key(s.signal_name.as_str()) {
+                    out.push(term(s.signal_name));
+                }
+            }
+        }
+        Some((out, false))
     }
 
     /// The edge and post-edge delay of a §14.3 edge output skew
-    /// (`output negedge`, `output negedge #d`) for `net` of block `cb`, or
-    /// None when its skew is a plain delay. `raw` is the clocking-visible name.
-    pub(super) fn clocking_drive_edge(
-        &self,
-        cb: &str,
-        raw: &str,
-        net: &str,
-    ) -> Option<(EdgeKind, u64)> {
+    /// (`output negedge`, `output negedge #d`) of clockvar `raw` of block
+    /// `cb`, or None when its skew is a plain delay.
+    pub(super) fn clocking_drive_edge(&self, cb: &str, raw: &str) -> Option<(EdgeKind, u64)> {
         // §14.4: aliases of one net may declare different skews. Pending
         // drives retain their original clockvar, rather than recovering an
         // arbitrary alias from the shared physical net.
-        let per_sig = |m: &HashMap<String, u64>| m.get(raw).or_else(|| m.get(net)).copied();
+        let clockvar = Self::clockvar_key(raw);
         if let Some(e) = self
             .clocking_sig_out_edge
             .get(cb)
-            .and_then(|m| m.get(raw).or_else(|| m.get(net)))
+            .and_then(|m| m.get(clockvar))
         {
-            let d = self.clocking_sig_out_skew.get(cb).and_then(per_sig);
-            return e.map(|e| (e, d.unwrap_or(0)));
+            let d = self
+                .clocking_sig_out_skew
+                .get(cb)
+                .and_then(|m| m.get(clockvar));
+            return e.map(|e| (e, d.copied().unwrap_or(0)));
         }
         let e = self.clocking_out_edge.get(cb).copied()?;
         Some((e, self.clocking_out_skew.get(cb).copied().unwrap_or(0)))
+    }
+
+    /// §14.4: the delay of a plain output skew of clockvar `raw` of block `cb`.
+    pub(super) fn clocking_drive_skew(&self, cb: &str, raw: &str) -> u64 {
+        self.clocking_sig_out_skew
+            .get(cb)
+            .and_then(|m| m.get(Self::clockvar_key(raw)))
+            .or_else(|| self.clocking_out_skew.get(cb))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The key of a clockvar in the skew tables of its block. The block of an
+    /// instance or of a generate block names a clockvar by the path of its
+    /// signal (`i.o`), and a drive by the clockvar's own name (`o`).
+    pub(super) fn clockvar_key(name: &str) -> &str {
+        name.rsplit('.').next().unwrap_or(name)
     }
 
     /// Assign a clocking output's net now, with the width and signedness
@@ -505,37 +811,6 @@ impl Simulator {
     /// The skew map is keyed by the clockvar's own name; a renamed clockvar
     /// (`output #2 q = q_drv;`) queues its drive under the bound net, so the
     /// alias map is consulted the other way round (#824).
-    /// §14.5: `sel` (`bus[3:0]`, `mem[2][7:4]`) applied to `base`, the
-    /// sampled value of the net under the selects: the base is swapped for
-    /// the saved value and the select chain evaluated as usual.
-    fn apply_bound_select(&mut self, sel: &Expression, base: Value) -> Value {
-        fn swap_base(e: &mut Expression, saved: Expression) {
-            match &mut e.kind {
-                ExprKind::Index { expr, .. }
-                    if Simulator::select_chain_base(expr).is_some() =>
-                {
-                    swap_base(expr, saved)
-                }
-                ExprKind::RangeSelect(__z)
-                    if Simulator::select_chain_base(&__z.expr).is_some() =>
-                {
-                    swap_base(&mut *__z.expr, saved)
-                }
-                ExprKind::Index { expr, .. } => {
-                    **expr = saved;
-                 },
-            ExprKind::RangeSelect(bx_range_select1) => {let expr = &mut bx_range_select1.expr;
-                    **expr = saved;
-                 }
-                _ => *e = saved,
-            }
-        }
-        let saved = self.make_intra_saved_expr(base, sel.span);
-        let mut e = sel.clone();
-        swap_base(&mut e, saved);
-        self.eval_expr(&e)
-    }
-
     /// §14.5: the signals an expression bound to a clocking input reads, in
     /// first-use order. A name that is not a signal (a parameter folded
     /// away, a function) is left to the expression.
@@ -668,7 +943,46 @@ impl Simulator {
         }
     }
 
+    /// How many clocking blocks sample before one clocked by `clk` can tick.
+    fn clocking_clock_depth(&self, clk: &str) -> usize {
+        let mut clk = clk;
+        let mut depth = 0;
+        // Blocks that clock each other never tick: stop after each was seen.
+        while depth <= self.clocking_meta.len()
+            && let Some((block, _)) = clk
+                .strip_prefix(CB_SAMPLE_PREFIX)
+                .and_then(|n| n.rsplit_once('.'))
+            && let Some((next, _)) = self.clocking_block_of_sample(block)
+        {
+            depth += 1;
+            clk = next;
+        }
+        depth
+    }
+
+    /// The block whose sample is named `<key>.<input>`: an input of an
+    /// instance's block keeps its path (`i.cb.i.a`).
+    fn clocking_block_of_sample(&self, path: &str) -> Option<&(String, Vec<(String, bool)>)> {
+        let mut key = path;
+        loop {
+            if let Some(meta) = self.clocking_meta.get(key) {
+                return Some(meta);
+            }
+            key = key.rsplit_once('.')?.0;
+        }
+    }
+
+    #[inline]
     pub(super) fn tick_clocking_blocks(&mut self) {
+        // Idle: the body below would return at once.
+        if self.clocking_meta.is_empty() {
+            return;
+        }
+        self.tick_clocking_blocks_slow()
+    }
+
+    #[inline(never)]
+    fn tick_clocking_blocks_slow(&mut self) {
         if self.clocking_meta.is_empty() {
             return;
         }
@@ -691,7 +1005,19 @@ impl Simulator {
                         .copied()
                         .unwrap_or(EdgeKind::Posedge);
                     let prev = self.clocking_prev_clock.get(&cb).copied().unwrap_or(2);
+                    let block = match self.default_clocking_cb.as_ref() {
+                        Some(name) if cb.starts_with("__xz_default_clocking") => name,
+                        _ => &cb,
+                    };
+                    let skew = self
+                        .module
+                        .clocking_blocks
+                        .get(block)
+                        .and_then(|cd| cd.skew_clock.as_ref())
+                        .and_then(|clock| self.signal_name_to_id.get(clock.name.as_str()))
+                        .map(|&sid| (sid, Self::clocking_level(&self.signal_table[sid])));
                     ClockingTick {
+                        skew,
                         cb,
                         clk,
                         id,
@@ -700,6 +1026,14 @@ impl Simulator {
                     }
                 })
                 .collect();
+            // A block whose clock is another block's input ticks after that
+            // block has sampled, in the same time slot.
+            let depths: HashMap<String, usize> = self
+                .clocking_tick_cache
+                .iter()
+                .map(|t| (t.cb.clone(), self.clocking_clock_depth(&t.clk)))
+                .collect();
+            self.clocking_tick_cache.sort_by_key(|t| depths[&t.cb]);
         }
         let mut cache = std::mem::take(&mut self.clocking_tick_cache);
         for ent in cache.iter_mut() {
@@ -712,8 +1046,14 @@ impl Simulator {
             };
             let prev = ent.prev;
             ent.prev = cur;
-            if !self.clocking_edge_out_pending.is_empty() && prev != cur {
-                self.mature_edge_skew_drives(&ent.cb, prev, cur);
+            let (before, after) = if let Some((sid, previous)) = &mut ent.skew {
+                let level = Self::clocking_level(&self.signal_table[*sid]);
+                (std::mem::replace(previous, level), level)
+            } else {
+                (prev, cur)
+            };
+            if !self.clocking_edge_out_pending.is_empty() && before != after {
+                self.mature_edge_skew_drives(&ent.cb, before, after);
             }
             // §14.3: advance on the block's declared clock edge (posedge by
             // default; negedge / any-edge when so declared).
@@ -733,23 +1073,17 @@ impl Simulator {
             // §14.16 `##N` drives: one clocking event elapsed — mature any
             // whose countdown hits zero (honoring output skew), keep the rest.
             if let Some(mut pend) = self.clocking_cycle_pending.remove(&cb) {
-                let dskew = self.clocking_out_skew.get(&cb).copied().unwrap_or(0);
                 let mut keep = Vec::new();
                 for (n, raw, net, val, target) in pend.drain(..) {
                     if n <= 1 {
-                        if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw, &net) {
+                        if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw) {
                             self.clocking_edge_out_pending
                                 .entry(cb.clone())
                                 .or_default()
                                 .push((net, val, edge, d, target));
                             continue;
                         }
-                        let skew = self
-                            .clocking_sig_out_skew
-                            .get(&cb)
-                            .and_then(|m| m.get(&raw))
-                            .copied()
-                            .unwrap_or(dskew);
+                        let skew = self.clocking_drive_skew(&cb, &raw);
                         if let Some(t) = target {
                             self.drive_clocking_select(&t, val, skew);
                         } else if let Some(&id) = self.signal_name_to_id.get(net.as_str()) {
@@ -771,9 +1105,8 @@ impl Simulator {
             // NOTE: Drive outputs BEFORE sampling inputs so that @(cb) waiters
             // see the new output values when they run in the Reactive region.
             if let Some(pending) = self.clocking_output_pending.remove(&cb) {
-                let dskew = self.clocking_out_skew.get(&cb).copied().unwrap_or(0);
                 for (raw, sig, val, target) in pending {
-                    if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw, &sig) {
+                    if let Some((edge, d)) = self.clocking_drive_edge(&cb, &raw) {
                         self.clocking_edge_out_pending
                             .entry(cb.clone())
                             .or_default()
@@ -784,12 +1117,7 @@ impl Simulator {
                     // `#0` drive on the plain net is scheduled like one made at
                     // this event so a later drive in the same time step replaces
                     // it (§14.16.2).
-                    let skew = self
-                        .clocking_sig_out_skew
-                        .get(&cb)
-                        .and_then(|m| m.get(&raw))
-                        .copied()
-                        .unwrap_or(dskew);
+                    let skew = self.clocking_drive_skew(&cb, &raw);
                     // §14.16.2: a select drive commits as a nonblocking
                     // update at any skew, `#0` included, so it takes its
                     // place among the other drives of the output that
@@ -862,7 +1190,7 @@ impl Simulator {
                         if !self.clocking_array_leaves.contains(leaf) {
                             self.clocking_array_leaves.insert(leaf.to_string());
                         }
-                        for (idx, e) in elems {
+                        for (sel, e) in elems {
                             let v = if skew == CB_SKEW_1STEP {
                                 self.clocking_preponed.get(&e).cloned()
                             } else if skew == 0 {
@@ -872,7 +1200,7 @@ impl Simulator {
                             }
                             .or_else(|| self.get_signal_value_by_name(&e));
                             if let Some(v) = v {
-                                snap.insert(format!("{}[{}]", vis, idx), v);
+                                snap.insert(format!("{vis}{sel}"), v);
                             }
                         }
                         continue;
@@ -896,7 +1224,7 @@ impl Simulator {
                         .and_then(|m| m.get(vis))
                         .cloned();
                     let v = match (v, bound_sel) {
-                        (Some(v), Some(sel)) => Some(self.apply_bound_select(&sel, v)),
+                        (Some(v), Some(sel)) => self.eval_over_sample(sig, v, &sel),
                         (v, _) => v,
                     };
                     if let Some(v) = v {
@@ -1059,7 +1387,17 @@ impl Simulator {
     /// Reactive region — after `apply_nba` + `tick_clocking_blocks` — so their
     /// continuations read post-edge design state and this cycle's `cb.<in>`
     /// samples (§14.13). Mirrors the Active-region waiter run loop.
+    #[inline]
     pub(super) fn drain_deferred_clocking_conts(&mut self) {
+        // Idle: the body below would return at once.
+        if self.deferred_clocking_guarded.is_empty() && self.deferred_clocking_conts.is_empty() {
+            return;
+        }
+        self.drain_deferred_clocking_conts_slow()
+    }
+
+    #[inline(never)]
+    fn drain_deferred_clocking_conts_slow(&mut self) {
         if !self.deferred_clocking_guarded.is_empty() {
             self.resolve_deferred_clocking_guards();
         }
@@ -1155,14 +1493,16 @@ impl Simulator {
         let i = self.imm_assert_inst(a, kind);
         let key = self.assert_insts[i].key;
         self.note_assert_label(key, label);
-        self.imm_assert_count(i, kind, passed);
+        let scope = self.running_instance_scope().to_owned();
+        self.imm_assert_count(i, kind, passed, &scope);
     }
 
     // silimate: an immediate or deferred outcome also counts in its instance's `assertion_instances` entry
     /// Count one outcome of `assert_insts[i]`, an immediate or deferred
     /// assertion of kind tag `kind`, there and in its statement's
-    /// `assertion_stats` entry.
-    pub(super) fn imm_assert_count(&mut self, i: usize, kind: u8, passed: bool) {
+    /// `assertion_stats` entry, unless coverage control stopped `scope`
+    /// (§40.3.2.1).
+    pub(super) fn imm_assert_count(&mut self, i: usize, kind: u8, passed: bool, scope: &str) {
         let ai = &mut self.assert_insts[i];
         let entry = self.assertion_stats.entry(ai.key).or_insert(AssertionStat {
             kind,
@@ -1170,10 +1510,13 @@ impl Simulator {
             pass_count: 0,
             fail_count: 0,
         });
+        if !self.coverage_control.record(scope, ai.key, passed) {
+            return;
+        }
         if passed {
-            entry.pass_count += 1;
+            entry.pass_count = entry.pass_count.saturating_add(1);
         } else {
-            entry.fail_count += 1;
+            entry.fail_count = entry.fail_count.saturating_add(1);
         }
         ai.attempts += 1;
         if passed {
@@ -1377,7 +1720,7 @@ impl Simulator {
     pub(super) fn flush_deferred_reports(&mut self, pid: usize) {
         self.deferred_asserts.retain(|report| report.pid != pid);
         if !self.pending_unique_violations.is_empty() {
-            self.pending_unique_violations.retain(|(p, _, _, _)| *p != pid);
+            self.pending_unique_violations.retain(|(p, ..)| *p != pid);
         }
     }
 
@@ -1415,12 +1758,323 @@ impl Simulator {
             }
         }
         let Some(target) = target else {
-            return false;
+            // A compiled edge block runs without its named-block chain
+            // on `m_scope_stack`, so a bare `disable a1` inside
+            // `begin : b1` resolves against `%m` = the instance alone
+            // and no candidate spells `t.b1.a1`. Fall back to the
+            // same-instance reports carrying that label; when several
+            // share it, the ones this process queued are the lexically
+            // visible ones.
+            if segments.len() != 1 {
+                return false;
+            }
+            let suffix = format!(".{name}");
+            let labelled: Vec<usize> = self
+                .deferred_asserts
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    d.ctl.label.as_deref() == Some(name.as_str())
+                        && d.scope_path.ends_with(&suffix)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let mine: Vec<usize> = labelled
+                .iter()
+                .copied()
+                .filter(|&i| self.deferred_asserts[i].pid == self.current_pid)
+                .collect();
+            // Without a report of our own, only cancel when every
+            // labelled report names one scope: that is the lexically
+            // visible assertion, not a same-labelled one elsewhere.
+            let one_scope = labelled
+                .first()
+                .is_some_and(|&i| {
+                    labelled
+                        .iter()
+                        .all(|&j| self.deferred_asserts[j].scope_path == self.deferred_asserts[i].scope_path)
+                });
+            let matched = if !mine.is_empty() {
+                mine
+            } else if one_scope {
+                labelled
+            } else {
+                return false;
+            };
+            let mut idx = 0usize;
+            self.deferred_asserts.retain(|_| {
+                let keep = !matched.contains(&idx);
+                idx += 1;
+                keep
+            });
+            return true;
         };
         self.deferred_asserts.retain(|d| {
             d.ctl.label.is_none() || (d.scope_path != target && d.scope_path != name)
         });
         true
+    }
+
+    /// The qualified spellings a `disable` target may name, innermost
+    /// scope first: the target under each prefix of the disabling
+    /// statement's `%m` path, then the target as written (a hierarchical
+    /// name, or `$root.`-anchored). Also returns the target as written.
+    /// `None` when a select does not evaluate to an index.
+    fn disable_target_candidates(
+        &mut self,
+        target: &crate::ast::expr::HierarchicalIdentifier,
+    ) -> Option<(String, Vec<String>)> {
+        let mut segments = Vec::with_capacity(target.path.len());
+        for part in &target.path {
+            let mut segment = part.name.name.clone();
+            for select in &part.selects {
+                let index = self.eval_expr(select).to_i64()?;
+                segment.push_str(&format!("[{index}]"));
+            }
+            segments.push(segment);
+        }
+        let name = segments.join(".");
+        let scope = self.m_path();
+        let mut out: Vec<String> = std::iter::successors(Some(scope.as_str()), |p| {
+            p.rsplit_once('.').map(|(outer, _)| outer)
+        })
+        .map(|prefix| format!("{prefix}.{name}"))
+        .collect();
+        if let Some(stripped) = name.strip_prefix("$root.") {
+            out.push(stripped.to_string());
+        }
+        out.push(name.clone());
+        Some((name, out))
+    }
+
+    /// §16.14.6.4: `disable <assertion-label>` clears the pending
+    /// (not yet matured) procedural instances of that assertion; other
+    /// assertions' pending instances remain, and matured instances are
+    /// not impacted. Returns true when the target names a registered
+    /// procedural concurrent assertion, so the disable is consumed
+    /// here rather than unwinding a block of that name.
+    pub(super) fn disable_procedural_assertion(
+        &mut self,
+        target: &crate::ast::expr::HierarchicalIdentifier,
+    ) -> bool {
+        if self.sva_sites.is_empty() {
+            return false;
+        }
+        let Some((name, candidates)) = self.disable_target_candidates(target) else {
+            return false;
+        };
+        let mut matched: Vec<usize> = self
+            .sva_sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| {
+                site.procedural
+                    && candidates.iter().any(|c| {
+                        c == &site.disable_scope
+                            || (!site.m_chain.is_empty()
+                                && *c
+                                    == format!(
+                                        "{}.{}",
+                                        self.hier_path(&site.scope),
+                                        site.m_chain
+                                            .iter()
+                                            .map(|s| s
+                                                .trim_start_matches([M_ROOT_MARK, M_SUBR_MARK]))
+                                            .collect::<Vec<_>>()
+                                            .join(".")
+                                    ))
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matched.is_empty() {
+            // An edge block's compiled body runs without its named-block
+            // chain on `m_scope_stack`, so a bare label inside
+            // `begin : b1` resolves against `%m` = the instance alone
+            // and no candidate spells `t.b1.a1`. Fall back to the
+            // same-instance sites whose `%m` chain ends with the target
+            // as written; when several share the label, the ones this
+            // process queued are the lexically visible ones.
+            let inst = self.hier_path(self.running_instance_scope());
+            let suffix = format!(".{name}");
+            let same_instance: Vec<usize> = self
+                .sva_sites
+                .iter()
+                .enumerate()
+                .filter(|(_, site)| {
+                    site.procedural
+                        && site.disable_scope.ends_with(&suffix)
+                        && self.hier_path(&site.scope) == inst
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let mine: Vec<usize> = same_instance
+                .iter()
+                .copied()
+                .filter(|i| {
+                    self.sva_proc_pending
+                        .iter()
+                        .any(|p| p.0 == *i && p.1 == self.current_pid)
+                })
+                .collect();
+            matched = if !mine.is_empty() {
+                mine
+            } else if same_instance.len() == 1 {
+                same_instance
+            } else {
+                Vec::new()
+            };
+        }
+        if matched.is_empty() {
+            return false;
+        }
+        if !self.sva_proc_pending.is_empty() {
+            self.sva_proc_pending.retain(|p| !matched.contains(&p.0));
+        }
+        true
+    }
+
+    /// §16.14.6.2/§16.14.6.4: disabling the outermost scope of a
+    /// procedure flushes its pending procedural assertion queue.
+    /// Pending entries whose site's outermost named block (the first
+    /// segment below the instance scope in its `%m` chain) is the
+    /// disable target are dropped; a non-outermost block or a task
+    /// name matches nothing here, so those disables flush nothing.
+    /// Matured instances are untouched.
+    pub(super) fn flush_proc_pending_outermost(
+        &mut self,
+        target: &crate::ast::expr::HierarchicalIdentifier,
+    ) {
+        if self.sva_proc_pending.is_empty() {
+            return;
+        }
+        let Some((_name, candidates)) = self.disable_target_candidates(target) else {
+            return;
+        };
+        let leaf = target
+            .path
+            .last()
+            .map(|p| p.name.name.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let bare = target.path.len() == 1;
+        let inst = self.hier_path(self.running_instance_scope());
+        let pending = std::mem::take(&mut self.sva_proc_pending);
+        self.sva_proc_pending = pending
+            .into_iter()
+            .filter(|(idx, pid, _)| {
+                let Some(site) = self.sva_sites.get(*idx) else {
+                    return true;
+                };
+                let site_inst = self.hier_path(&site.scope);
+                let same_instance = site_inst == inst;
+                // The process's top-level label, when the queueing
+                // process carries one (an assertion queued inside a
+                // task still belongs to that process's queue).
+                let by_process_label = self
+                    .process_m_label
+                    .get(pid)
+                    .is_some_and(|l| l == &leaf)
+                    && (candidates
+                        .iter()
+                        .any(|c| *c == format!("{site_inst}.{leaf}"))
+                        || (bare && same_instance));
+                if by_process_label {
+                    return false;
+                }
+                // A subroutine frame heads the chain: its name is a
+                // task/function, and disabling a task flushes nothing.
+                if site
+                    .m_chain
+                    .first()
+                    .is_some_and(|s| s.starts_with([M_ROOT_MARK, M_SUBR_MARK]))
+                {
+                    return true;
+                }
+                let Some(chain) = site
+                    .disable_scope
+                    .strip_prefix(site_inst.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                else {
+                    return true;
+                };
+                let mut segments = chain.split('.');
+                let Some(outermost) = segments.next() else {
+                    return true;
+                };
+                // A chain of one segment is the assertion's own label
+                // in an unnamed procedure: no named outermost scope
+                // for a disable to name.
+                if segments.next().is_none() {
+                    return true;
+                }
+                !(candidates
+                    .iter()
+                    .any(|c| *c == format!("{site_inst}.{outermost}"))
+                    || (bare && same_instance && outermost == leaf))
+            })
+            .collect();
+    }
+
+    /// Drop the pending procedural instances queued by processes in
+    /// `pids` (terminated by a disable/kill before they could mature).
+    pub(super) fn flush_proc_pending_pids(&mut self, pids: &HashSet<usize>) {
+        if !self.sva_proc_pending.is_empty() && !pids.is_empty() {
+            self.sva_proc_pending.retain(|p| !pids.contains(&p.1));
+        }
+    }
+
+    /// §16.4.4: disabling the outermost scope of a procedure flushes its
+    /// deferred assertion report queue. A pending report whose outermost
+    /// named scope (the head of the named-scope chain it was queued
+    /// under) is the disable target is dropped; a non-outermost block or
+    /// a task name matches nothing here, so those disables flush nothing.
+    /// Reports queued under a subroutine frame belong to the calling
+    /// process's queue and are flushed by pid at the kill sites, not by
+    /// naming the subroutine.
+    pub(super) fn flush_deferred_outermost(
+        &mut self,
+        target: &crate::ast::expr::HierarchicalIdentifier,
+    ) {
+        if self.deferred_asserts.is_empty() {
+            return;
+        }
+        let Some((_name, candidates)) = self.disable_target_candidates(target) else {
+            return;
+        };
+        let leaf = target
+            .path
+            .last()
+            .map(|p| p.name.name.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let bare = target.path.len() == 1;
+        let inst = self.hier_path(self.running_instance_scope());
+        self.deferred_asserts.retain(|d| {
+            let Some(outermost) = d.named_scopes.first() else {
+                return true;
+            };
+            // A subroutine frame heads the chain: its name is a
+            // task/function, and disabling a task flushes nothing.
+            if outermost.starts_with([M_ROOT_MARK, M_SUBR_MARK]) {
+                return true;
+            }
+            let qualified = if d.instance_scope.is_empty() {
+                outermost.clone()
+            } else {
+                format!("{}.{}", d.instance_scope, outermost)
+            };
+            !(candidates.iter().any(|c| *c == qualified)
+                || (bare && d.instance_scope == inst && *outermost == leaf))
+        });
+    }
+
+    /// Drop the pending deferred reports queued by processes in `pids`
+    /// (terminated by a disable/kill before they could mature).
+    pub(super) fn flush_deferred_pids(&mut self, pids: &HashSet<usize>) {
+        if !self.deferred_asserts.is_empty() && !pids.is_empty() {
+            self.deferred_asserts.retain(|d| !pids.contains(&d.pid));
+        }
     }
 
     /// §16.4.2 & §12.4.2.1 / §12.5.3.1 flush point: process `pid` resumed,
@@ -1442,7 +2096,7 @@ impl Simulator {
         let pending = std::mem::take(&mut self.deferred_asserts);
         if !self.finished {
             for report in &pending {
-                self.imm_assert_count(report.inst, report.stat_kind, report.passed);
+                self.imm_assert_count(report.inst, report.stat_kind, report.passed, &report.instance_scope);
             }
         }
         self.run_deferred_actions(pending);
@@ -1460,7 +2114,7 @@ impl Simulator {
         }
         if !self.finished {
             for d in &zero {
-                self.imm_assert_count(d.inst, d.stat_kind, d.passed);
+                self.imm_assert_count(d.inst, d.stat_kind, d.passed, &d.instance_scope);
             }
         }
         self.run_deferred_actions(zero);
@@ -1468,7 +2122,17 @@ impl Simulator {
     }
 
     /// Enter Observed only after pending work in the Active region set.
+    #[inline]
     pub(super) fn mature_deferred_observed_if_ready(&mut self) {
+        // Idle: the body below would return at once.
+        if self.deferred_asserts.is_empty() && self.pending_unique_violations.is_empty() {
+            return;
+        }
+        self.mature_deferred_observed_if_ready_slow()
+    }
+
+    #[inline(never)]
+    fn mature_deferred_observed_if_ready_slow(&mut self) {
         let ready = !self.dirty_any
             && !self.vpi_synch_due()
             && !self.vpi_put_due()
@@ -1562,8 +2226,9 @@ impl Simulator {
         message: String,
         atype: u8,
     ) {
+        let scope = self.instance_relative_scope(&self.m_path());
         self.pending_unique_violations
-            .push((self.current_pid, span, message, atype));
+            .push((self.current_pid, span, message, atype, scope));
     }
 
     /// §12.4.2 / §12.5.3: queue a deferred unique/unique0/priority violation
@@ -1668,9 +2333,9 @@ impl Simulator {
             return;
         }
         let pending = std::mem::take(&mut self.pending_unique_violations);
-        for (_pid, span, msg, _atype) in pending {
+        for (_pid, span, msg, _atype, scope) in pending {
             let loc = self
-                .span_file_line_in(span, None)
+                .span_file_line_in(span, self.scope_src_file(Some(&scope)))
                 .map(|l| format!("{l}: "))
                 .unwrap_or_default();
             self.record_output(format!("{loc}{msg}"));
@@ -1678,7 +2343,17 @@ impl Simulator {
         }
     }
 
+    #[inline]
     pub(super) fn drain_observed_region(&mut self) {
+        // Idle: the body below would return at once.
+        if self.pending_observed.is_empty() && self.pending_unique_violations.is_empty() {
+            return;
+        }
+        self.drain_observed_region_slow()
+    }
+
+    #[inline(never)]
+    fn drain_observed_region_slow(&mut self) {
         // IEEE 1800-2023 §12.4.2.1 / §12.5.3.1: mature pending unique/priority
         // violation reports once the Active region set for this time step has
         // settled.
@@ -1718,10 +2393,13 @@ impl Simulator {
                     pass_count: 0,
                     fail_count: 0,
                 });
+            if !self.coverage_control.record(&probe.dedup_scope, probe.stat_key, outcome) {
+                continue;
+            }
             if outcome {
-                stat.pass_count += 1;
+                stat.pass_count = stat.pass_count.saturating_add(1);
             } else {
-                stat.fail_count += 1;
+                stat.fail_count = stat.fail_count.saturating_add(1);
             }
             let ai = &mut self.assert_insts[probe.inst];
             ai.attempts += 1;
@@ -2010,7 +2688,12 @@ impl Simulator {
         let own = self.heap.get(handle).and_then(|o| o.as_ref());
         let entries: Vec<(String, String)> = names
             .iter()
-            .filter(|n| !props.contains(*n) && !own.is_some_and(|i| i.contains_prop(*n)))
+            .filter(|n| {
+                !props.contains(*n)
+                    && !own.is_some_and(|i| i.contains_prop(*n))
+                    && !self.collection_is_static_in(cname, n)
+                    && self.static_fixed_key_in(cname, n).is_none()
+            })
             .map(|n| (n.clone(), format!("{}.{}", inst, n)))
             .collect();
         if let Some(frame) = self.local_dyn.last_mut() {

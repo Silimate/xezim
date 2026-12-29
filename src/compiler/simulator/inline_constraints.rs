@@ -586,10 +586,11 @@ impl Simulator {
     }
 
     /// §6.24.3: the operand of a cast to an integral type may be an
-    /// UNPACKED array or queue (`int'(barr)`, `24'(q)`): its elements are
-    /// packed left to right, which is `{>>{operand}}`. The operand read the
-    /// array's container signal instead (0 / stale). None when the cast is
-    /// not such a cast.
+    /// UNPACKED array or queue (`int'(barr)`, `24'(q)`), an unpacked
+    /// struct, a class handle or an associative array: its elements or
+    /// members are packed left to right, which is `{>>{operand}}`. The
+    /// operand read the container signal or the handle id instead.
+    /// None when the cast is not such a cast.
     #[cold]
     #[inline(never)]
     pub(super) fn cast_of_unpacked_operand(
@@ -606,8 +607,48 @@ impl Simulator {
             return None;
         }
         let a = args.get(1)?;
-        if !self.cast_operand_is_unpacked(a) {
+        if !self.cast_operand_is_unpacked(a) && !self.cast_operand_is_member_wise(a) {
             return None;
+        }
+        // §6.24.3 packs a class handle or an associative array only for a
+        // bit-stream target: a cast to a class type is the §6.24.2 class
+        // cast (the handle itself), and a `string` or real target
+        // converts, it does not pack.
+        if self.assoc_operand_name(a).is_some()
+            || matches!(a.kind, ExprKind::This)
+            || self.operand_is_class_handle(a)
+        {
+            let packs = match name.as_str() {
+                "$__xz_size_cast" => true,
+                "$__xz_type_cast" => match args.first().map(|t| &t.kind) {
+                    Some(ExprKind::TypeLiteral(dt)) => {
+                        !self.dt_is_real(dt)
+                            && !Self::dt_is_class_handle(dt, &self.module)
+                            && !matches!(
+                                self.resolve_dt_ref(dt),
+                                DataType::Simple {
+                                    kind: crate::ast::types::SimpleType::String,
+                                    ..
+                                }
+                            )
+                    }
+                    _ => false,
+                },
+                _ => match args.first().and_then(|t| self.named_cast_key(t)) {
+                    Some(nm) => {
+                        !self.module.classes.contains_key(nm.as_str())
+                            && !self.named_cast_is_string(&nm)
+                            && !self.module.typedef_types.get(&nm).is_some_and(|dt| {
+                                self.dt_is_real(dt)
+                                    || Self::dt_is_class_handle(dt, &self.module)
+                            })
+                    }
+                    None => false,
+                },
+            };
+            if !packs {
+                return None;
+            }
         }
         let mut packed_args = args.to_vec();
         packed_args[1] = Expression::new(
@@ -1256,7 +1297,7 @@ impl Simulator {
             let n = n.to_string();
             return Some(self.eval_assoc_key(&n, idx)?.to_canon_string());
         }
-        let kv = self.eval_expr(idx);
+        let kv = self.eval_coll_index(level, idx);
         if kv.has_xz()
             && self
                 .nested_level_assoc(level, root)
@@ -3744,7 +3785,7 @@ impl Simulator {
         use crate::ast::decl::ConstraintItem as CI;
         use crate::ast::decl::ConstraintRange as CR;
         match item {
-            CI::Expr(e) => self.collect_expr_idents(e, out),
+            CI::Expr(e) | CI::DisableSoft { expr: e, .. } => self.collect_expr_idents(e, out),
             CI::Inside { expr, range, .. } => {
                 self.collect_expr_idents(expr, out);
                 for r in range {
@@ -4661,6 +4702,19 @@ impl Simulator {
     /// binary search over every instance path at each step, a large share
     /// of the run when many continuous assigns take `#(real_var)` delays.
     pub(super) fn current_timescale_exp(&self) -> (i32, i32) {
+        // An edge block's own scope, still installed: the exponents its
+        // dispatch looked up for that same scope string (an override is
+        // consulted before every other source, so equal strings resolve
+        // equally). A nested override for another scope falls through.
+        if let Some((bi, exp)) = self.timescale_block_memo
+            && let Some(installed) = self.timescale_scope_override.as_deref()
+            && self
+                .edge_block_scope
+                .get(bi)
+                .is_some_and(|s| s.as_deref().unwrap_or("") == installed)
+        {
+            return exp;
+        }
         let Some(scope) = self.current_timescale_scope() else {
             return self.timescale_exp_of_def(self.module.name.as_str());
         };
@@ -4672,6 +4726,55 @@ impl Simulator {
             .borrow_mut()
             .insert(scope.to_owned(), exp);
         exp
+    }
+
+    /// Install `timescale_block_memo` for edge block `bi`, whose scope the
+    /// caller has just installed as `timescale_scope_override`; returns the
+    /// memo it replaces, for the caller to put back.
+    pub(super) fn enter_block_timescale(&mut self, bi: usize) -> Option<(usize, (i32, i32))> {
+        let saved = self.timescale_block_memo.take();
+        if !self
+            .edge_block_reads_timescale
+            .get(bi)
+            .copied()
+            .unwrap_or(false)
+        {
+            return saved;
+        }
+        if self.edge_block_ts_exp.len() <= bi {
+            self.edge_block_ts_exp.resize(bi + 1, None);
+        }
+        let exp = match self.edge_block_ts_exp[bi] {
+            Some(exp) => exp,
+            None => {
+                let exp = self.current_timescale_exp();
+                self.edge_block_ts_exp[bi] = Some(exp);
+                exp
+            }
+        };
+        self.timescale_block_memo = Some((bi, exp));
+        saved
+    }
+
+    /// The global tick's exponent, `secs_to_exp(self.tick_s)`, computed once
+    /// per `tick_s` value.
+    #[inline]
+    pub(super) fn tick_exp(&self) -> i32 {
+        let bits = self.tick_s.to_bits();
+        let (cached_bits, exp) = self.tick_exp_cache.get();
+        if cached_bits == bits {
+            return exp;
+        }
+        let exp = Self::secs_to_exp(self.tick_s);
+        self.tick_exp_cache.set((bits, exp));
+        exp
+    }
+
+    /// §3.14.3: the running scope's time precision over the global tick,
+    /// as a power of ten — the grid a `#delay` rounds to.
+    #[inline]
+    pub(super) fn current_precision_diff(&self) -> i32 {
+        self.current_timescale_exp().1 - self.tick_exp()
     }
 
     /// §3.14.2 / §20.4 — the timescale a module REPORTS via `$printtimescale`.
@@ -4739,7 +4842,7 @@ impl Simulator {
         // 1.6, so testbench `$realtime != 1.6` compares hold. Multiplying by
         // tick seconds first (1e-12 is inexact) drifted by an ulp.
         let (unit_exp, _) = self.current_timescale_exp();
-        let diff = unit_exp - Self::secs_to_exp(self.tick_s);
+        let diff = unit_exp - self.tick_exp();
         if diff >= 0 {
             self.time as f64 / 10f64.powi(diff)
         } else {
@@ -4753,7 +4856,7 @@ impl Simulator {
 
     /// Scale integral time reads without losing low tick bits (§20.3.1–§20.3.2).
     pub(super) fn rounded_time_in_unit(&self, unit_exp: i32) -> u64 {
-        let diff = unit_exp.saturating_sub(Self::secs_to_exp(self.tick_s));
+        let diff = unit_exp.saturating_sub(self.tick_exp());
         match diff {
             0 => self.time,
             1..=19 => {
@@ -4838,7 +4941,7 @@ impl Simulator {
     /// display tie rounds to the even display value, as the real formatter
     /// does below 2^53.
     pub(super) fn format_current_time_parts(&self) -> (String, usize) {
-        let tick_exp = Self::secs_to_exp(self.tick_s);
+        let tick_exp = self.tick_exp();
         let (tf_units, tf_prec, tf_suffix, tf_width) = self
             .time_format
             .clone()

@@ -56,7 +56,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §11.4.11). Such an element stayed zero or was left out of an associative
   array. The arms of the conditional can be casts of a value of as many bits
   (`m[0] = c ? row_t'(16'h1234) : r`, §6.24.3), and if the condition is x, each
-  element that both arms agree on is kept. (Silimate/xezim#665)
+  element that both arms agree on is kept. A conditional inside the cast
+  (`row_t'(c ? h : 16'h0)`) has the width and sign of both its arms (§11.6.1).
+  The elements get the type of the row, so an x bit is 0 in a 2-state one
+  (§6.3.1). (Silimate/xezim#665)
 * In a subroutine, a row of a class's static queue, dynamic or associative
   array copied to or compared with an array declared in the opposite direction
   is paired from the left (`int x [2:0]; x = C::q[0]` for `static int

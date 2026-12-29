@@ -7618,6 +7618,8 @@ impl Simulator {
             let cast;
             (operand, cast) = self.row_operand(arg);
             arg = &operand;
+            let cast_dt =
+                cast.and_then(|two_state| Some((self.row_elem_type(obj_name)?, two_state)));
             // §10.9.1 / §7.6: the row pairs by position from its declared
             // left bound (`int q[$][3:1]` takes `'{1,2,3}` as q[i][3] = 1).
             let order = |me: &Self, name: &str, lo: i64, hi: i64, nth: usize| -> Vec<i64> {
@@ -7637,15 +7639,16 @@ impl Simulator {
                         let v = self
                             .get_signal_value_by_name(&format!("{}[{}]", src, si))
                             .unwrap_or_else(|| Value::zero(32));
+                        let v = self.cast_element(cast_dt.as_ref().map(|(dt, two)| (dt, *two)), v);
                         self.set_signal_value_by_name(&format!("{}[{}]", elem, j), v);
                     }
                     return;
                 }
             }
-            // §6.24.3: the bits of a cast, and §11.4.11: the arms of a conditional
-            // whose condition is x or z.
+            // §6.24.3: the operand of a cast, and §11.4.11: the arms of a
+            // conditional whose condition is x or z.
             let merged = matches!(arg.kind, ExprKind::Conditional { .. });
-            if (merged || (cast && !self.is_row_value(arg)))
+            if (merged || cast.is_some())
                 && let Some(dt) = self.row_elem_type(obj_name)
             {
                 let descending = dst.first() > dst.last();
@@ -7680,6 +7683,7 @@ impl Simulator {
                 let mut values = values.into_iter();
                 for j in dst {
                     let v = values.next().unwrap_or_else(|| Value::zero(32));
+                    let v = self.cast_element(cast_dt.as_ref().map(|(dt, two)| (dt, *two)), v);
                     self.set_signal_value_by_name(&format!("{elem}[{j}]"), v);
                 }
                 return;
@@ -10004,15 +10008,18 @@ impl Simulator {
     /// casts to an unpacked array type (§6.24.1), and in place of a conditional
     /// the arm it selects (§11.4.11). The condition is evaluated. One that is x
     /// or z selects no arm: the result is the conditional with the condition
-    /// `'x`, so that evaluating it does not run the condition again. The flag says
-    /// that a cast was removed, also one in the selected arm: its operand can be a
-    /// value of as many bits as the array (§6.24.3).
+    /// `'x`, so that evaluating it does not run the condition again. The second
+    /// result is Some if a cast was removed, also one in the selected arm, with
+    /// true if one of them has 2-state elements. The operand of a cast can be a
+    /// value of as many bits as the array (§6.24.3). A conditional between such
+    /// values is returned whole, with its condition not evaluated, because its
+    /// type and its width depend on both arms (§11.4.11, §11.6.1).
     pub(super) fn row_operand<'e>(
         &mut self,
         mut e: &'e Expression,
-    ) -> (std::borrow::Cow<'e, Expression>, bool) {
+    ) -> (std::borrow::Cow<'e, Expression>, Option<bool>) {
         use std::borrow::Cow;
-        let mut cast_removed = false;
+        let mut removed: Option<bool> = None;
         loop {
             e = match &e.kind {
                 ExprKind::Paren(inner) => inner,
@@ -10021,8 +10028,12 @@ impl Simulator {
                         && matches!(cast.name.as_str(), "$__xz_type_cast" | "$__xz_named_cast")
                         && self.casts_to_unpacked_array(&cast.args[0]) =>
                 {
-                    cast_removed = true;
+                    let two_state = self.casts_to_two_state(&cast.args[0]);
+                    removed = Some(two_state || removed == Some(true));
                     &cast.args[1]
+                }
+                ExprKind::Conditional { .. } if removed.is_some() && !self.is_row_value(e) => {
+                    return (Cow::Borrowed(e), removed);
                 }
                 ExprKind::Conditional {
                     condition,
@@ -10038,10 +10049,10 @@ impl Simulator {
                             then_expr: then_expr.clone(),
                             else_expr: else_expr.clone(),
                         };
-                        return (Cow::Owned(Expression::new(unknown, e.span)), cast_removed);
+                        return (Cow::Owned(Expression::new(unknown, e.span)), removed);
                     }
                 },
-                _ => return (Cow::Borrowed(e), cast_removed),
+                _ => return (Cow::Borrowed(e), removed),
             };
         }
     }
@@ -10077,7 +10088,8 @@ impl Simulator {
     }
 
     /// Whether `e`, the operand of a cast to an unpacked array type, is an array
-    /// itself and not a value of as many bits (§6.24.3).
+    /// itself and not a value of as many bits (§6.24.3). For a conditional, this
+    /// is whether an arm is one. No call or index in `e` is evaluated.
     fn is_row_value(&mut self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Paren(inner) => self.is_row_value(inner),
@@ -10092,13 +10104,45 @@ impl Simulator {
             {
                 self.casts_to_unpacked_array(&cast.args[0])
             }
-            _ => {
-                matches!(
-                    self.unpacked_pattern(e).kind,
-                    ExprKind::AssignmentPattern(_)
-                ) || self.is_unpacked_aggregate_operand(e)
+            _ if matches!(
+                self.unpacked_pattern(e).kind,
+                ExprKind::AssignmentPattern(_)
+            ) || self.is_unpacked_aggregate_operand(e) =>
+            {
+                true
             }
+            // The same calls and names that `row_element_names` finds.
+            ExprKind::Call(call) => {
+                self.call_returns_collection(&call.func) || self.is_pop_row_call(e)
+            }
+            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::MemberAccess(_) => {
+                Self::recv_chain_call(e).is_some()
+                    || if Self::cond_expr_is_effect_free(e, false) {
+                        self.row_element_names(e).is_some()
+                    } else {
+                        let probe = Self::with_first_indexes(e);
+                        self.row_element_names(&probe).is_some()
+                    }
+            }
+            _ => false,
         }
+    }
+
+    /// `e` with 0 for each index, for a question about its type.
+    fn with_first_indexes(e: &Expression) -> Expression {
+        let kind = match &e.kind {
+            ExprKind::Index { expr, .. } => ExprKind::Index {
+                expr: Box::new(Self::with_first_indexes(expr)),
+                index: Box::new(Self::int_lit_expr(0, e.span)),
+            },
+            ExprKind::MemberAccess(access) => {
+                let mut access = access.clone();
+                access.expr = Box::new(Self::with_first_indexes(&access.expr));
+                ExprKind::MemberAccess(access)
+            }
+            _ => return e.clone(),
+        };
+        Expression::new(kind, e.span)
     }
 
     /// §11.4.11: assign to the row `base` the arms of a conditional whose
@@ -10150,8 +10194,8 @@ impl Simulator {
     }
 
     /// [`Self::assign_fixed_row`] for `e` without its casts and conditions;
-    /// `cast` says that one was a cast, whose operand can also be a value of as
-    /// many bits as the row (§6.24.3).
+    /// `cast` is Some if one was a cast, whose operand can also be a value of as
+    /// many bits as the row (§6.24.3), and true if one has 2-state elements.
     fn assign_row_operand(
         &mut self,
         base: &str,
@@ -10159,7 +10203,7 @@ impl Simulator {
         descending: &[bool],
         dt: &DataType,
         e: &Expression,
-        cast: bool,
+        cast: Option<bool>,
     ) -> bool {
         let e = self.unpacked_pattern(e);
         match &e.kind {
@@ -10174,17 +10218,21 @@ impl Simulator {
                 }
                 None => false,
             },
-            // §11.4.11: the condition is x or z, so the arms are merged: bit by
-            // bit if they are the operand of a cast, and else as arrays.
+            // §6.24.3, §11.4.11: a conditional between values is one value too.
+            // Its condition runs here, so no other path may evaluate it again.
+            ExprKind::Conditional { .. } if cast.is_some() && !self.is_row_value(e) => {
+                let suffixes = Self::fixed_row_suffixes(dims, descending);
+                if !self.assign_row_bits(base, &suffixes, dt, cast, e) {
+                    self.fill_default_row(base, &suffixes, dt, false);
+                }
+                true
+            }
+            // §11.4.11: the condition is x or z, so the arms are merged as arrays.
             ExprKind::Conditional {
                 then_expr,
                 else_expr,
                 ..
             } => {
-                let suffixes = Self::fixed_row_suffixes(dims, descending);
-                if cast && !self.is_row_value(e) && self.assign_row_bits(base, &suffixes, dt, e) {
-                    return true;
-                }
                 let declared: Vec<_> = (dims.iter().zip(descending))
                     .map(|(&(lo, hi), &descending)| {
                         let bound = |i| Box::new(Self::int_lit_expr(i, e.span));
@@ -10241,20 +10289,20 @@ impl Simulator {
                     // A member that is not found, such as an array in a
                     // subroutine's own struct, still makes the row an entry of
                     // an associative array (§7.8.7).
-                    if !cast && !matches!(e.kind, ExprKind::MemberAccess(_)) {
+                    if cast.is_none() && !matches!(e.kind, ExprKind::MemberAccess(_)) {
                         return false;
                     }
-                    if !cast || !self.assign_row_bits(base, &suffixes, dt, e) {
+                    if cast.is_none() || !self.assign_row_bits(base, &suffixes, dt, cast, e) {
                         self.fill_default_row(base, &suffixes, dt, false);
                     }
                     return true;
                 };
                 if sources.len() != suffixes.len() {
-                    if cast && !sources.is_empty() {
+                    if cast.is_some() && !sources.is_empty() {
                         let values: Vec<Value> = (sources.iter())
                             .filter_map(|source| self.get_signal_value_by_name(source))
                             .collect();
-                        if self.split_row_bits(base, &suffixes, dt, Value::concat(&values)) {
+                        if self.split_row_bits(base, &suffixes, dt, cast, Value::concat(&values)) {
                             return true;
                         }
                     }
@@ -10291,13 +10339,14 @@ impl Simulator {
                     })
                     .collect();
                 for (suffix, value) in suffixes.iter().zip(values) {
+                    let value = self.cast_element(cast.map(|two_state| (dt, two_state)), value);
                     self.write_pattern_leaf(&format!("{base}{suffix}"), value);
                 }
                 true
             }
             _ => {
                 let suffixes = Self::fixed_row_suffixes(dims, descending);
-                cast && self.assign_row_bits(base, &suffixes, dt, e)
+                cast.is_some() && self.assign_row_bits(base, &suffixes, dt, cast, e)
             }
         }
     }
@@ -10310,6 +10359,7 @@ impl Simulator {
         base: &str,
         suffixes: &[String],
         dt: &DataType,
+        cast: Option<bool>,
         e: &Expression,
     ) -> bool {
         let stream = Expression::new(
@@ -10321,7 +10371,26 @@ impl Simulator {
             e.span,
         );
         let bits = self.uncaptured(|me| me.eval_expr(&stream));
-        self.split_row_bits(base, suffixes, dt, bits)
+        self.split_row_bits(base, suffixes, dt, cast, bits)
+    }
+
+    /// §6.3.1, §6.24.3: `value` as an element of a row that a cast gives elements
+    /// of type `dt`: with the sign of that type, and with 0 for the x and z bits
+    /// if it is 2-state or a cast in between was (`row_operand`'s flag). The store
+    /// of an associative array, of a class's static or of a subroutine's own
+    /// queue keeps both. Without a cast, `value` itself.
+    fn cast_element(&self, cast: Option<(&DataType, bool)>, mut value: Value) -> Value {
+        if let Some((dt, two_state)) = cast
+            && !value.is_real
+        {
+            if two_state
+                || super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types)
+            {
+                value = value.to_two_state();
+            }
+            value.is_signed = self.type_is_signed_concrete(dt);
+        }
+        value
     }
 
     /// Store `bits` in the elements `suffixes` of the fixed-size array `base`,
@@ -10332,6 +10401,7 @@ impl Simulator {
         base: &str,
         suffixes: &[String],
         dt: &DataType,
+        cast: Option<bool>,
         bits: Value,
     ) -> bool {
         let width = super::elaborate::resolve_type_width(
@@ -10349,6 +10419,7 @@ impl Simulator {
         }
         for (i, suffix) in suffixes.iter().rev().enumerate() {
             let element = bits.range_select((i + 1) * width - 1, i * width);
+            let element = self.cast_element(cast.map(|two_state| (dt, two_state)), element);
             self.write_pattern_leaf(&format!("{base}{suffix}"), element);
         }
         true

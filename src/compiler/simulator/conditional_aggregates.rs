@@ -1069,6 +1069,14 @@ impl Simulator {
         }
     }
 
+    /// §6.3.1: whether the first operand of a cast names a type with 2-state
+    /// elements.
+    pub(super) fn casts_to_two_state(&self, type_expr: &Expression) -> bool {
+        self.cast_target_data_type(type_expr).is_some_and(|dt| {
+            super::elaborate::is_type_two_state_resolved(&dt, &self.module.typedef_types)
+        })
+    }
+
     /// The element type and unpacked dimensions of the unpacked type `ty`
     /// (an unpacked array typedef, or an unpacked struct).
     pub(super) fn unpacked_type_shape(

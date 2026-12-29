@@ -43,8 +43,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   for a type argument spelled like the parameter (`C#(T)` of
   `class C #(type T = byte)`, §23.9), as the first use of a default
   specialization, and through a package's typedef (`pkg::c_t::d = new[2]`,
-  §26.3). `always_comb` and `assign` that read such an array run again after
-  a write to it (§9.2.2.2.1, §10.3.2). (Silimate/xezim#665)
+  §26.3). `always_comb` and `assign` that read such an array under any of
+  these names run again after a write to it (§9.2.2.2.1, §10.3.2).
+  (Silimate/xezim#665)
+* The first assignment of a pattern or of a whole array to an empty
+  associative array wakes the `always_comb` and `assign` that read it
+  (§7.9.11, §9.2.2.2.1). They kept the old value until a later write.
+  (Silimate/xezim#665)
+* A fixed-size array stored in a queue, a dynamic or an associative array
+  can come from a cast, a conditional, a call or a member of an object, also as
+  an item of a pattern (`m = '{4: f(r), 5: row_t'(r)}`, §6.24.1, §7.6,
+  §11.4.11). Such an element stayed zero or was left out of an associative
+  array. (Silimate/xezim#665)
 * A row of strings that a function returns keeps the length of each string
   (§6.16) when it is stored in a module's queue or dynamic array. A whole copy
   of a class's queue or dynamic array keeps rows of more than one dimension

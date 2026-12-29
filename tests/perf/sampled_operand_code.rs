@@ -290,9 +290,11 @@ fn a_past_before_its_history_has_its_operands_sign() {
 /// 32'h4000_0000 at every other tick, where 4 times the first row of
 /// `r[$past(s) - b +: 2]` is 0 again in 32 bits; `u` is 0 at every third, where
 /// `$past(u) - c` is 32'hffff_ffff and names no bit of `o`; and `k` counts from
-/// 0 to 3, one more than the rows of `r`. All compile, and the interpreter
-/// evaluates them at these ticks; so does the operand `r[k]` of the last
-/// `$past`.
+/// 0 to 3, one more than the rows of `r`. `a0` to `a4` compile, and the
+/// interpreter evaluates them at these ticks; so does the operand `r[k]` of
+/// `a4`. In `a5` to `a8` the index is a fill literal, which is one bit there
+/// (§5.7.1) and names label 1: only that element of `e` is above 3, and only
+/// that element of `g` changes.
 const PAST_INDEX: &str = "`timescale 1ps/1ps
 module top;
   logic clk = 0;
@@ -303,14 +305,17 @@ module top;
   logic [31:0] u = 1;
   logic [1:0] k = 0;
   logic b = 0, c = 1;
+  logic [2:0] e [-1:2] = '{default: 0}, g [-1:2] = '{default: 0};
   int n = 0;
-  int pc [5], fc [5];
+  int pc [9], fc [9];
   always @(negedge clk) begin
     n <= n + 1;
     if (n >= 5) begin
       s <= n % 2 != 0 ? 32'h4000_0000 : 1;
       u <= n % 3 == 0 ? 0 : 2;
       k <= n;
+      e <= '{1, 2, 7, 3};
+      g <= '{0, 0, 3'(n), 0};
     end
   end
   a0: assert property (@(posedge clk) $isunknown(r[$past(s) - b +: 2])) pc[0]++; else fc[0]++;
@@ -318,8 +323,12 @@ module top;
   a2: assert property (@(posedge clk) $isunknown(r[$past(k)])) pc[2]++; else fc[2]++;
   a3: assert property (@(posedge clk) $isunknown(o[$past(k, 2)])) pc[3]++; else fc[3]++;
   a4: assert property (@(posedge clk) $isunknown($past(r[k]))) pc[4]++; else fc[4]++;
+  a5: assert property (@(posedge clk) e[$past('1)] > 3) pc[5]++; else fc[5]++;
+  a6: assert property (@(posedge clk) $past(g['1]) > 3) pc[6]++; else fc[6]++;
+  a7: assert property (@(posedge clk) $rose(g['1])) pc[7]++; else fc[7]++;
+  a8: assert property (@(posedge clk) $stable(g['1])) pc[8]++; else fc[8]++;
   initial #198 begin
-    for (int i = 0; i < 5; i++) $display(\"T %0d pass %0d fail %0d\", i, pc[i], fc[i]);
+    for (int i = 0; i < 9; i++) $display(\"T %0d pass %0d fail %0d\", i, pc[i], fc[i]);
     $finish;
   end
 endmodule
@@ -327,18 +336,23 @@ endmodule
 
 /// Before its history `$past` is the variable's initial value, so `a3`, whose
 /// index names a bit of `o` at every tick, is never x.
-const PAST_INDEX_EXPECTED: [&str; 5] = [
+const PAST_INDEX_EXPECTED: [&str; 9] = [
     "T 0 pass 7 fail 13",
     "T 1 pass 4 fail 16",
     "T 2 pass 3 fail 17",
     "T 3 pass 0 fail 20",
     "T 4 pass 3 fail 17",
+    "T 5 pass 14 fail 6",
+    "T 6 pass 7 fail 13",
+    "T 7 pass 7 fail 13",
+    "T 8 pass 6 fail 14",
 ];
 
 /// An index that reads `$past` is looked at with the value the boolean
 /// reads, in its width and sign, and the index in an operand of `$past`
 /// with the samples of its tick: where one is out of the range, the
-/// interpreter evaluates the boolean or the operand (§11.5.1).
+/// interpreter evaluates the boolean or the operand (§11.5.1). A select
+/// with a fill literal in its index (§5.7.1), or `$past` of one, stays there.
 #[test]
 fn a_past_index_out_of_range_goes_to_the_interpreter() {
     let dir = design_dir("past_index", PAST_INDEX);
@@ -353,12 +367,18 @@ fn a_past_index_out_of_range_goes_to_the_interpreter() {
             assert_no_divergence(&text, &format!("{env:?}"));
             assert_eq!(
                 refused_of(&text, "sva_leaf"),
-                [("index_value".to_string(), 0, 14)],
+                [
+                    ("fill_literal".to_string(), 1, 20),
+                    ("index_value".to_string(), 0, 14)
+                ],
                 "{env:?}:\n{text}"
             );
             assert_eq!(
                 refused_of(&text, "sampled_operand"),
-                [("index_value".to_string(), 0, 4)],
+                [
+                    ("fill_literal".to_string(), 3, 60),
+                    ("index_value".to_string(), 0, 3)
+                ],
                 "{env:?}:\n{text}"
             );
         }

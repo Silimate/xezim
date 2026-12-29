@@ -24,7 +24,9 @@
 //! (§11.8.1) are checked against the same expressions in an `always` block.
 //! A signed literal that `===` or `!==` compares with a wider operand not
 //! known to be signed, which the interpreter extends by its sign, stays
-//! with the interpreter; the forms both readings agree on compile.
+//! with the interpreter; the forms both readings agree on compile. So does a
+//! fill literal that a cast, a sign conversion or a replication gives its own
+//! width (§5.7.1).
 //!
 //! xezim gave the same counts before the booleans were compiled.
 use std::path::{Path, PathBuf};
@@ -386,6 +388,68 @@ const NEG_EXPECTED: [&str; 1] = ["T pass 12 fail 8 always 12 8"];
 /// Booleans of `NEG_INDEX` compiled.
 const NEG_COMPILED: u64 = 1;
 
+const FILLS: &str = r#"
+// Fill literals (§5.7.1) in places that give them their own width, one bit
+// (§6.24.1, §11.4.12, §11.6.1), and beside an operand whose width they take.
+// `v` is 0 at the first 6 ticks, 1 at 4, 8'hff at 7 and 2 at 3, so a fill that
+// kept growing would first show after the audited evaluations. The clock
+// rises at 5, 15, ..., 195.
+`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  initial forever #5 clk = ~clk;
+  logic [7:0] v = 0;
+  logic d = 1;
+  int n = 0, p [12];
+  always @(negedge clk) begin
+    n++;
+    v <= n < 6 ? 8'h00 : n < 10 ? 8'h01 : n < 17 ? 8'hff : 8'h02;
+  end
+  // An untyped formal's default keeps its own width (§16.8).
+  property q(x = '1);
+    @(posedge clk) v == x;
+  endproperty
+  a0: assert property (q()) p[0]++;
+  a1: assert property (@(posedge clk) v == {1{'1}}) p[1]++;
+  a2: assert property (@(posedge clk) v == bit'('1)) p[2]++;
+  a3: assert property (@(posedge clk) v == logic'(d ? '1 : '0)) p[3]++;
+  a4: assert property (@(posedge clk) v == signed'(~'0)) p[4]++;
+  a5: assert property (@(posedge clk) v == $unsigned(d ? '1 : 'x)) p[5]++;
+  a6: assert property (@(posedge clk) v == 1'('1 << d)) p[6]++;
+  // These compile.
+  a7: assert property (@(posedge clk) v == '1) p[7]++;
+  a8: assert property (@(posedge clk) v == {'1}) p[8]++;
+  a9: assert property (@(posedge clk) v == (d ? '1 : 8'h02)) p[9]++;
+  a10: assert property (@(posedge clk) (v & bit'('1 & d)) != '0) p[10]++;
+  a11: assert property (@(posedge clk) (v ^ '1) == {2{4'hf}}) p[11]++;
+  initial #200 begin
+    foreach (p[k]) $display("T %0d pass %0d", k, p[k]);
+    $finish;
+  end
+endmodule
+"#;
+
+/// The passes of `FILLS`' assertions.
+const FILLS_EXPECTED: [&str; 12] = [
+    "T 0 pass 4",
+    "T 1 pass 4",
+    "T 2 pass 4",
+    "T 3 pass 4",
+    "T 4 pass 4",
+    "T 5 pass 4",
+    "T 6 pass 6",
+    "T 7 pass 7",
+    "T 8 pass 4",
+    "T 9 pass 7",
+    "T 10 pass 11",
+    "T 11 pass 6",
+];
+
+/// `FILLS`' booleans compiled, and those left to the interpreter: the first
+/// seven, at each of their 20 evaluations.
+const FILLS_COMPILED: u64 = 5;
+const FILLS_REFUSED: [(&str, u64, u64); 1] = [("fill_literal", 7, 140)];
+
 /// A fresh directory holding `design.sv`.
 fn design_dir(tag: &str, design: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xezim_sva_leaf_{tag}_{}", std::process::id()));
@@ -624,6 +688,41 @@ fn a_signed_literal_the_interpreter_extends_by_its_sign_stays_there() {
     let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
     assert_eq!(t_lines(&interpreted), LITERALS_EXPECTED, "{interpreted}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fill literal that a cast, `$signed`, `$unsigned` or a replication gives
+/// its own width stays with the interpreter, which gives it one bit there;
+/// one that takes the width of the operand beside it compiles. The counts are
+/// the same in every mode, with every evaluation checked and with nothing
+/// compiled.
+#[test]
+fn a_fill_literal_with_its_own_width_stays_with_the_interpreter() {
+    let dir = design_dir("fills", FILLS);
+    let want: Vec<(String, u64, u64)> = FILLS_REFUSED
+        .iter()
+        .map(|&(w, n, e)| (w.to_string(), n, e))
+        .collect();
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), FILLS_EXPECTED, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(
+                counter(&text, "compiled="),
+                FILLS_COMPILED,
+                "{env:?}:\n{text}"
+            );
+            assert_eq!(refused(&text), want, "{env:?}:\n{text}");
+            assert_evals_add_up(&text, &format!("{env:?}"));
+        }
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&interpreted), FILLS_EXPECTED, "{interpreted}");
 }
 
 /// A narrow signed index turns negative at the fifth tick, after the

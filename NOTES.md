@@ -15,6 +15,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * Sized and based literals work as the bounds of a part-select of a formal or
   a block variable (`d[4'd7:4'd4]`). They ended the run with an internal
   error (§11.5.1, §5.7.1).
+* An array of `tran` switches connects its nets, and a gate array reads the
+  range of a typedef'd vector (§28.3.5, §28.8, core #85).
+* UPF: `associate_supply_set` in a scope finds its domain, and sets on two
+  different nets keep them, with a warning. `-async_set_reset_effect` is
+  reported as having no effect; it stopped the run (IEEE 1801 §6.10, §6.53,
+  core #85).
+* A coverage bin set such as `q.find() with (item > 1)` parses. It collects no
+  values yet (§19.5.1.2, core #85).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.

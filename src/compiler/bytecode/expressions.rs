@@ -4358,6 +4358,10 @@ impl<'a> BytecodeCompiler<'a> {
                             .as_deref()
                             .and_then(|rc| self.declared_static_target(rc, member.name.as_str()));
                         let static_target = rc_decl.as_deref().and_then(|rc| {
+                            if on_this {
+                                let targets = &self.static_bare_targets;
+                                return targets.get(member.name.as_str()).cloned();
+                            }
                             self.method_admission.as_ref().and_then(|a| {
                                 a.nonvirtual_targets
                                     .get(rc.split('#').next().unwrap_or(rc))
@@ -4381,7 +4385,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     arg_start,
                                     n,
                                 )
-                                .with_frame_args(frame_args.clone()),
+                                .with_frame_args(frame_args.clone())
+                                .naming_class(!on_this),
                             ));
                             let wb_target = rc_decl.as_deref().unwrap_or(target.as_str());
                             self.emit_arg_slot_writeback(
@@ -4401,7 +4406,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     arg_start,
                                     n,
                                 )
-                                .with_frame_args(frame_args.clone()),
+                                .with_frame_args(frame_args.clone())
+                                .naming_class(!on_this),
                             ));
                             self.emit_arg_slot_writeback(
                                 args,

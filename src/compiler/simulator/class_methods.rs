@@ -2637,13 +2637,45 @@ impl Simulator {
         if !self.is_dep_class(class) {
             return None;
         }
-        let mut entry = self.heap.get(handle)?.as_ref()?.class_name.as_str();
-        while self.class_origin(entry) != class {
-            entry = self.module.classes.get(entry)?.extends.as_deref()?;
-        }
+        let entry = self.heap.get(handle)?.as_ref()?.class_name.as_str();
+        let entry = self.specialization_above(entry, class)?;
         (entry != class).then(|| entry.to_string())
     }
 
+    /// The first specialization of `class` from the class entry `entry` on up. None when
+    /// that has none.
+    fn specialization_above<'a>(&'a self, mut entry: &'a str, class: &str) -> Option<&'a str> {
+        while self.class_origin(entry) != class {
+            entry = self.module.classes.get(entry)?.extends.as_deref()?;
+        }
+        Some(entry)
+    }
+
+    /// §8.20, §8.25: `exec_method_in_class_hierarchy` for a call that names `class`, as the
+    /// class of a handle does: the lookup starts at the object's specialization of it. For
+    /// the object that is running (`this.m()`, `G::m()`) that is the one of the method.
+    pub(super) fn exec_method_of_named_class(
+        &mut self,
+        handle: usize,
+        class: &str,
+        method: &str,
+        args: &[Expression],
+    ) -> Value {
+        let is_running = self.this_stack.last() == Some(&Some(handle));
+        let running = match self.class_context_stack.last() {
+            Some(Some(context)) if is_running && self.is_dep_class(class) => self
+                .specialization_above(context, class)
+                .map(str::to_string),
+            _ => None,
+        };
+        let own_entry = running.or_else(|| self.own_class_entry(handle, class));
+        let start = own_entry.as_deref().unwrap_or(class);
+        self.exec_method_in_class_hierarchy(handle, start, method, args)
+    }
+
+    /// Run `method_name` of the class entry `start_class`, or of the nearest class above it
+    /// that has one. The entry is taken as it is: in an `L1 #(L1 #(B))`, `super` of the
+    /// outer `L1` is the inner one, which can have the plain name (§8.15).
     pub(super) fn exec_method_in_class_hierarchy(
         &mut self,
         handle: usize,
@@ -2665,8 +2697,6 @@ impl Simulator {
             }
             return value;
         }
-        let own_entry = self.own_class_entry(handle, start_class);
-        let start_class = own_entry.as_deref().unwrap_or(start_class);
         // Find the DEFINING class by borrow before doing any work: the old
         // form allocated `start_class.to_string()` plus one `extends.clone()`
         // per ancestor level on every method call, and UVM dispatch is the

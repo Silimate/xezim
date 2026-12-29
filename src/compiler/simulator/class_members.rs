@@ -7139,7 +7139,7 @@ impl Simulator {
                         break;
                     };
                     if has {
-                        return Some(self.exec_method_in_class_hierarchy(
+                        return Some(self.exec_method_of_named_class(
                             this_h,
                             &cname,
                             method_name,

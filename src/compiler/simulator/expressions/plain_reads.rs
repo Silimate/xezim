@@ -746,7 +746,7 @@ impl Simulator {
                     .as_deref()
                     .is_some_and(|rt| target == rt || self.class_is_a(rt, &target));
                 if target_on_chain && runtime.as_deref() != Some(target.as_str()) {
-                    return Some(self.exec_method_in_class_hierarchy(handle, &target, m, args));
+                    return Some(self.exec_method_of_named_class(handle, &target, m, args));
                 }
             }
         }

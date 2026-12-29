@@ -2208,7 +2208,10 @@ impl Simulator {
             Insn::CallScopedMethod(b_call_scoped_method) => {let (dest, this_reg, names, arg_start, n_args) = (&b_call_scoped_method.dest, &b_call_scoped_method.this_reg, &b_call_scoped_method.target, &b_call_scoped_method.arg_start, &b_call_scoped_method.n_args);
                 let (start_class, method) = (names.0.as_ref(), names.1.as_ref());
                 let handle = self.vm_regs[*this_reg as usize].to_u64().unwrap_or(0) as usize;
-                let own_entry = self.own_class_entry(handle, start_class);
+                let own_entry = match b_call_scoped_method.names_class {
+                    true => self.own_class_entry(handle, start_class),
+                    false => None,
+                };
                 let start_class = own_entry.as_deref().unwrap_or(start_class);
                 let base = *arg_start as usize;
                 let n = *n_args as usize;

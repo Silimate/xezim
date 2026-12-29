@@ -2141,14 +2141,12 @@ impl Simulator {
                         .as_deref()
                         .is_some_and(|rt| decl_base == rt || self.class_is_a(rt, &decl_base));
                     if on_chain {
-                        if let Some(target) =
-                            self.nonvirtual_call_start(&decl_base, &member.name)
-                        {
+                        if let Some(target) = self.nonvirtual_call_start(&decl_base, &member.name) {
                             let target_on_chain = runtime
                                 .as_deref()
                                 .is_some_and(|rt| target == rt || self.class_is_a(rt, &target));
                             if target_on_chain && runtime.as_deref() != Some(target.as_str()) {
-                                return self.exec_method_in_class_hierarchy(
+                                return self.exec_method_of_named_class(
                                     handle,
                                     &target,
                                     &member.name,
@@ -2226,9 +2224,7 @@ impl Simulator {
                         // §8.20: a method that is not virtual is that of the
                         // class of the handle.
                         return match self.nonvirtual_target_class(class, method) {
-                            Some(c) => {
-                                self.exec_method_in_class_hierarchy(object, &c, method, args)
-                            }
+                            Some(c) => self.exec_method_of_named_class(object, &c, method, args),
                             None => self.exec_method_call(object, method, args),
                         };
                     }
@@ -3496,8 +3492,7 @@ impl Simulator {
                             self.declared_class_of_dotted_prefix(&prefix)
                         });
                         if let Some(decl) = decl_static.as_deref()
-                            && let Some(target) =
-                                self.nonvirtual_call_start(decl, method_name)
+                            && let Some(target) = self.nonvirtual_call_start(decl, method_name)
                         {
                             let runtime = self
                                 .heap
@@ -3508,7 +3503,7 @@ impl Simulator {
                                 target == rt || self.class_is_a(rt, &target)
                             }) && runtime.as_deref() != Some(target.as_str())
                             {
-                                return self.exec_method_in_class_hierarchy(
+                                return self.exec_method_of_named_class(
                                     handle,
                                     &target,
                                     method_name,
@@ -3699,7 +3694,7 @@ impl Simulator {
                                     if target_on_chain
                                         && runtime.as_deref() != Some(target.as_str())
                                     {
-                                        return self.exec_method_in_class_hierarchy(
+                                        return self.exec_method_of_named_class(
                                             handle,
                                             &target,
                                             method_name,

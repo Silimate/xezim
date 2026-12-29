@@ -3512,7 +3512,7 @@ impl Simulator {
                 // Step 9f: baked dispatch inputs — the defining class's
                 // parent (super.m start class) and the §8.20 non-virtual
                 // bare-call targets (first defining class per method name,
-                // the AST fallback's nonvirtual_target_class or a class below;
+                // exactly the AST fallback's nonvirtual_target_class;
                 // statics keep the virtual dispatch they have today).
                 let class_parent = self
                     .module
@@ -3642,7 +3642,7 @@ impl Simulator {
                     if self.is_static_method(cname, m) {
                         continue;
                     }
-                    if let Some(t) = self.nonvirtual_call_start(cname, m) {
+                    if let Some(t) = self.nonvirtual_target_class(cname, m) {
                         bare_targets.insert(m.clone(), t);
                     }
                 }

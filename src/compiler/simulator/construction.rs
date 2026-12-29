@@ -6488,7 +6488,7 @@ impl Simulator {
             self.current_spec = computed_spec.clone();
         }
         if direct {
-            self.exec_method_in_class_hierarchy(handle, &class_def.name, "new", args);
+            self.exec_method_of_named_class(handle, &class_def.name, "new", args);
             self.pending_class_initializers.remove(&handle);
         } else {
             self.exec_method_call(handle, "new", args);

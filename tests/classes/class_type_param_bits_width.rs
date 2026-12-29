@@ -4516,3 +4516,106 @@ fn class_type_param_bits_literal_arguments() {
     assert_eq!(compiled_t_lines(src), expected);
     assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
 }
+
+/// §6.18, §8.25, §13.5: a formal `T x` keeps its elements where the type parameter is
+/// bound to an array or a queue. A compiled method had one packed register for it.
+/// The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_array_formals() {
+    let expected = [
+        "T|0: 3 606 201 203 404 406",
+        "T|1: 4 10 1 3 8",
+        "T|2: 2 1 0 2",
+        "T|3: 12 1 8",
+        "T|4: 18 1 12",
+        "T|5: 605 2 1",
+        "T|0: 3 723 240 242 482 484",
+        "T|1: 4 244 1 42 242",
+        "T|2: 41 820 0 80",
+        "T|3: 129 40 86",
+        "T|4: 135 40 90",
+        "T|5: 722 2 2",
+        "T|0: 3 72 23 25 48 50",
+        "T|1: 4 478 1 81 476",
+        "T|2: 80 3160 0 158",
+        "T|3: 246 79 164",
+        "T|4: 252 79 168",
+        "T|5: 71 2 5",
+    ];
+    let src = include_str!("class_type_param_bits_array_formals.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §8.9, §8.14, §8.25: a static handle, and one whose type is a type parameter, sees the
+/// level of its object that it is declared with, where two levels are one class.
+/// The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_level_handles() {
+    let expected = [
+        "T|0: 5 6 5 6",
+        "T|1: 5656 5656 56 5 6",
+        "T|2: 5 6 5 6 5",
+        "T|3: 55 66",
+        "T|4: 56 65 5 6",
+        "T|5: 5 6",
+        "T|6: 7 8 9 9 5 6",
+        "T|0: 5 6 5 6",
+        "T|1: 5656 5656 56 5 6",
+        "T|2: 5 6 5 6 5",
+        "T|3: 55 66",
+        "T|4: 56 65 5 6",
+        "T|5: 5 6",
+        "T|6: 7 8 9 9 5 6",
+    ];
+    let src = include_str!("class_type_param_bits_level_handles.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §6.20.2, §8.25, §11.3.1: an operation on a real parameter keeps its real value in the
+/// arguments of a nested class, at each level. The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_nested_operations() {
+    let expected = [
+        "T|0: 1 5.000 5.000 1.000",
+        "T|1: 1 7.000 7.000 1.000",
+        "T|2: 1 7.500 7.500 1.000",
+        "T|3: 8 1.333 1.333 1.000",
+        "T|4: 12 2.000 2.000 1.000",
+        "T|5: 1 4.000 4.000 1.000",
+        "T|6: 1 -6.000 -6.000 1.000",
+        "T|7: 2 5.000 5.000 1.500",
+        "T|8: 2 7.000 7.000 2.500",
+        "T|9: 3 4.000 4.000 7.000",
+        "T|10: 3 0.500 0.500 4.000",
+        "T|11: 1 1.000 1.000 2.000",
+        "T|12: 0 -0.500 -0.500 0.500",
+        "T|13: 1 5.000 5.000 1.000 5 1.333 1.333 4.000",
+        "T|14: 1 7.000 7.000 1.000 7 2.000 2.000 6.000",
+        "T|0: 1 5.000 5.000 1.000",
+        "T|1: 1 7.000 7.000 1.000",
+        "T|2: 1 7.500 7.500 1.000",
+        "T|3: 8 1.333 1.333 1.000",
+        "T|4: 12 2.000 2.000 1.000",
+        "T|5: 1 4.000 4.000 1.000",
+        "T|6: 1 -6.000 -6.000 1.000",
+        "T|7: 2 5.000 5.000 1.500",
+        "T|8: 2 7.000 7.000 2.500",
+        "T|9: 3 4.000 4.000 7.000",
+        "T|10: 3 0.500 0.500 4.000",
+        "T|11: 1 1.000 1.000 2.000",
+        "T|12: 0 -0.500 -0.500 0.500",
+        "T|13: 1 5.000 5.000 1.000 5 1.333 1.333 4.000",
+        "T|14: 1 7.000 7.000 1.000 7 2.000 2.000 6.000",
+    ];
+    let src = include_str!("class_type_param_bits_nested_operations.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}

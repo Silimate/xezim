@@ -5866,6 +5866,7 @@ impl Simulator {
             typedef_layouts_by_width: None,
             class_prop_dim_cache: std::cell::RefCell::new(HashMap::default()),
             sva_sites: Vec::new(),
+            pure_stats: Default::default(),
             seq_monitor_names: std::collections::HashMap::new(),
             seq_monitor_fired: Vec::new(),
             seq_monitor_wake: false,

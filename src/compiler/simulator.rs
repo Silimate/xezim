@@ -388,6 +388,7 @@ thread_local! {}
 // classes around a nested class are evaluated before its methods compile, and a static method's
 // local typed by a type parameter has the bound type's width (§8.10, §8.25, §13.4.3, §20.6.2).
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
+// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25b;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
@@ -970,6 +971,7 @@ macro_rules! write_sig {
 // Downstream scheduling, coverage and collection behavior merged with the above; a lower-case
 // letter marks downstream's formats.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
+// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width.
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs30";
 
@@ -1069,6 +1071,7 @@ mod process_control;
 mod process_scopes;
 mod processes;
 mod profiling;
+mod pure_code;
 mod self_latch;
 mod sens_check;
 mod sensitivity;
@@ -1796,6 +1799,10 @@ pub struct Simulator {
     /// edge-detect the clock signal each loop iteration; `pending`
     /// queues consequents deferred by `|=>` or `##N`.
     sva_sites: Vec<SvaClockedSite>,
+    /// `[PROF] pure_exprs`: the compiled booleans of concurrent
+    /// assertions (see `pure_code`).
+    #[serde(skip)]
+    pure_stats: pure_code::PureStats,
     /// §16.9.5 (#1717): for each sequence-monitor site (`kind == 3`), the
     /// canonical event name its match fires (`fire_named_event`), keyed by
     /// the site's `stat_key`. Not saved: monitors re-register on restore.

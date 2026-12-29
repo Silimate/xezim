@@ -124,6 +124,7 @@ use serde::ser::{SerializeSeq, Serializer};
 // Clock event lists, sampled sites and the original clock for output skew.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
+// §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
 // §8.25: ClassInstanceExtra::is_open, ProcessContext::static_open, Simulator::has_open_objects.
 const MAGIC: &[u8; 8] = b"XZCKPT\x01\xba";
 

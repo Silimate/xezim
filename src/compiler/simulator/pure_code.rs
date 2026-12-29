@@ -119,6 +119,26 @@ pub(super) struct SampledInput {
     call: Expression,
 }
 
+impl SampledInput {
+    /// Its value's width and sign (§16.9.3): `$past` has its operand's, the
+    /// others give one unsigned bit.
+    fn width_and_sign(&self) -> (u32, bool) {
+        if self.name == "$past" {
+            (self.width, self.signed)
+        } else {
+            (1, false)
+        }
+    }
+}
+
+/// What the names in a boolean rewritten for the compiler denote.
+struct LeafReads<'a> {
+    /// The cells of the design's variables, as (first id, count).
+    cells: Vec<(usize, usize)>,
+    /// The sampled-value functions, by the number in their names.
+    inputs: &'a [SampledInput],
+}
+
 /// The program of one boolean of a concurrent assertion (an
 /// `SvaEdge::Check`), built at its first evaluation. Neither serialized nor
 /// copied: a restored checkpoint or a copied automaton builds it again.
@@ -707,9 +727,28 @@ impl Simulator {
         inputs: &mut [SampledInput],
     ) -> Result<PureProg, &'static str> {
         let mut flat = e.clone();
-        let mut reads = Vec::new();
+        let mut reads = LeafReads {
+            cells: Vec::new(),
+            inputs,
+        };
         self.sva_leaf_flat(&mut flat, &mut reads)?;
-        self.compile_sva_flat(&flat, &reads, inputs)
+        let cells = reads.cells;
+        self.compile_sva_flat(&flat, &cells, inputs)
+    }
+
+    /// Bind the `inputs` to registers of `compiler`, each with its own width
+    /// and sign: the registers, in their order. A compiler that is only asked
+    /// about an expression needs them too, or it takes an input for one bit.
+    fn bind_sampled_inputs(
+        compiler: &mut BytecodeCompiler<'_>,
+        inputs: &[SampledInput],
+    ) -> Vec<RegId> {
+        let mut regs = Vec::with_capacity(inputs.len());
+        for (k, i) in inputs.iter().enumerate() {
+            let (width, signed) = i.width_and_sign();
+            regs.push(compiler.bind_input(&format!("{SAMPLED_INPUT}{k}"), width, signed));
+        }
+        regs
     }
 
     /// Compile `flat`, which `sva_leaf_flat` rewrote and whose names denote
@@ -722,13 +761,9 @@ impl Simulator {
         inputs: &mut [SampledInput],
     ) -> Result<PureProg, &'static str> {
         let mut compiler = self.pure_compiler();
-        for (k, i) in inputs.iter_mut().enumerate() {
-            let (width, signed) = if i.name == "$past" {
-                (i.width, i.signed)
-            } else {
-                (1, false)
-            };
-            i.reg = compiler.bind_input(&format!("{SAMPLED_INPUT}{k}"), width, signed);
+        let regs = Self::bind_sampled_inputs(&mut compiler, inputs);
+        for (i, reg) in inputs.iter_mut().zip(regs) {
+            i.reg = reg;
         }
         let Some(reg) = compiler.compile_root_expr(flat) else {
             return Err(compiler.bail_reason.unwrap_or("not_compiled"));
@@ -745,13 +780,12 @@ impl Simulator {
     /// becomes its signal's name, a name the assertion's scope resolves
     /// elsewhere becomes the name it resolves to, and `$isunknown(a)`
     /// becomes `(^a) === 1'bx` (§20.9: a reduction XOR is x exactly when an
-    /// operand bit is x or z, §11.4.9). `reads`: the cells the names denote,
-    /// as (first id, count). Err: why the boolean stays with the
-    /// interpreter.
+    /// operand bit is x or z, §11.4.9). `reads`: what the names denote, its
+    /// cells added here. Err: why the boolean stays with the interpreter.
     fn sva_leaf_flat(
         &mut self,
         e: &mut Expression,
-        reads: &mut Vec<(usize, usize)>,
+        reads: &mut LeafReads<'_>,
     ) -> Result<(), &'static str> {
         let span = e.span;
         let new = match &mut e.kind {
@@ -770,9 +804,9 @@ impl Simulator {
             {
                 None
             }
-            ExprKind::Ident(h) => self.sva_leaf_name(h, reads)?,
+            ExprKind::Ident(h) => self.sva_leaf_name(h, &mut reads.cells)?,
             ExprKind::SystemCall(call) => match call.name.as_str() {
-                SVA_SIG_MARKER => Some(self.sva_leaf_marker(&call.args, reads)?),
+                SVA_SIG_MARKER => Some(self.sva_leaf_marker(&call.args, &mut reads.cells)?),
                 "$isunknown" if call.args.len() == 1 => {
                     let mut a = call.args.pop().ok_or("system_call")?;
                     self.sva_leaf_flat(&mut a, reads)?;
@@ -911,17 +945,17 @@ impl Simulator {
                 None
             }
             ExprKind::Index { expr, index } => {
-                let first = reads.len();
+                let first = reads.cells.len();
                 self.sva_leaf_flat(expr, reads)?;
-                let names = first..reads.len();
+                let names = first..reads.cells.len();
                 self.sva_leaf_flat(index, reads)?;
                 self.sva_leaf_select(expr, index, None, names, reads)?;
                 None
             }
             ExprKind::RangeSelect(r) => {
-                let first = reads.len();
+                let first = reads.cells.len();
                 self.sva_leaf_flat(&mut r.expr, reads)?;
-                let names = first..reads.len();
+                let names = first..reads.cells.len();
                 self.sva_leaf_flat(&mut r.left, reads)?;
                 self.sva_leaf_flat(&mut r.right, reads)?;
                 self.sva_leaf_select(&r.expr, &r.left, Some(&**r), names, reads)?;
@@ -1024,31 +1058,31 @@ impl Simulator {
 
     /// Check the select `base[index]`, or the part select `part` of `base`
     /// that starts at `index`, both flattened; the cells of `base` are
-    /// `reads[names]`, its variable's first. Err: out of the range (§11.5.1)
-    /// the interpreter and a program can read it differently. The checked
-    /// evaluations need not meet such an index.
+    /// `reads.cells[names]`, its variable's first. Err: out of the range
+    /// (§11.5.1) the interpreter and a program can read it differently. The
+    /// checked evaluations need not meet such an index.
     fn sva_leaf_select(
         &mut self,
         base: &Expression,
         index: &Expression,
         part: Option<&RangeSelectData>,
         names: std::ops::Range<usize>,
-        reads: &[(usize, usize)],
+        reads: &LeafReads<'_>,
     ) -> Result<(), &'static str> {
-        let constant = names.end == reads.len();
-        let two_state = reads[names]
+        let cells = &reads.cells;
+        let constant = names.end == cells.len();
+        let two_state = cells[names]
             .first()
             .is_some_and(|&(id, _)| self.signal_two_state.get(id) == Some(&true));
-        if two_state && self.two_state_select_apart(base, index, part, constant, reads) {
+        if two_state && self.two_state_select_apart(base, index, part, constant, cells) {
             return Err("two_state_select");
         }
         // The right bound of `[l:r]`; the width in `[i +: w]` is never apart.
         let right = part.map(|r| &*r.right);
+        let mut compiler = self.pure_compiler();
+        Self::bind_sampled_inputs(&mut compiler, reads.inputs);
         for bound in std::iter::once(index).chain(right) {
-            if self
-                .pure_compiler()
-                .select_apart_out_of_range(base, bound, part.is_some())
-            {
+            if compiler.select_apart_out_of_range(base, bound, part.is_some()) {
                 return Err("index_range");
             }
         }

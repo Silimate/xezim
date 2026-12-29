@@ -16,6 +16,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §7.4.2). Compiled, it padded the value to 1,024 bits, so `%s` printed up to
   127 spaces before it. A store in a clocked block with constant indices
   (`s[1][1] = v`, `s[1][1] <= v`) still pads. (Silimate/xezim#685)
+* In a design with a clocking block, a concurrent assertion reads a member of
+  a packed structure that arrives through a port. It read the whole structure
+  (§23.3.3, §16.5.1, issue #691).
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

@@ -434,18 +434,21 @@ const FILLS: &str = r#"
 // Fill literals (§5.7.1) in places that give them their own width, one bit
 // (§6.24.1, §11.4.12, §11.6.1), and beside an operand whose width they take.
 // `v` is 0 at the first 6 ticks, 1 at 4, 8'hff at 7 and 2 at 3, so a fill that
-// kept growing would first show after the audited evaluations. The clock
-// rises at 5, 15, ..., 195.
+// kept growing would first show after the audited evaluations. So are the
+// elements of `un`, and then only the one with the label 1 is above 3. The
+// clock rises at 5, 15, ..., 195.
 `timescale 1ps/1ps
 module top;
   logic clk = 0;
   initial forever #5 clk = ~clk;
   logic [7:0] v = 0;
+  logic [2:0] un [-1:2] = '{default: 0};
   logic d = 1;
-  int n = 0, p [12];
+  int n = 0, p [20];
   always @(negedge clk) begin
     n++;
     v <= n < 6 ? 8'h00 : n < 10 ? 8'h01 : n < 17 ? 8'hff : 8'h02;
+    if (n == 6) un <= '{1, 2, 7, 3};
   end
   // An untyped formal's default keeps its own width (§16.8).
   property q(x = '1);
@@ -464,6 +467,17 @@ module top;
   a9: assert property (@(posedge clk) v == (d ? '1 : 8'h02)) p[9]++;
   a10: assert property (@(posedge clk) (v & bit'('1 & d)) != '0) p[10]++;
   a11: assert property (@(posedge clk) (v ^ '1) == {2{4'hf}}) p[11]++;
+  // An index and a bound are self-determined: these name label 1 (a12 to
+  // a14), 0 (a15, a16), 1 and 0 (a17), and 2 and 1 (a18).
+  a12: assert property (@(posedge clk) un['1] > 3) p[12]++;
+  a13: assert property (@(posedge clk) un[(d ? '1 : '0)] > 3) p[13]++;
+  a14: assert property (@(posedge clk) v[~'0]) p[14]++;
+  a15: assert property (@(posedge clk) v['1 + 1'b1]) p[15]++;
+  a16: assert property (@(posedge clk) v['1 << d]) p[16]++;
+  a17: assert property (@(posedge clk) v['1:0] == 2) p[17]++;
+  a18: assert property (@(posedge clk) v[(d ? '1 : '0) +: 2] == 1) p[18]++;
+  // This one compiles: its fill is beside the select.
+  a19: assert property (@(posedge clk) v != '1 && un[1'b1] > 3) p[19]++;
   initial #200 begin
     foreach (p[k]) $display("T %0d pass %0d", k, p[k]);
     $finish;
@@ -472,7 +486,7 @@ endmodule
 "#;
 
 /// The passes of `FILLS`' assertions.
-const FILLS_EXPECTED: [&str; 12] = [
+const FILLS_EXPECTED: [&str; 20] = [
     "T 0 pass 4",
     "T 1 pass 4",
     "T 2 pass 4",
@@ -485,12 +499,20 @@ const FILLS_EXPECTED: [&str; 12] = [
     "T 9 pass 7",
     "T 10 pass 11",
     "T 11 pass 6",
+    "T 12 pass 14",
+    "T 13 pass 14",
+    "T 14 pass 10",
+    "T 15 pass 11",
+    "T 16 pass 11",
+    "T 17 pass 3",
+    "T 18 pass 3",
+    "T 19 pass 7",
 ];
 
-/// `FILLS`' booleans compiled, and those left to the interpreter: the first
-/// seven, at each of their 20 evaluations.
-const FILLS_COMPILED: u64 = 5;
-const FILLS_REFUSED: [(&str, u64, u64); 1] = [("fill_literal", 7, 140)];
+/// `FILLS`' booleans compiled, and those left to the interpreter: a0 to a6
+/// and a12 to a18, at each of their 20 evaluations.
+const FILLS_COMPILED: u64 = 6;
+const FILLS_REFUSED: [(&str, u64, u64); 1] = [("fill_literal", 14, 280)];
 
 const SELECTS: &str = r#"
 // Selects with a variable index (§11.5.1). `i` and `k` are in every range at
@@ -1032,9 +1054,10 @@ fn a_signed_literal_the_interpreter_extends_by_its_sign_stays_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A fill literal that a cast, `$signed`, `$unsigned` or a replication gives
-/// its own width stays with the interpreter, which gives it one bit there;
-/// one that takes the width of the operand beside it compiles. The counts are
+/// A fill literal that a cast, `$signed`, `$unsigned`, a replication or a
+/// select's index gives its own width stays with the interpreter, which gives
+/// it one bit there; one that takes the width of the operand beside it
+/// compiles. The counts are
 /// the same in every mode, with every evaluation checked and with nothing
 /// compiled.
 #[test]

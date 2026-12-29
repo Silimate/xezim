@@ -3845,6 +3845,27 @@ impl Simulator {
         Some((class, None, Some(sig), is_open))
     }
 
+    /// §8.25: the specialization that the class entry `entry` has in the running object, or
+    /// without one in the active specialization. That of a `G #(type T) extends T` can be
+    /// one of several `G` in the object. The default one when neither has the class.
+    fn entry_spec_in_force(&self, entry: &str) -> (String, String) {
+        let origin = self.class_origin(entry);
+        if self.is_dep_class(origin) {
+            let object = self.this_stack.last().copied().flatten();
+            if let Some(spec) = object.and_then(|h| self.inherited_method_spec(h, entry)) {
+                return spec;
+            }
+            if object.is_none()
+                && let Some((base, sig)) = &self.current_spec
+                && let Some(sig) = self.entry_spec(base, sig, entry)
+            {
+                return (origin.to_string(), self.canonicalize_spec_sig(origin, &sig));
+            }
+        }
+        let spec = self.object_class_spec(origin);
+        spec.unwrap_or_else(|| self.spec_of_class(origin))
+    }
+
     /// Run `f` as a method of the class that declares `place`, on the object
     /// that has it, without the locals of the running method.
     fn in_declaring_class<R>(&mut self, place: &NewTarget, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -3861,9 +3882,7 @@ impl Simulator {
         };
         self.current_spec = spec;
         self.class_context_stack.push(own);
-        // The arguments of a base class are read as those of the object's.
-        let spec = self.object_class_spec(class);
-        self.current_spec = Some(spec.unwrap_or_else(|| self.spec_of_class(class)));
+        self.current_spec = Some(self.entry_spec_in_force(class));
         self.class_context_stack.pop();
         self.class_context_stack.push(Some(class.to_string()));
         let r = f(self);
@@ -3907,8 +3926,7 @@ impl Simulator {
         }
         // A nested class has the parameters of the one around it before its own.
         let count = self.module.classes.get(at)?.param_order.len();
-        let spec = self.object_class_spec(class);
-        let (_, sig) = spec.unwrap_or_else(|| self.spec_of_class(class));
+        let (_, sig) = self.entry_spec_in_force(class);
         let args = Self::split_spec_args(&sig);
         let is_outer = at != class && count < args.len();
         let args = if is_outer { &args[..count] } else { &args };

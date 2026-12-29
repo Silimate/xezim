@@ -4122,3 +4122,150 @@ fn class_type_param_bits_static_target() {
     assert_eq!(compiled_t_lines(src), expected);
     assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
 }
+
+/// §8.13, §8.20, §8.25: `extends T` gives a specialization the methods of the
+/// class that it binds, not those of the default one. Compiled callers read,
+/// call through `super`, call a static method and start a task of it, and a
+/// derived class hides a method that isn't virtual. The values agree with
+/// Verilator 5.046.
+#[test]
+fn class_type_param_bits_type_base_methods() {
+    let once = [
+        "T|read 11 22 23 23 11 1000 22",
+        "T|static 2 3 4 4 2 3 3",
+        "T|bare 25 49 53 53 25 49 49",
+        "T|super 11 22 23 23 11 22 22",
+        "T|args 13 20 20 20 13 20 20",
+        "T|default 11 15 15 15 11 15 15",
+        "T|deep 84 42",
+    ];
+    let mut expected = once.repeat(3);
+    expected.push("T|task 101 202 202");
+    let src = include_str!("class_type_param_bits_type_base_methods.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §7.4.5, §8.9, §8.25: the rows of a static collection of arrays are those of
+/// one specialization, also where a method selects an element of them by the
+/// bare name. The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_static_rows() {
+    let expected = [
+        "T|object 8: 2 5 1, 9 44, 10",
+        "T|object 8: 9 9",
+        "T|object 8: 5 11",
+        "T|object 8: 2 8 7",
+        "T|object 8: 2 8 3",
+        "T|object 5: 2 5 1, 6 12, 7",
+        "T|object 5: 6 6",
+        "T|object 5: 5 8",
+        "T|object 5: 2 5 7",
+        "T|object 5: 2 5 3",
+        "T|apart 11 8",
+        "T|static 8: 2 5 1, 9 44",
+        "T|static 8: 5 8",
+        "T|static 5: 2 5 1, 9 12",
+        "T|static 5: 5 5",
+        "T|apart 8 5",
+    ];
+    let src = include_str!("class_type_param_bits_static_rows.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §6.18, §8.23, §23.9: `outer_t::In #(N) c;` has the arguments that the typedef
+/// `outer_t` writes, read where the typedef is, and those of the variable, read
+/// where that is, also where both name `N`.
+#[test]
+fn class_type_param_bits_outer_typedef() {
+    let expected = [
+        "T|top 7 12 8, 8 12 7, 7 9",
+        "T|child 5 6 8, 9 6 10, 9 12 8",
+        "T|child 6 7 8, 9 7 10, 9 12 8",
+    ];
+    let src = include_str!("class_type_param_bits_outer_typedef.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §11.6.1, §23.9, §27.4: the bounds of a vector argument of a module's class
+/// variable are as wide as the constants in them, which are those of the
+/// instance, its generate block or a package. The values agree with Verilator
+/// 5.046.
+#[test]
+fn class_type_param_bits_module_bounds() {
+    let expected = [
+        "T|9: 3 3, 20 20, 2 2, 6 6, 23 23, 10 10",
+        "T|2 2, 10 10, 2 2",
+        "T|3 3, 11 11, 3 3",
+        "T|12: 6 6, 20 20, 2 2, 6 6, 20 20, 13 13",
+        "T|2 2, 10 10, 2 2",
+        "T|3 3, 11 11, 3 3",
+    ];
+    let src = include_str!("class_type_param_bits_module_bounds.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §23.9: a constant of a class hides a class and a type of the module that
+/// have its name, also in the other constants of the class. The values agree
+/// with Verilator 5.046.
+#[test]
+fn class_type_param_bits_constant_names() {
+    let expected = ["T|16 -5 9 10, 17 -6 10 11", "T|9 11 8"];
+    let src = include_str!("class_type_param_bits_constant_names.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §6.18, §8.23, §23.9: `typedef outer #(W + 2)::inner #(N) t;` has the
+/// arguments that `W` and `N` give it in the module instance or generate block
+/// of the typedef, for each way to build a `t`. Verilator 5.046 has no such
+/// typedefs.
+#[test]
+fn class_type_param_bits_nested_typedef() {
+    let expected = [
+        "T|block 3189 3189 3189 3189 3189",
+        "T|top 2089 2089 2089 2089 2089 2089",
+        "T|child 584 584 584 584 584 584 631",
+        "T|child 786 786 786 786 786 786 651",
+    ];
+    let src = include_str!("class_type_param_bits_nested_typedef.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §7.2.1, §8.9, §8.25: a compiled method reads a static through a handle, one
+/// that is null too, from the specialization of the handle, and a local
+/// structure has the size that the parameters of its own class give it. The
+/// values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_compiled_methods() {
+    let expected = [
+        "T|first 203",
+        "T|first 406",
+        "T|all 44607 44609",
+        "T|written 66607 66609",
+        "T|plain 606",
+        "T|sizes 96 6 9",
+        "T|sizes 15 8 9",
+    ];
+    let src = include_str!("class_type_param_bits_compiled_methods.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}

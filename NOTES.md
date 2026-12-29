@@ -13,6 +13,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * In a design with a clocking block, a concurrent assertion reads a member of
   a packed structure that arrives through a port. It read the whole structure
   (§23.3.3, §16.5.1, issue #691).
+* A struct local or formal of a class method hides a collection of its class
+  with the same name (§23.9). In a parameterized class, and when another class
+  or the module had a collection of that name too, writes to its members were
+  lost and they read 0. (Silimate/xezim#694)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

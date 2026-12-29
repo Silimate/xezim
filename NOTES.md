@@ -235,9 +235,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   program (§16.7, Silimate/xezim#684). The interpreter resolved every
   name and worked out every width again at each evaluation: 400 assertions
   over members of packed structures, whose 800 booleans are evaluated 5,018
-  times in ten clock cycles, took 68.6 million instructions over those
+  times in ten clock cycles, took 68.5 million instructions over those
   cycles and now take 32.9 million; the same assertions over plain names
-  cost about the same as before (28.9 million instructions interpreted, 29.3
+  cost about the same as before (28.9 million instructions interpreted, 29.5
   million compiled). A boolean stays with the interpreter when it reads a
   sequence's local variable (§16.10), calls a sampled-value function
   (§16.9.3), a system function other than `$isunknown`, `$signed` and

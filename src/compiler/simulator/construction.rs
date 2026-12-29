@@ -3615,11 +3615,6 @@ impl Simulator {
             return args;
         }
         if let Some(n) = resolved_name {
-            if let Some(dt) = self.module.var_decl_types.get(n)
-                && let Some(args) = self.scoped_class_type_args(dt)
-            {
-                return Some(args);
-            }
             if let Some(ta) = self.module.class_type_args.get(n) {
                 return Some(ta.clone());
             }

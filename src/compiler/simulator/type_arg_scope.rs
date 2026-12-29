@@ -154,10 +154,8 @@ impl Simulator {
     /// (`P #(10)::N n;`) as those of the variable or property that has it as
     /// its type: a nested class has the parameters of the class around it.
     fn settle_nested_class_args(&mut self) {
-        let outer_args = |dt: &DataType| {
-            matches!(dt, DataType::TypeReference { name, .. }
-            if name.scopes.iter().any(|s| !s.type_args.is_empty()))
-        };
+        self.settle_nested_typedefs();
+        let outer_args = Self::has_outer_args;
         let types = &self.module.typedef_types;
         let nested = types.iter().filter(|(_, dt)| outer_args(dt));
         let aliases: HashSet<&str> = nested.map(|(k, _)| scope_leaf(k)).collect();
@@ -168,19 +166,28 @@ impl Simulator {
 
         let mut vars = Vec::new();
         for (key, dt) in &self.module.var_decl_types {
-            let (at, dt) = if outer_args(dt) {
-                (key.as_str(), dt)
+            let whole;
+            // The scope that writes the first `outer` arguments, which are all but
+            // for `p10::N #(5) n;`: `n` writes its own ones.
+            let (at, dt, outer) = if outer_args(dt) {
+                (key.as_str(), dt, usize::MAX)
             } else if is_alias(dt)
                 && let Some((at, target)) = self.typedef_around(key, dt)
                 && outer_args(target)
             {
-                (at, target)
+                (at, target, usize::MAX)
+            } else if let Some((at, target, outer)) = self.outer_typedef(key, dt) {
+                whole = target;
+                (at, &whole, outer)
             } else {
                 continue;
             };
             if let Some(mut args) = self.scoped_class_type_args(dt) {
-                let calls = self.settle_values(&mut args, dt, self.site_of(at));
-                vars.push((key.clone(), args, calls, at.to_string()));
+                let split = outer.min(args.len());
+                let (outer, own) = args.split_at_mut(split);
+                let outer = self.settle_values(outer, dt, self.site_of(at));
+                let own = self.settle_values(own, dt, self.site_of(key));
+                vars.push((key.clone(), args, split, [outer, own], at.to_string()));
             }
         }
         let mut members = Vec::new();
@@ -214,13 +221,15 @@ impl Simulator {
                 }
             }
         }
-        let open = vars.iter().map(|(_, _, calls, _)| calls);
+        let open = vars.iter().flat_map(|(_, _, _, calls, _)| calls);
         let mut open = open.chain(members.iter().map(|(_, _, _, calls, _)| calls));
         if open.any(|calls| !calls.params.is_empty()) {
             self.settle_deferred_consts();
         }
-        for (key, mut args, calls, at) in vars {
-            self.settle_calls(&mut args, &calls, self.site_of(&at));
+        for (key, mut args, split, [open_outer, open_own], at) in vars {
+            let (outer, own) = args.split_at_mut(split);
+            self.settle_calls(outer, &open_outer, self.site_of(&at));
+            self.settle_calls(own, &open_own, self.site_of(&key));
             self.module.class_type_args.insert(key, args);
         }
         for (cname, prop, mut args, calls, at) in members {
@@ -230,6 +239,130 @@ impl Simulator {
                 let cd = std::sync::Arc::make_mut(cd);
                 cd.property_type_args.insert(prop, args);
             }
+        }
+    }
+
+    /// Whether a class around the type `dt` has arguments (`P #(10)::N`).
+    fn has_outer_args(dt: &DataType) -> bool {
+        matches!(dt, DataType::TypeReference { name, .. }
+            if name.scopes.iter().any(|s| !s.type_args.is_empty()))
+    }
+
+    /// §6.18, §8.23, §8.25: put the values of the arguments in the typedefs of nested
+    /// classes (`typedef P #(W + 2)::N t;`) in their place, as those are looked up where
+    /// the typedef is. An argument that has none stays as written.
+    fn settle_nested_typedefs(&mut self) {
+        let mut found = Vec::new();
+        let types = self.module.typedef_types.iter();
+        let scoped = types.filter(
+            |(_, dt)| matches!(dt, DataType::TypeReference { name, .. } if name.has_scope()),
+        );
+        let mut keys: Vec<&String> = scoped.map(|(key, _)| key).collect();
+        keys.sort_unstable();
+        for key in keys {
+            let dt = &self.module.typedef_types[key];
+            // `p10::N #(5)` has only its own arguments here: `p10` is a typedef too.
+            let (whole, outer) = if Self::has_outer_args(dt) {
+                (dt.clone(), 0)
+            } else if let Some((_, whole, outer)) = self.outer_typedef(key, dt) {
+                (whole, outer)
+            } else {
+                continue;
+            };
+            if self.nested_class(&whole).is_some()
+                && let Some(mut args) = self.scoped_class_type_args(&whole)
+            {
+                let mut args = args.split_off(outer.min(args.len()));
+                self.settle_args_in(&mut args, self.site_of(key), &mut Vec::new());
+                let open = self.settle_values(&mut args, &whole, self.site_of(key));
+                found.push((key.clone(), args, open));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        if found.iter().any(|(_, _, open)| !open.params.is_empty()) {
+            self.settle_deferred_consts();
+        }
+        let mut settled = HashMap::default();
+        for (key, mut args, open) in found {
+            self.settle_calls(&mut args, &open, self.site_of(&key));
+            let mut dt = self.module.typedef_types[&key].clone();
+            Self::put_nested_args(&mut dt, args);
+            settled.insert(key, dt);
+        }
+        // The typedef of a module instance (`u.t`) or a package is in the table under its
+        // bare name too, which has no scope to look the arguments up in.
+        let keys: Vec<String> = settled.keys().cloned().collect();
+        let twins = Self::scoped_twins(&keys, &[':', '.']);
+        let place = |dt: &DataType| match dt {
+            DataType::TypeReference { name, .. } => Some((name.span.start, name.span.end)),
+            _ => None,
+        };
+        let texts = |dt: &DataType| -> Vec<Option<String>> {
+            let args = self.scoped_class_type_args(dt).unwrap_or_default();
+            args.iter().map(|a| self.expr_to_spec_fragment(a)).collect()
+        };
+        let mut shared = Vec::new();
+        for (name, scoped) in twins {
+            let Some(own) = settled.get(name) else {
+                continue;
+            };
+            let scoped = scoped.iter().map(|k| &settled[*k]);
+            let mut scoped = scoped.filter(|dt| place(dt) == place(own));
+            let Some(first) = scoped.next() else {
+                continue;
+            };
+            // Instances with other values each have their own.
+            let first_texts = texts(first);
+            let dt = match scoped.all(|dt| texts(dt) == first_texts) {
+                true => first.clone(),
+                false => self.module.typedef_types[name].clone(),
+            };
+            shared.push((name.to_string(), dt));
+        }
+        settled.extend(shared);
+        for (key, dt) in &mut self.referenced_class_typedefs {
+            if let Some(new) = settled.get(key) {
+                dt.clone_from(new);
+            }
+        }
+        self.module.typedef_types.extend(settled);
+        self.typedef_target_cache.borrow_mut().clear();
+    }
+
+    /// Put the values `settled`, as `scoped_class_type_args` lists the arguments of `dt` and
+    /// of the classes around it, in the place of those. One without a value stays.
+    fn put_nested_args(dt: &mut DataType, settled: Vec<Expression>) {
+        let DataType::TypeReference {
+            name, type_args, ..
+        } = dt
+        else {
+            return;
+        };
+        let outer = name.scopes.iter_mut().flat_map(|s| &mut s.type_args);
+        let given = outer.chain(type_args).filter(|a| Self::is_given_arg(a));
+        for (arg, new) in given.zip(settled) {
+            let ExprKind::NamedArg(new) = new.kind else {
+                continue;
+            };
+            let Some(value) = new.expr else {
+                continue;
+            };
+            if let ExprKind::NamedArg(named) = &mut arg.kind {
+                named.expr = Some(value);
+            } else {
+                *arg = *value;
+            }
+        }
+    }
+
+    /// Whether `scoped_class_type_args` has the argument `a`: it drops empty ones and `.W()`.
+    fn is_given_arg(a: &Expression) -> bool {
+        match &a.kind {
+            ExprKind::Empty => false,
+            ExprKind::NamedArg(arg) => arg.expr.is_some(),
+            _ => true,
         }
     }
 
@@ -344,10 +477,15 @@ impl Simulator {
     /// The typedef that `dt`, the type of the declaration `key`, names: its
     /// name in the table and its type.
     fn typedef_around(&self, key: &str, dt: &DataType) -> Option<(&str, &DataType)> {
-        let DataType::TypeReference { name, .. } = dt else {
-            return None;
-        };
-        let name = name.qualified();
+        match dt {
+            DataType::TypeReference { name, .. } => self.named_typedef(key, &name.qualified()),
+            _ => None,
+        }
+    }
+
+    /// The typedef `name` that the declaration `key` sees: its name in the table and
+    /// its type.
+    fn named_typedef(&self, key: &str, name: &str) -> Option<(&str, &DataType)> {
         let types = &self.module.typedef_types;
         let entry = |k: &str| types.get_key_value(k).map(|(k, dt)| (k.as_str(), dt));
         let mut scope = key;
@@ -357,7 +495,41 @@ impl Simulator {
             }
             scope = scope[..at].trim_end_matches(':');
         }
-        entry(&name)
+        entry(name)
+    }
+
+    /// §6.18, §8.23: for `p10::N #(5) n;`, where `typedef P #(10) p10;`, the name of
+    /// the typedef in the table, the type written out (`P #(10)::N #(5)`), and how many
+    /// arguments the typedef gives. None when the type `dt` of the declaration `key`
+    /// doesn't start with a typedef that has arguments.
+    fn outer_typedef(&self, key: &str, dt: &DataType) -> Option<(&str, DataType, usize)> {
+        let DataType::TypeReference { name, .. } = dt else {
+            return None;
+        };
+        let first = name
+            .scopes
+            .first()
+            .filter(|first| first.type_args.is_empty())?;
+        let (at, target) = self.named_typedef(key, &first.name.name)?;
+        let DataType::TypeReference {
+            name: to,
+            type_args,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        if type_args.is_empty() {
+            return None;
+        }
+        let mut whole = dt.clone();
+        if let DataType::TypeReference { name, .. } = &mut whole {
+            name.scopes[0].name = to.name.clone();
+            name.scopes[0].type_args = type_args.clone();
+        }
+        let outer = type_args.iter().filter(|a| Self::is_given_arg(a));
+        let outer = outer.count();
+        Some((at, whole, outer))
     }
 
     /// The scope that writes the typedef or variable `key`.
@@ -371,12 +543,7 @@ impl Simulator {
     /// Give the names in the value arguments among `args` of the nested class
     /// `dt`, written in `site`, their values. The result has those that need
     /// more than that (`f()`), see `settle_calls`.
-    fn settle_values(
-        &self,
-        args: &mut [Expression],
-        dt: &DataType,
-        site: Site<'_>,
-    ) -> OpenArgs {
+    fn settle_values(&self, args: &mut [Expression], dt: &DataType, site: Site<'_>) -> OpenArgs {
         let mut params = Vec::new();
         let class = self.nested_class(dt);
         let is_type = |p: &str| class.is_some_and(|c| c.type_param_names.iter().any(|t| t == p));

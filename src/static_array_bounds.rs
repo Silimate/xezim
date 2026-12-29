@@ -154,7 +154,8 @@ fn collect_class<'a>(
     wanted: &HashSet<&str>,
     out: &mut StaticProps<'a>,
 ) {
-    let class = c.name.name.as_str();
+    // The table also scopes the name of a class that two packages declare.
+    let class = class_leaf(&c.name.name);
     for item in &c.items {
         match item {
             ClassItem::Property(p)

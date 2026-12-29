@@ -2133,6 +2133,9 @@ module top;
     calls = 0; l[1] = log_t'(!c ? get().rq.pop_front() : y); l[2] = log_t'(!c ? get().nq.pop_front() : 16'h0); $display("T|not selected %0d", calls);
     e.own(1); $display("T|method of an object %h%h %h%h", e.oq[0][0], e.oq[0][1], C::cm[7][0], C::cm[7][1]);
     ta = '{"ab", "cde"}; tq.push_back(ta); td = new[2]; tq[0] = c ? ta : tb; tq.push_back(tb); tq[1] = str_t'(ta); td[0] = !c ? tb : ta; td[1] = u ? ta : tb; $display("T|strings [%s][%s] [%s][%s] [%s][%s] [%s]", tq[0][0], tq[0][1], tq[1][0], tq[1][1], td[0][0], td[0][1], td[1][0]);
+    l[0] = log_t'({e.w}); lq[0] = log_t'({4'h1, 12'h234}); lq.push_back(log_t'({e.w})); $display("T|concatenations %h%h %h%h %h%h", l[0][0], l[0][1], lq[0][0], lq[0][1], lq[$][0], lq[$][1]);
+    l[0] = log_t'(c ? {4'h1, 12'h235} : 16'h0); lq[0] = log_t'(!c ? 16'h0 : {e.w}); lq.push_back(log_t'(cond(1) ? {4'h1, 12'h236} : 16'h0)); $display("T|concatenations %h%h %h%h %h%h", l[0][0], l[0][1], lq[0][0], lq[0][1], lq[$][0], lq[$][1]);
+    l[0] = log_t'({h, 8'h34}); l[1] = log_t'(c ? {h, 8'h35} : 16'h0); lq.push_back(log_t'({h, 8'h36})); $display("T|elements %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1]);
     $finish;
   end
 endmodule
@@ -2158,6 +2161,9 @@ endmodule
             "not selected 0",
             "method of an object 1256 6263",
             "strings [ab][cde] [ab][cde] [ab][cde] []",
+            "concatenations 1234 1234 1234",
+            "concatenations 1235 1234 1236",
+            "elements f134 f135 f136",
         ],
     );
 }

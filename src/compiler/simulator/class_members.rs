@@ -1446,7 +1446,8 @@ impl Simulator {
     }
 
     /// The running method's own store of the bare collection `name`, when
-    /// that name is one of `clashing_class_colls`.
+    /// that name is one of `clashing_class_colls` and no local struct or
+    /// array of structs hides it (§23.9).
     #[cold]
     #[inline(never)]
     pub(super) fn own_clashing_coll(&self, name: &str) -> Option<String> {
@@ -1454,6 +1455,7 @@ impl Simulator {
             .contains(name)
             .then(|| self.instance_assoc_member(name))
             .flatten()
+            .filter(|_| !self.frame_struct_hides(name))
     }
 
     /// Does the static collection `member` need per-DECLARING-class storage?

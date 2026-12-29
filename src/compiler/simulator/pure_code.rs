@@ -88,6 +88,8 @@ struct LeafReads {
     cells: Vec<(usize, usize)>,
     /// Its selects with an index known at run time only.
     selects: Vec<SelectCheck>,
+    /// The number of its fill literals (§5.7.1).
+    fills: usize,
 }
 
 impl PureProg {
@@ -452,8 +454,10 @@ impl Simulator {
         let span = e.span;
         let new = match &mut e.kind {
             ExprKind::Number(n) => {
-                if matches!(**n, NumberLiteral::Real(_) | NumberLiteral::Time(_)) {
-                    return Err("real");
+                match **n {
+                    NumberLiteral::Real(_) | NumberLiteral::Time(_) => return Err("real"),
+                    NumberLiteral::UnbasedUnsized(_) => reads.fills += 1,
+                    _ => {}
                 }
                 None
             }
@@ -600,13 +604,13 @@ impl Simulator {
             }
             ExprKind::Index { expr, index } => {
                 self.sva_leaf_flat(expr, reads)?;
-                self.sva_leaf_flat(index, reads)?;
+                self.sva_leaf_index(index, reads)?;
                 None
             }
             ExprKind::RangeSelect(r) => {
                 self.sva_leaf_flat(&mut r.expr, reads)?;
-                self.sva_leaf_flat(&mut r.left, reads)?;
-                self.sva_leaf_flat(&mut r.right, reads)?;
+                self.sva_leaf_index(&mut r.left, reads)?;
+                self.sva_leaf_index(&mut r.right, reads)?;
                 None
             }
             ExprKind::MemberAccess(m) => {
@@ -620,6 +624,25 @@ impl Simulator {
             *e = x;
         }
         self.sva_leaf_select(e, reads)
+    }
+
+    /// `sva_leaf_flat` for the index or a bound of a select, which is
+    /// self-determined (§11.6.1): a fill literal there can have one bit in
+    /// the interpreter and more in a program (`a['1]`, `a[~'0]`,
+    /// `a['1 + 1'b1]`), so one anywhere in `e` leaves the select to the
+    /// interpreter.
+    fn sva_leaf_index(
+        &mut self,
+        e: &mut Expression,
+        reads: &mut LeafReads,
+    ) -> Result<(), &'static str> {
+        let fills = reads.fills;
+        self.sva_leaf_flat(e, reads)?;
+        if reads.fills == fills {
+            Ok(())
+        } else {
+            Err("fill_literal")
+        }
     }
 
     /// Whether the interpreter and a compiled program read `left === right`

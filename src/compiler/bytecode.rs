@@ -125,6 +125,10 @@ pub(crate) struct MethodAdmission {
     /// class. `emit_arg_slot_writeback` walks this chain to gather the
     /// non-input formal positions inherited by a receiver's class.
     pub class_parents: HashMap<String, String>,
+    /// §8.25: the classes whose base depends on their parameters
+    /// (`class G #(type T) extends T`). `class_parents` has the base of the
+    /// default specialization for them.
+    pub open_bases: HashSet<String>,
     pub instance_fields: HashMap<String, HashSet<String>>,
     /// §11.6.1: declared width of each fixed-width integral instance field,
     /// the context width of a compiled `recv.field = rhs`. Strings, reals,

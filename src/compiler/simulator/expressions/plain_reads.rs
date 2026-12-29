@@ -736,7 +736,7 @@ impl Simulator {
         }
         if let Some(decl_cls) = self.class_of_var(n) {
             let decl_base = decl_cls.split('#').next().unwrap_or(&decl_cls).to_string();
-            if let Some(target) = self.nonvirtual_target_class(&decl_base, m) {
+            if let Some(target) = self.nonvirtual_call_start(&decl_base, m) {
                 let runtime = self
                     .heap
                     .get(handle)

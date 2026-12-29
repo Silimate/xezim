@@ -119,6 +119,26 @@ impl Simulator {
         v
     }
 
+    /// §8.20, §8.25: the class at which a call of `m` on a handle of class `class` starts
+    /// its lookup: that of `nonvirtual_target_class`, or the first class on the way up to
+    /// it whose base depends on its parameters (`G` in `class G #(type T) extends T`).
+    /// Such a class records the base of its default specialization, and the call takes
+    /// that of the object's own (`own_class_entry`). None when `m` is dispatched on the
+    /// object.
+    pub(super) fn nonvirtual_call_start(&self, class: &str, m: &str) -> Option<String> {
+        let target = self.nonvirtual_target_class(class, m)?;
+        // Most designs have no such class, and calls are frequent.
+        if self.dep_names.is_empty() {
+            return Some(target);
+        }
+        let base = |c: &&str| self.module.classes.get(*c)?.extends.as_deref();
+        let open = std::iter::successors(Some(class), base)
+            .take(32)
+            .take_while(|c| **c != target)
+            .find(|c| self.is_dep_class(c));
+        Some(open.map(str::to_string).unwrap_or(target))
+    }
+
     pub(super) fn nonvirtual_target_class_walk(&self, decl_cls: &str, m: &str) -> Option<String> {
         use crate::ast::decl::{ClassMethodKind, ClassQualifier};
         let mut target: Option<String> = None;
@@ -2613,7 +2633,7 @@ impl Simulator {
     /// `class`, when its base depends on no parameter, when the object's base
     /// is of the same class as the default's, and when there is no such object
     /// or none of its classes is a specialization of `class`.
-    fn own_class_entry(&self, handle: usize, class: &str) -> Option<String> {
+    pub(super) fn own_class_entry(&self, handle: usize, class: &str) -> Option<String> {
         if !self.is_dep_class(class) {
             return None;
         }

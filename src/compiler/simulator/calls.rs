@@ -2142,7 +2142,7 @@ impl Simulator {
                         .is_some_and(|rt| decl_base == rt || self.class_is_a(rt, &decl_base));
                     if on_chain {
                         if let Some(target) =
-                            self.nonvirtual_target_class(&decl_base, &member.name)
+                            self.nonvirtual_call_start(&decl_base, &member.name)
                         {
                             let target_on_chain = runtime
                                 .as_deref()
@@ -3497,7 +3497,7 @@ impl Simulator {
                         });
                         if let Some(decl) = decl_static.as_deref()
                             && let Some(target) =
-                                self.nonvirtual_target_class(decl, method_name)
+                                self.nonvirtual_call_start(decl, method_name)
                         {
                             let runtime = self
                                 .heap
@@ -3691,7 +3691,7 @@ impl Simulator {
                                     decl_base == rt || self.class_is_a(rt, &decl_base)
                                 });
                                 if let Some(target) =
-                                    self.nonvirtual_target_class(&decl_base, method_name)
+                                    self.nonvirtual_call_start(&decl_base, method_name)
                                 {
                                     let target_on_chain = runtime.as_deref().is_some_and(|rt| {
                                         target == rt.to_string() || self.class_is_a(rt, &target)

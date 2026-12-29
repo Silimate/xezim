@@ -3512,7 +3512,7 @@ impl Simulator {
                 // Step 9f: baked dispatch inputs — the defining class's
                 // parent (super.m start class) and the §8.20 non-virtual
                 // bare-call targets (first defining class per method name,
-                // exactly the AST fallback's nonvirtual_target_class;
+                // the AST fallback's nonvirtual_target_class or a class below;
                 // statics keep the virtual dispatch they have today).
                 let class_parent = self
                     .module
@@ -3642,7 +3642,7 @@ impl Simulator {
                     if self.is_static_method(cname, m) {
                         continue;
                     }
-                    if let Some(t) = self.nonvirtual_target_class(cname, m) {
+                    if let Some(t) = self.nonvirtual_call_start(cname, m) {
                         bare_targets.insert(m.clone(), t);
                     }
                 }
@@ -4323,6 +4323,9 @@ impl Simulator {
                         {
                             let parent = parent.split('#').next().unwrap_or(parent).to_string();
                             facts.class_parents.insert(class.clone(), parent);
+                            if self.is_dep_class(class) {
+                                facts.open_bases.insert(class.clone());
+                            }
                         }
                         for method in declaration.methods.values() {
                             use crate::ast::decl::ClassMethodKind as Kind;
@@ -4458,7 +4461,7 @@ impl Simulator {
                                 if self.is_static_method(&class, m) {
                                     continue;
                                 }
-                                if let Some(t) = self.nonvirtual_target_class(&class, m) {
+                                if let Some(t) = self.nonvirtual_call_start(&class, m) {
                                     facts
                                         .nonvirtual_targets
                                         .entry(class.clone())
@@ -6497,6 +6500,11 @@ impl Simulator {
                     | crate::ast::decl::ClassMethodKind::Extern(f) => Some(f.ports.clone()),
                     crate::ast::decl::ClassMethodKind::Task(t) => Some(t.ports.clone()),
                 };
+                break;
+            }
+            // §8.25: the object's own base has them (`G #(C)` of `class G #(type T = B)
+            // extends T`), and this one is that of the default specialization.
+            if self.is_dep_class(&cn) {
                 break;
             }
             probe = self

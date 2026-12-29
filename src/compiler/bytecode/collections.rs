@@ -919,16 +919,22 @@ impl<'a> BytecodeCompiler<'a> {
     /// method needs no object, so this is the legal dispatch for a call
     /// through a null handle (which has no dynamic class to dispatch on).
     /// `None` when no class on the declared chain declares `method` static.
+    /// §8.25: below a base that depends on class parameters, the class that
+    /// has it: the call goes on from there with the object's own base.
     pub(super) fn declared_static_target(&self, rc: &str, method: &str) -> Option<String> {
         let adm = self.method_admission.as_ref()?;
         let mut cur = rc.split('#').next().unwrap_or(rc).to_string();
+        let mut open = None;
         for _ in 0..64 {
             if adm
                 .static_methods
                 .get(&cur)
                 .is_some_and(|m| m.contains(method))
             {
-                return Some(cur);
+                return Some(open.unwrap_or(cur));
+            }
+            if open.is_none() && adm.open_bases.contains(&cur) {
+                open = Some(cur.clone());
             }
             cur = adm.class_parents.get(&cur)?.clone();
         }

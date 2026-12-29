@@ -387,6 +387,7 @@ impl Simulator {
         self.drain_warn_x();
         self.drain_value_trace();
         self.vcd_finish();
+        self.evcd_finish();
         self.xtrace_finish();
         self.fst_finish();
         // Barrier before the caller prints its own summary. `$display` output
@@ -645,7 +646,17 @@ impl Simulator {
     /// Toggle the generators due now — with `ready_only`, only those whose
     /// FIFO rank (`ClockGen::ahead`) has been reached. Returns whether a due
     /// generator was left for later in this slot.
+    #[inline]
     pub(super) fn fire_due_clocks(&mut self, ready_only: bool) -> bool {
+        // Idle: the body below would return at once.
+        if self.finished || (self.clock_generators.is_empty() && self.cg_tree_roots_buf.is_empty()) {
+            return false;
+        }
+        self.fire_due_clocks_slow(ready_only)
+    }
+
+    #[inline(never)]
+    fn fire_due_clocks_slow(&mut self, ready_only: bool) -> bool {
         if self.finished {
             return false;
         }
@@ -1305,7 +1316,7 @@ impl Simulator {
                 })
             };
             match &st.kind {
-                StatementKind::Null => true,
+                StatementKind::Null | StatementKind::Import(_) => true,
                 StatementKind::BlockingAssign { lvalue, rvalue } => lv_ok(lvalue) && e_ok(rvalue),
                 StatementKind::NonblockingAssign {
                     lvalue,
@@ -1473,7 +1484,7 @@ impl Simulator {
     pub(super) fn stmt_is_plain_stimulus(&self, stmt: &Statement) -> bool {
         use crate::ast::stmt::{EventControl, TimingControl};
         match &stmt.kind {
-            StatementKind::Null | StatementKind::Break | StatementKind::Continue => true,
+            StatementKind::Null | StatementKind::Import(_) | StatementKind::Break | StatementKind::Continue => true,
             StatementKind::Expr(e) => {
                 // Postponed-region observers keep the AST path: its
                 // per-statement propagation is what their pinned traces
@@ -1563,6 +1574,141 @@ impl Simulator {
             && setup
                 .iter()
                 .all(|st| Self::count_timing_controls(st) == 0 && self.stmt_is_plain_stimulus(st))
+    }
+
+    /// §9.2.2.1, §12.7: an initial body of plain-stimulus statements with
+    /// no `@` wait anywhere, at least one of them a loop around `#` waits
+    /// that writes a real variable (`repeat (n) begin #d x =
+    /// $bitstoreal(v[k]); ... end`): a replay of timed real-valued
+    /// stimulus, the delay loop that ends. A delay sequence without such a
+    /// loop (a reset script, an ordering probe, an integral clock or data
+    /// sequence) keeps the AST path its pinned traces rely on.
+    pub(super) fn stmts_hold_delay_loops(&self, stmts: &[Statement], scope: &str) -> bool {
+        stmts.iter().any(|st| self.stmt_holds_real_delay_loop(st, scope))
+            && stmts
+                .iter()
+                .all(|st| !Self::stmt_contains_event_control(st) && self.stmt_is_plain_stimulus(st))
+    }
+
+    /// `stmt_holds_delay_loop`, for a delay loop that assigns a real
+    /// variable of `scope` somewhere in its body.
+    fn stmt_holds_real_delay_loop(&self, stmt: &Statement, scope: &str) -> bool {
+        match &stmt.kind {
+            StatementKind::For { body, .. }
+            | StatementKind::While { body, .. }
+            | StatementKind::DoWhile { body, .. }
+            | StatementKind::Repeat { body, .. }
+            | StatementKind::Forever { body } => {
+                (self.stmt_is_delay_loop(stmt) && self.stmt_writes_real(body, scope))
+                    || self.stmt_holds_real_delay_loop(body, scope)
+            }
+            StatementKind::SeqBlock { name: None, stmts } => {
+                stmts.iter().any(|s| self.stmt_holds_real_delay_loop(s, scope))
+            }
+            StatementKind::TimingControl { stmt: body, .. } => {
+                self.stmt_holds_real_delay_loop(body, scope)
+            }
+            StatementKind::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                self.stmt_holds_real_delay_loop(then_stmt, scope)
+                    || else_stmt
+                        .as_ref()
+                        .is_some_and(|e| self.stmt_holds_real_delay_loop(e, scope))
+            }
+            StatementKind::Case { items, .. } => items
+                .iter()
+                .any(|it| self.stmt_holds_real_delay_loop(&it.stmt, scope)),
+            _ => false,
+        }
+    }
+
+    /// Does `stmt` (at any statement nesting) blocking-assign a plain name
+    /// that is a real variable of `scope`?
+    fn stmt_writes_real(&self, stmt: &Statement, scope: &str) -> bool {
+        match &stmt.kind {
+            StatementKind::BlockingAssign { lvalue, .. } => {
+                let ExprKind::Ident(h) = &lvalue.kind else {
+                    return false;
+                };
+                if h.path.iter().any(|seg| !seg.selects.is_empty()) {
+                    return false;
+                }
+                let raw = h
+                    .path
+                    .iter()
+                    .map(|seg| seg.name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let scoped = (!scope.is_empty()).then(|| format!("{scope}.{raw}"));
+                scoped
+                    .as_deref()
+                    .and_then(|n| self.signal_name_to_id.get(n))
+                    .or_else(|| self.signal_name_to_id.get(raw.as_str()))
+                    .is_some_and(|&id| self.signal_real.get(id).copied().unwrap_or(false))
+            }
+            StatementKind::SeqBlock { stmts, .. } => {
+                stmts.iter().any(|s| self.stmt_writes_real(s, scope))
+            }
+            StatementKind::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                self.stmt_writes_real(then_stmt, scope)
+                    || else_stmt
+                        .as_ref()
+                        .is_some_and(|e| self.stmt_writes_real(e, scope))
+            }
+            StatementKind::Case { items, .. } => {
+                items.iter().any(|it| self.stmt_writes_real(&it.stmt, scope))
+            }
+            StatementKind::For { body, .. }
+            | StatementKind::While { body, .. }
+            | StatementKind::DoWhile { body, .. }
+            | StatementKind::Repeat { body, .. }
+            | StatementKind::Forever { body }
+            | StatementKind::TimingControl { stmt: body, .. } => {
+                self.stmt_writes_real(body, scope)
+            }
+            _ => false,
+        }
+    }
+
+    /// §4.5: whether a write by an AST process can be seen by an evaluator
+    /// before the process's next statement: a gate, UDP, timing check or
+    /// net delay settles inside the writing statement
+    /// (`settle_after_proc_write`, or every evaluator under
+    /// `XEZIM_EAGER_PROC_SETTLE=1`), where a process FSM's writes settle
+    /// when it suspends. Continuous assignments and always blocks wait for
+    /// the suspension on both paths. A design with any such evaluator keeps
+    /// its timed-replay initial bodies (`stmts_hold_delay_loops`) on the
+    /// AST path, so a glitch through a gate stays observable as before.
+    pub(super) fn proc_writes_settle_eagerly(&self) -> bool {
+        if self.has_udp || std::env::var("XEZIM_EAGER_PROC_SETTLE").ok().as_deref() == Some("1") {
+            return true;
+        }
+        let deferred = |e: &CombEntry| {
+            matches!(
+                e.item,
+                CombItem::Noop
+                    | CombItem::ContAssign { .. }
+                    | CombItem::CompiledContAssign { .. }
+                    | CombItem::DirectCopy { .. }
+                    | CombItem::FastDirectCopy { .. }
+                    | CombItem::FastDirectFanout { .. }
+                    | CombItem::BulkArrayCopy { .. }
+                    | CombItem::FusedBufFanout { .. }
+                    | CombItem::FusedAndFanout { .. }
+                    | CombItem::AlwaysBlock { .. }
+                    | CombItem::CompiledAlwaysBlock { .. }
+            ) || self.gate_entry_is_assign_origin(e)
+        };
+        // Entries held until every process starts (`comb_time0_held`) are
+        // continuous assignments and always blocks only.
+        !self.comb_entries.iter().all(deferred)
     }
 
     /// Bare names of task enables in `stmt`, at any statement nesting: a
@@ -1754,12 +1900,16 @@ impl Simulator {
     pub(super) fn expr_touches_viface(&self, e: &Expression) -> bool {
         let mut names: HashSet<String> = HashSet::default();
         Self::collect_expr_reads(e, &self.module, &mut names);
+        // The variable is a leading part of the name: `v`, `u.v` in an
+        // instance, `v[1]` for an element of an array of them (§25.10).
         names.iter().any(|n| {
-            let base = n.split('.').next().unwrap_or(n);
-            self.module
-                .var_decl_types
-                .get(base)
-                .is_some_and(|dt| self.is_virtual_iface_type(dt))
+            let ends = n.match_indices(['.', '[']).map(|(i, _)| i);
+            ends.chain([n.len()]).any(|end| {
+                self.module
+                    .var_decl_types
+                    .get(&n[..end])
+                    .is_some_and(|dt| self.is_virtual_iface_type(dt))
+            })
         })
     }
 
@@ -1987,6 +2137,7 @@ impl Simulator {
                 StatementKind::VarDecl { .. }
                     | StatementKind::ParamDecl { .. }
                     | StatementKind::Typedef(_)
+                    | StatementKind::Import(_)
             )
         }
         match &stmt.kind {
@@ -2008,6 +2159,7 @@ impl Simulator {
                 StatementKind::VarDecl { .. }
                     | StatementKind::ParamDecl { .. }
                     | StatementKind::Typedef(_)
+                    | StatementKind::Import(_)
             )
         }
         loop {
@@ -2125,6 +2277,7 @@ impl Simulator {
         // rewritten as `return Some(...)`.)
         Self::sva_stmt_names(&ab.stmt, false, &mut self.always_sva_names);
         Self::sva_stmt_clocks(&ab.stmt, &mut self.always_sva_clocks);
+        Self::collect_procedural_sampled(&ab.stmt, &ab.scope, &mut self.proc_sampled_args);
         // §9.4.2: a selected object's property can change on an object
         // write or when the receiver is replaced. The procedural waiter
         // follows both, including when the receiver starts out null.
@@ -3069,6 +3222,11 @@ impl Simulator {
                 delayed_nba = true;
                 return false;
             }
+            // `fd = $fopen(...)` to a module variable: the interpreter runs
+            // it as the AST path does, and it names no compiled local.
+            if payload.2.is_empty() && Self::fallback_opens_file(&payload.0) {
+                return false;
+            }
             if Self::fallback_system_task(&payload.0).is_none() {
                 if dbg {
                     eprintln!(
@@ -3153,11 +3311,17 @@ impl Simulator {
         );
         if dbg || sim_debug_enabled() {
             eprintln!(
-                "[PROC-FSM] registered pid {} scope '{}' ({} insns, {} waits)",
+                "[PROC-FSM] registered pid {} scope '{}' ({} insns, {} waits, {} statement fallbacks)",
                 pid,
                 scope,
                 self.proc_fsm[&pid].compiled.instructions.len(),
-                self.proc_fsm[&pid].waits.len()
+                self.proc_fsm[&pid].waits.len(),
+                self.proc_fsm[&pid]
+                    .compiled
+                    .instructions
+                    .iter()
+                    .filter(|i| matches!(i, Insn::StmtFallback(..)))
+                    .count()
             );
         }
         self.event_queue.schedule(0, pid, Vec::new().into());
@@ -3378,6 +3542,26 @@ impl Simulator {
         if !enable_jit || self.jit_module.is_none() {
             return;
         }
+        // On-demand compilation: a wake budget per entry instead of a
+        // compile; `jit_compile_hot` runs the gates below once it is spent.
+        if let Some(hot) = Self::jit_hot_threshold() {
+            self.jit_hot_comb = self
+                .comb_entries
+                .iter()
+                .map(|e| match &e.item {
+                    CombItem::CompiledContAssign { .. } | CombItem::CompiledAlwaysBlock { .. } => hot,
+                    _ => 0,
+                })
+                .collect();
+            if std::env::var("XEZIM_JIT_VERBOSE").is_ok() {
+                eprintln!(
+                    "[JIT] comb entries on demand: {} compile after {} evaluations",
+                    self.jit_hot_comb.iter().filter(|&&n| n > 0).count(),
+                    hot
+                );
+            }
+            return;
+        }
         let blocks: Vec<Option<super::bytecode::CompiledBlock>> = self
             .comb_entries
             .iter()
@@ -3389,11 +3573,35 @@ impl Simulator {
             .collect();
         // Same >64-bit rule as edge blocks: the bridges move u64 planes and
         // would silently truncate anything wider.
+        //
+        // §6.12: as for edge blocks, an entry refused only for its real
+        // values may compile with every register typed (`jit_real`), unless
+        // it reads the time or schedules a delayed write. Those two bridges
+        // need the edge activation's scope (the time unit, the scheduling
+        // context), which a settle dispatch does not set up before native
+        // code; real arithmetic, real math, conversions, real NBAs and real
+        // stores need nothing from it. `XEZIM_JIT_REAL=0` keeps them off.
+        let real_jit = std::env::var("XEZIM_JIT_REAL").map(|v| v != "0").unwrap_or(true)
+            && std::env::var("XEZIM_AOT").as_deref() != Ok("1");
+        let edge_context_only = |cb: &super::bytecode::CompiledBlock| {
+            cb.instructions.iter().any(|i| {
+                matches!(
+                    i,
+                    super::bytecode::Insn::TimeRead(..)
+                        | super::bytecode::Insn::NbaAssignDelayedReg(..)
+                )
+            })
+        };
         let safe: Vec<bool> = blocks
             .iter()
             .map(|b| {
                 b.as_ref()
-                    .map(|cb| self.block_signals_fit_u64(cb))
+                    .map(|cb| {
+                        self.block_signals_fit_u64(cb)
+                            || (real_jit
+                                && !edge_context_only(cb)
+                                && self.block_signals_fit_u64_with(cb, true))
+                    })
                     .unwrap_or(false)
             })
             .collect();
@@ -3586,9 +3794,10 @@ impl Simulator {
             return;
         }
         if let Some(jm) = self.jit_module.as_mut() {
+            jm.set_real_typing(real_jit);
             for (idx, b) in blocks.iter().enumerate() {
                 let Some(cb) = b else { continue };
-                if !safe[idx] {
+                if !safe[idx] || (real_jit && edge_context_only(cb)) {
                     continue;
                 }
                 // Bisection aid, mirroring XEZIM_JIT_ONLY on the edge-block
@@ -3636,6 +3845,8 @@ impl Simulator {
                     n += 1;
                 }
             }
+            jm.set_real_typing(false);
+            self.jit_plain_used |= jm.plain_native_used();
         }
         if std::env::var("XEZIM_JIT_VERBOSE").is_ok() {
             eprintln!(
@@ -4539,9 +4750,21 @@ impl Simulator {
                 // the settle's fast dispatcher (two-state plan) first; the
                 // four-state full evaluator only when it declines
                 let handled = match &entries[e].item {
-                    CombItem::CompiledContAssign { compiled, .. }
-                    | CombItem::CompiledAlwaysBlock { compiled, .. } => {
+                    CombItem::CompiledContAssign { compiled, .. } => {
                         self.dispatch_comb_plan(e, compiled)
+                    }
+                    // §16.4.2: an always block runs as its own process, as
+                    // in the settle loop.
+                    CombItem::CompiledAlwaysBlock { compiled, .. } => {
+                        let saved_pid = entries[e]
+                            .cold
+                            .always_pid
+                            .map(|p| std::mem::replace(&mut self.current_pid, p));
+                        let done = self.dispatch_comb_plan(e, compiled);
+                        if let Some(p) = saved_pid {
+                            self.current_pid = p;
+                        }
+                        done
                     }
                     _ => false,
                 };

@@ -1154,8 +1154,8 @@ pub(crate) struct Fsm {
     reset: Vec<u32>,
     unreachable: Vec<u32>,
     proc: u32,
-    hits: Vec<u64>,
-    thits: Vec<u64>,
+    pub(super) hits: Vec<u64>,
+    pub(super) thits: Vec<u64>,
     /// Writes of a known value outside the state set.
     illegal: u64,
     /// The next-state variable of a two-process FSM computed by an always
@@ -1168,6 +1168,23 @@ pub(crate) struct Fsm {
     shadow: Option<u32>,
     pending: bool,
     counted: bool,
+}
+
+impl Fsm {
+    /// Hash what the counts of a saved coverage database belong to: the
+    /// machine and its states, and with `extended` its transitions.
+    pub(super) fn hash_layout<H: std::hash::Hasher>(&self, extended: bool, h: &mut H) {
+        use std::hash::Hash;
+        (self.scope, &self.name, self.width).hash(h);
+        for (v, name, _) in &self.states {
+            (v, name).hash(h);
+        }
+        if extended {
+            for (a, b, _) in &self.trans {
+                (a, b).hash(h);
+            }
+        }
+    }
 }
 
 /// One thing a state process's input check reads: a whole variable, from
@@ -2393,7 +2410,7 @@ impl Simulator {
         for k in std::mem::take(&mut f.pending) {
             let fsm = &mut f.fsms[k as usize];
             let cur = value(fsm);
-            if fsm.counted {
+            if fsm.counted && !self.coverage_control.fsms.contains(&(k as usize)) {
                 match cur {
                     Some(Ok(i)) => fsm.hits[i as usize] += 1,
                     Some(Err(())) => fsm.illegal += 1,

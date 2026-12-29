@@ -10,19 +10,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
-* An array element can be written with an index that is itself a part-select
-  (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
-  static class variable exists. The run ended with a stack overflow (§7.4.5,
-  §11.5.1, aionhw/xezim#2659).
-* A store to an associative array through a class handle (`h.a[k] = v`) in a
-  subroutine keeps its entry when the key does not fit in 64 bits, such as a
-  string of more than 8 characters (§7.8, §7.8.2). It was lost, so
-  `uvm_create_random_seed()` returned 0 on every call (aionhw/xezim#2657).
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or
   a block variable (`d[4'd7:4'd4]`). They ended the run with an internal
   error (§11.5.1, §5.7.1).
+* An array of `tran` switches connects its nets, and a gate array reads the
+  range of a typedef'd vector (§28.3.5, §28.8, core #85).
+* UPF: `associate_supply_set` in a scope finds its domain, and sets on two
+  different nets keep them, with a warning. `-async_set_reset_effect` is
+  reported as having no effect; it stopped the run (IEEE 1801 §6.10, §6.53,
+  core #85).
+* A coverage bin set such as `q.find() with (item > 1)` parses. It collects no
+  values yet (§19.5.1.2, core #85).
 * A bare immediate assertion in a compiled block counts in its instance's
   `assertion_instances` entry again (§16.14.3). Upstream's `AssertImm`
   lowering tallied only the summed `assertions` entry.
@@ -47,6 +47,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   of its inputs changes later in the same settle, as an event-driven
   simulator runs it (§4.7, §9.2.2). `XEZIM_ALWAYS_RERUN_LATE_INPUTS=0`
   turns it off.
+* `--late-zero-delays` is on by default: a continuous assignment, net
+  declaration or primitive with an explicit zero delay updates its target after
+  the events already queued in the Active region, as an event-driven simulator
+  does, so a flop on a `#0` copy of a clock samples what the blocks on the clock
+  itself have just written (§4.7, §10.3.3). `XEZIM_LATE_ZERO_DELAYS=0` turns it
+  off.
+* `$coverage_control`, `$coverage_get`, `$coverage_get_max`, `$coverage_save` and
+  `$coverage_merge` act on the fork's FSM states and leave out what a constant
+  condition rules out. A stop also stops the per-instance counts of
+  `assertion_instances`, and a reset clears them (§40.3.2). A native database
+  holds the row counts of condition and expression terms, so one written by
+  upstream does not load here, nor the other way round.
 * An instance that leaves an interface port unconnected (absent from a
   named list, `.p()`, or an empty ordered slot) is an elaboration error
   naming the port and the instance, as on Verilator and the reference
@@ -221,17 +233,381 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased
 
+- **Performance** — Direct signal copies and fanout connections skip
+  unnecessary lookups during combinational settling, including in designs
+  with large compiled blocks.
+
+- **Performance** — Partial nonblocking assignments build and merge write
+  masks in 64-bit chunks. Unselected bits keep their live values when the
+  assignment commits (§10.4.2).
+
+- **Performance** — Signal reads in RTL and memory models skip redundant
+  function and class parameter lookups. Unqualified names still resolve
+  in the active instance (§23.8).
+
+- **Performance** — Repeated class construction reuses property width and
+  base constructor checks. Classes without a base or property initializers
+  avoid building an initialization list for every object (§8.7).
+
+- **Performance** — Loops that write indexed bits of packed struct fields
+  can stay in bytecode. Out-of-range writes leave adjacent fields unchanged
+  (§7.4.6). The constraint solver uses each object's class parameters to
+  resolve multidimensional array indices such as `a[0][N-1]` (§8.25, §18.4).
+
+- **Performance** — Bytecode handles more class struct copies, indexed packed fields, dynamic
+  array allocation, queue appends and package array accesses. Compiled
+  `foreach` respects descending class array bounds (§12.7.3). Scalar
+  `case inside` evaluates the selector once and tests items in order (§12.5.4).
+  Compiled methods also handle nested collection loops, typed fixed-array
+  writes, scalar struct accessors and scoped clock formatting. Whole-array
+  copies preserve real values and unpacked struct members (§7.6). Class
+  member nonblocking assignments retain scheduled updates (§10.4.2).
+
+- Compiled class methods follow indexed virtual interface bindings, copy
+  and rebind handles, and read or update interface signals (§25.9). Packed
+  element writes, literal array slice assignments, real accumulators and
+  bare `randomize()` calls also stay in bytecode for supported shapes.
+
+- Associative arrays preserve nested struct defaults, copy associative
+  members by value and share storage between union fields. Wide indices
+  retain their high bits, and X/Z conversion follows the declared index
+  type (#2911).
+- A timed process stays compiled when it calls a function whose `ref`
+  actual is the caller's own `ref` or `inout` formal or a block local, or
+  an automatic function that writes module variables; such calls inline
+  instead of running on the interpreter (§13.4, §13.5.2). A nested
+  random-number helper of this shape runs about 12x faster.
+- A process state machine whose `$display` reads a block local no longer
+  runs the statements before it a second time on the two-state executor.
+- `$rtoi`, `$itor`, `$shortrealtobits` and `$bitstoshortreal` compile to
+  bytecode instead of calling the interpreter on every evaluation (§20.5).
+  `$bitstoreal` and `$realtobits` on the two-state executor read and write
+  the bit pattern; they converted it to and from a real value.
+
+- `foreach` checks use the nearest declaration for array dimensions and
+  read-only indices. Inner blocks can reuse index names. Jump checks cover
+  nested classes and distinguish sequence exits from loop control.
+
+- A `foreach` index may share a name with a qualified array member.
+  Duplicate indices and collisions with an unqualified array are rejected.
+
+- Deferred static array writes retain the class specialization that scheduled
+  them. Class methods can share names with collection methods. Clocked blocks
+  report output once when a later read encounters an unknown value.
+- Enum initializers use the base type’s width. Class and package declarations
+  reject out-of-range enum values.
+- Conditional module paths preserve operand widths. Runtime SDF annotations
+  apply to vector drivers and individual bits use the delay of their own edge.
+
+- Packed member selects preserve their declared dimensions through array
+  elements, hierarchical paths and reference arguments. Dynamic reads of
+  nested packed fields can run in bytecode. Delayed bit assignments skip
+  updates when another bit of the input vector changes.
+- Class specializations retain enclosing arguments and take precedence over
+  unrelated typedefs. Process random streams are independent. Assertion
+  controls respect scope and violation diagnostics report the source file.
+- UPF queries preserve creation scopes and supply identities. VPI element
+  lookup and iteration agree on descending array indices.
+
+- Coverage controls and queries select a module, instance or hierarchy by
+  coverage type. Native JSON databases carry counts for `$coverage_merge`
+  and covergroup samples for `$load_coverage_db` (§19.9, §40.3.2). UCIS XML
+  is an export format. Checkpoints from older builds must be regenerated.
+- Constant selects on concatenated inputs keep only the selected parts.
+  Block parameters can supply bounds inside nested programs. Instance
+  binds now resolve before final `defparam` validation, and structure
+  parameter fields can supply override values.
+
 **Correctness**
 
+- Clocking blocks honor event lists and guards. Edge-skewed output drives
+  follow the original clock. Concurrent assertions can use a block or its
+  sampled inputs as clocks (§14.3, §14.4, §16.13).
+- Sampled-value functions retain explicit clock guards and event lists
+  (§16.9.3). A disabled assertion or procedure drops its pending deferred
+  reports (§16.4.4). `wait_order` checks events triggered earlier in the
+  current time slot (§15.5.4).
+- Class specializations resolve type and value arguments in the caller's
+  scope (§8.25). A class using a later class as a property type needs a
+  forward declaration (§8.27). Virtual interface collection arguments
+  passed by reference update the bound instance (§13.5.2, §25.9).
+- Packed member port connections retain the parent scope, and interface
+  arrays of packed structs retain their declared index direction. Selecting
+  a signed element in native code preserves its width (§7.4.1, §23.3.3).
+- Nested arrays inside unpacked structs preserve row sizes across assignments
+  and calls (§7.6). An explicit argument direction starts a new implicit type
+  (§13.5). Integral `$fgets` destinations consume only the bytes they can
+  hold (§21.3.4.2).
+- The constraint solver handles disjoint masks containing complemented
+  operands. Calls through `process::self` accept omitted argument lists.
+- Connected capacitive nets share charge according to their declared sizes
+  (§6.6.4.1). Annotating a net delay leaves unrelated vector assignments
+  eligible for compilation (§32.9).
+- Power-aware simulation restores retained state after an uncontrolled
+  power cycle and invalidates a copy saved while power is off. Power-up
+  reevaluates level-sensitive logic without clocking flip-flops
+  (IEEE 1801-2024 §6.49, §9.6.7, §9.7).
+
+
+- An enum coverpoint's automatic bins are one per named constant (§19.5.3):
+  sampling one of three values reports 33.33% (not 64 bins over the base
+  type's width), `option.auto_bin_max` no longer caps an enum coverpoint,
+  and a crossed enum variable's implicit coverpoint bins by cardinality too.
+- Disabling a procedural concurrent assertion by label, or the outermost
+  scope of its procedure, now clears its pending instances from the
+  procedural assertion queue (§16.14.6.2, §16.14.6.4); matured instances
+  are unaffected.
+- An embedded covergroup samples on its clocking event: a member signal
+  (`@m_z`), an edge of a member (`@(posedge clk)`), a member event
+  (`@m_e`), a member object's event (`@(o.ev)`), and a `ref event`
+  formal used as the event (`@(e)`) all sample without a manual
+  `sample()` (§19.3, §19.4). They previously recorded nothing, or
+  sampled on an unrelated same-named module signal.
+- A `string` member of an unpacked-struct formal keeps the length of a
+  longer text written to it in the interpreter (`x.kind = "ZZ"` read back
+  `"Z"` when the actual's member was one character). This applies to input,
+  output, inout and ref formals of class methods and of module tasks and
+  functions, including nested and array members (§6.16, §7.2, §13.5.1).
+- Static class queues, arrays and structs of unpacked structs keep the member
+  values of their initializers, in plain and parameterized classes, and of
+  patterns assigned to them later (§7.2, §8.9, §8.25, §10.9.1, §10.10).
+- A single-bit write to a packed element of an unpacked struct member persists through fixed-array, queue and associative-array struct elements; part-select and indexed-part-select paths keep their existing handling (§7.4.5, §11.5.1).
+- Native coverage databases preserve branch, condition, expression and FSM
+  transition counts. Full loads validate the counter layout before changing
+  live counts and accept older files without these groups.
+- A module path condition is evaluated at its own width, so `if (~b)`
+  disables the path while `b` is 1 (§11.6.1, §30.4.4.1).
+- An assignment pattern for a class member with three or more unpacked
+  dimensions (`int n[][][]`) keeps its innermost rows, which were stored
+  empty and rejected later writes. Items and rows copied from whole arrays
+  (`c.n = '{z, z}`, `c.n[0] = z`) keep their rows too (§7.5, §7.6, §10.9.1).
+- `$typename` uses the declared class specialization for packed property
+  ranges and type arguments, even on null handles. Associative properties
+  retain their integral key types (§8.25, §20.6.1).
+- A class's own queue, dynamic or associative array is used when a variable
+  outside the class has the same name. Methods and handles could read or
+  overwrite that variable (§8.4, §8.6, §8.9, §23.9).
+- `$sdf_annotate` delays a net that a compiled continuous assignment or
+  part-select drives, as `--sdf` does (§32.4.4, §32.9).
+- Deleted queue and dynamic array elements return their struct members'
+  type defaults. Member writes leave the collection empty (§7.4.6, §7.10.1).
+- Bits of an SDF-delayed net that have drivers of their own each take the
+  rise or fall delay of their own transition (§28.16, §32.4.4).
+- Static class collections of arrays (`static int q[$][$]`) keep every row
+  and its elements, from initializers, patterns, pushes and `new[]`. `%p` of
+  a static collection named bare in a method prints it instead of `null`.
+  Copying one member collection of arrays to another copies the rows
+  (§7.4.5, §7.6, §8.9).
+- UPF isolation with `-isolation_supply {}` checks the primary rails at
+  the cell location, including `-location parent` (IEEE 1801 §6.48).
+  Cyclic supply handle references now produce a diagnostic.
+- An assignment pattern that reads its own queue, dynamic or associative
+  array (`q = '{q[1], q[0]}`) keeps the members of struct elements and the
+  contents of array elements (§10.4.1, §10.9.1). A pattern item selected by
+  `$` or by a method call (`q[$]`, `q[q.size() - 1]`) copies its struct.
+- A wide numeric index and its equivalent integer select the same element
+  of a fixed-size class array in both interpreted and compiled methods (§7.4.6).
+- The first name of a hierarchical name (`b.y`) that a module does not
+  declare is searched upward from the instance only (§23.8), in processes,
+  continuous assignments, functions and tasks. A scope that only an
+  instance below a sibling has is now an elaboration error. It was read
+  from that instance, and when several instances had one, from one of them.
+- Bit-stream casts pack and unpack dynamically sized members member by
+  member: the first queue or dynamic-array member of the destination
+  struct takes the bits the fixed members leave, and a cast from a
+  class handle or an associative array packs its members or entries
+  (§6.24.3, §11.4.14).
+- Attached subroutine calls run for every sequence match ending at a
+  property's earliest matching tick, including both `or` operands ending
+  together and every earliest-tick `first_match` match (§16.9.7, §16.9.8,
+  §16.11).
+- Sequence methods `triggered` and `matched` now report the end point of
+  unclocked and argument-carrying sequence instances, formal-argument
+  sequences and procedural readings, with local variables flowing out of
+  the application (§16.9.11, §16.10, §16.13.5, §16.13.6). Checkpoints
+  from older builds must be regenerated.
+- `$` in a select of a nested queue or dynamic array of a class object
+  (`q[$][1]`, `q[0][$]`, `obj.q[$]`) is the last index of the collection it
+  selects from. Such reads returned 0 or an empty row (§7.10.1).
+- `wait_order` resolves hierarchical event names with constant indices and distinguishes triggers in
+  the same time slot (§15.5.4). Static properties in assertions and
+  `$sampled` keep their value before the first write in each slot (§16.5.1).
+- `push_back`, `push_front` and `insert` on a queue of arrays copy a row or
+  queue of a class object, which gave an empty row, and read their argument
+  before the rows move or a row is popped (§7.10.2, §13.5.1).
+- Static handles use the owning specialization for construction and
+  member access through typedefs (§8.25). `%p` quotes string results
+  from built-in methods, conditional expressions and formatting calls.
+
+- Queue element assignments append unpacked structs at the current size.
+  Copied queue arguments retain their bounds and interface queues passed by
+  reference keep their storage (§7.10.1, §13.5). Nested array writes use
+  the element width for concatenation and formatted input.
+- Conditional expressions preserve complete handles and strings (§11.4.11).
+  Reads of collections declared with a type parameter use the actual
+  specialization when the shared method plan cannot determine the type.
+
+- Compiled class methods preserve the handle width in conditional assignments
+  and queue pops. A module task takes precedence over a package function
+  of the same name, including with wildcard imports (§23.9, §26.3).
+- Writing an unpacked-array member's element through a new associative-array
+  key allocates the struct row first, so `num()`, `exists()` and the member
+  read observe the entry (§7.8.6).
+- A descending fixed array found by name and one found by scope iteration use
+  the same lowest-index storage element, so `vpi_compare_objects` recognizes
+  them as the same array (§38.3).
+- Plain and `priority` `case ... matches` execute the first passing
+  alternative without evaluating later guards; `unique` cases still scan all
+  alternatives to report overlap (§12.6.1).
+- A signed `casez`/`casex` selector narrower than its label sign-extends to
+  the label width on the two-state executor, so a negative selector matches
+  the wider label as required (§12.5, §11.8.2).
+- Array query functions report the declared packed dimensions of queue,
+  dynamic and associative array elements, and the declared range of string
+  array properties (§20.7).
+- Array query functions report the declared dimensions of a static array
+  property reached through a handle, `this` or a subclass (§8.9, §20.7).
+- `$typename` prints a descending unpacked dimension of a class property in
+  its declared direction (§7.4.2, §20.6.1).
+- `$typename` names the declared type of a property reached through `this`,
+  `super` or a class scope, and of queue, dynamic, associative and
+  parameter-sized array properties (§8.23, §8.25, §20.6.1).
+- Constrained random enum properties stay within the declared set of named
+  values (§18.3). Continuous assignments use signed vector labels and only
+  update the overlapping part of an out-of-range select (§11.5.1).
+
+- Return the Preponed-region value from `$sampled` of a static variable
+  of a block or task in procedural code, not the current value
+  (§16.9.3, §6.21).
+- Class array writes ignore invalid indices and preserve dynamic array
+  lengths. Unpacked structures support computed indices and wide associative
+  keys (§7.4.5, §7.4.6, §7.8.4).
+- A write outside the declared range of a fixed-size array property is
+  ignored (§7.4.6).
+- A write to a member of an unpacked-struct element that its fixed-size
+  array, dynamic array or queue does not have is ignored (§7.4.6, §7.10.1).
+- Combinational reads of single bits in queues and dynamic arrays update
+  after packed writes. Associative `exists()` reads track insertion and
+  deletion (§7.9.3, §9.2.2.2.1, §10.3.2).
+- A conditional operator whose operands are class handles, or `null`, keeps
+  the selected handle when an operand reads a collection element
+  (`aa.exists(k) ? aa[k] : null`). Compiled methods resized it to one bit and
+  returned another object, so UVM 1.2 instance overrides were not applied
+  (§8.4, §11.4.11).
+
+- A `wait (cond)` resumes when a write made `cond` true, also when the writer
+  then releases another process that makes it false again, with a mailbox call,
+  its own end under a `join` or `kill()` (§4.7, §9.4.3). The wait was lost.
+- SDF `INTERCONNECT` uses separate rise and fall delays, including a
+  zero rise with a nonzero fall (§32.4.4). Starting coverage on a partially
+  instrumented hierarchy reports `SV_COV_PARTIAL` (§40.3.2.1).
+- A function's implicit result shadows an enclosing net (§13.4.1).
+  Queue pops into class handles keep their type when a caller has an
+  integral local with the same name (§7.10.2, §23.9).
+- In a compiled method, `b = c ? m[k] : null` and other conditionals and
+  comparisons of handles, strings and elements of a type parameter use the
+  whole value (§8.4, §11.4.11). They kept one bit of it, so the factory
+  of UVM 1.2 ignored instance overrides.
+- Scalar remainder constraints sample across the solution space without
+  favoring the smallest residue (§18.5.10).
+
+- Equality operators compare queue, dynamic array and fixed unpacked array
+  slices element by element. Both operands can be slices, as in
+  `q[0:7] == q[1:8]` (§7.4.3, §7.10.1, §11.4.5).
+- A write outside the declared range of a fixed-size array local to a
+  block or subroutine is ignored (§7.4.6).
+- Streaming concatenations use the bit width of a type given as the slice
+  size. For example, `{<<bit[3:0]{a}}` reverses the order of four-bit
+  groups without reversing bits inside each group (§11.4.14).
+- A continuous assignment can wake an event control again in the same
+  time step even when a separate process uses `wait`. This keeps chains
+  of combinational stages up to date (§9.2, §9.4.2, §10.3).
+- `svGetCallerInfo` returns the file and line of the import call that is
+  running (Annex H.9.3). It always returned 0.
+- Under a UPF retention strategy with save and restore controls, a retained
+  register reads X from power-down until the restore event loads the saved
+  copy (IEEE 1801 §6.49, §9.7). It read its held value while off. A save
+  pulse that ends in the time step the domain powers down still counts, and
+  no save warning is printed for the save signal's initial value.
+- A drive takes the output skew of its own clocking block in an instance, in
+  a generate block and beside a block of the same name in another scope
+  (§14.4). It landed at the clocking event with no skew.
+- `-s cfg` naming a configuration elaborates its design with its instance,
+  cell and nested-configuration bindings and its parameter values (§33.4).
+  Every source file is in the library `work`; library maps are not read.
+  The configuration was set aside, and `-s cfg` failed.
+- An element of an array of virtual interfaces of several dimensions, of
+  such an array in a structure, or of an array of structures that hold one
+  is bound by `=`, and `x <= i` binds a virtual interface in the NBA region
+  (§7.2, §10.4.2, §25.9, §25.10). Accesses through them read x or 0.
+- `first_match(s)` of a sequence that admits an empty match has only that
+  match, so as an antecedent it starts no consequent (§16.9.8, §16.12.7).
+- `$printtimescale(b_dat.c1)` reports the time unit and precision of the
+  module that the hierarchical path names, not the caller's: an element of
+  an instance or generate array, a path found upward and the root module
+  included (§20.4.1, §23.8).
+- Keep the rows of a queue of queues assigned from an unpacked array
+  concatenation (`q = {r1, row_t'{1, 2}, q}`): an item of the element type
+  is one element, and an array of rows contributes its rows (§10.10).
 - An element of a signed array that combinational logic drives
   (`assign m[1] = a`) is sign-extended in a wider signed expression, such as
   `m[1] * b` (§6.11.3, §11.8.1). On the two-state executor it was read as
   unsigned.
+- Bind a fixed-size unpacked-array formal whose actual is reached through
+  an element select (`q[0]`, `ops[i].taken`) to a copy of that array; the
+  callee read all zeros, and an `inout` formal wrote the zeros back
+  (§7.5, §7.8, §7.10, §13.5.1).
+- A simple name in a combinational block or a continuous assignment belongs
+  to the scope that holds it after a hierarchical name in the same process
+  (§23.6, §23.9). With a variable `a` in the module and a member `a` in the
+  interface, `ar[0].a = a; ar[1].a = !a;` read `ar[0].a`, and so did a member
+  of a packed structure `a.x` in any process of the top module, and the
+  arguments of a function called in another instance (`y = u.f(a)`).
+- A store to an associative array through a class handle (`h.a[k] = v`) in a
+  subroutine keeps its entry when the key does not fit in 64 bits, such as a
+  string of more than 8 characters (§7.8, §7.8.2). It was lost, so
+  `uvm_create_random_seed()` returned 0 on every call (#2657).
+- An array element can be written with an index that is itself a part-select
+  (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
+  static class variable exists. The run ended with a stack overflow (§7.4.5,
+  §11.5.1, #2659).
+- `$sscanf` returns -1 when the string ends before the first conversion, as
+  for an empty string (§21.3.4.3). It returned 0.
+- A delayed continuous assignment (`assign #1 n[1][3:0] = d`) drives a target
+  that is part of an unpacked array element, of an unpacked structure or of a
+  member of either, also in an element of an array of interfaces or modules
+  (§7.2.1, §7.4, §10.3.3, §23.3.2). It left the target at its initial value.
+- A delayed continuous assignment to a 2-state target stores 0 for an x or z
+  bit, as an undelayed one does (§6.11.2, §10.7).
+- With some bits of a net forced, the other bits follow the net's delayed
+  drivers (§10.3.3, §10.6.2). They kept their value until the release (#2565).
+- `$showvars` and toggle coverage leave out the nets elaboration adds to
+  carry the delays of a net with several drivers (`u$drv0`), as waveform
+  dumps and VPI scope listings do.
+- An event control through a virtual interface names the instance the
+  variable holds when the wait starts (§9.4.2, §25.9). A process that waits
+  in a loop kept the instance of its first wait after `vif` was assigned
+  again, and a pending `wait (vif.a)` did not look again.
+- Assigning an element of a module's array of virtual interfaces
+  (`x[1] = bus`) in a compiled process, or any virtual interface in an
+  `always` block with an edge, binds it (§25.10). The store copied a value
+  only, so `@(posedge x[1].a)` never returned.
 - Two `case` items with the same label: the first one is taken (§12.5). Where
   every arm assigns a constant to one variable, the last one was.
+- A static method called through a null array element, function result or
+  object member runs (§8.10, §8.23). The call was skipped and gave 0.
 - A `'1` label of a `case` has the width of the widest of the labels and the
   selector (§5.7.1, §12.5), so it does not match a narrower selector. It took
   the selector's width, or was read as 1 in a `case` of constant labels.
+- `@(posedge cb.x)`, `@(negedge cb.x)` and `@(edge cb.x)` on a clocking block
+  input wait for that edge of the sampled value (§9.4.2, §14.4, §14.13). They
+  returned at any change of it, so a monitor waiting for the negedge of
+  `vif.cb.rst_n` stopped when reset ended. An input of a two-state type
+  starts at 0, so a first sample of 0 is no event.
+- An event control on a bit or part select in a class method
+  (`@(posedge vif.v[3])`, `@(vif.cb.v[idx])`) judges the selected value
+  (§9.4.2, §25.9). It judged the least significant bit of the whole vector, or
+  returned at once for a clocking block of the class's own module.
 - A `case` whose labels and assigned values are constants compares every bit
   of a selector wider than 64 bits (§12.5). It compared the low 64.
 - A block whose x or z constant is read only on a path that a branch can skip,
@@ -247,6 +623,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - An SDF `IOPATH` to an `output reg` written by a procedure sets the delay of
   the output. It was counted as annotated and the output kept its specify
   delay (§32.4.1).
+- `randomize()` solves a constraint on `/` or `%` of a signed variable, such as
+  `a / 8 == 5; a % 8 == 3;` (§11.4.3, §18.5). It returned 0.
 - A `for` loop in a class method whose counter is a class property
   (`for (i = 0; i < n; i++)`) steps the property when the module has a
   variable of the same name. Once compiled, the loop stepped the module's
@@ -260,11 +638,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `get = v;` with a real `T` rounded, `make = new(i);` left the handle null,
   and with a struct `T` the members went to module variables of the same names
   (§6.12.1, §7.2, §8.7).
+- A `real` local of a compiled block or function, and a real function's
+  result, start at the real 0.0. They started as an integral 0, which a
+  path that never assigned them returned as an integer (§6.12, Table 6-7,
+  §13.4.1).
 - `C::MEMBER` names a member of an enum written in a `parameter` or
   `localparam` of class `C`. It was rejected as not a member of the class
   (§6.19, §8.23).
 - What reads a net that nothing drives takes its undriven value when a force
   of the net is released. It kept the forced value (§6.6.1, §10.6.2).
+- An event control on an expression of class properties (`@(c.p + c.q[1])`,
+  `@(c.b[2])`), on an edge of a virtual interface expression in parentheses,
+  or, in a task, on an expression of signals of an instance wakes
+  (§9.4.2, §25.9). It never did.
 - A store of one element into a packed local of a compiled function
   (`t[k] = v` on `logic [3:0][3:0][7:0] t`) writes that element only. A
   signed value was widened with its sign and filled the elements above, and
@@ -289,10 +675,52 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   dimensions takes its declared width, sign and state count when written, as
   one of a one-dimensional array does. `q[1][0] = 8'hff` on a local or formal
   `logic [3:0] q [2][2]` held eight bits (§7.4.5, §10.7).
+- `%p` prints the name of an enumeration and a string in quotes for class
+  properties, struct members, elements, method results and string expressions
+  (§21.2.1.7). It printed their numbers.
 - Give a queue, array or associative array its own storage when a derived
   class declares a property of the same name: the base class's methods,
   constraints and handles use the base's collection, the derived class's use
   the derived one (§8.14).
+- Write extended VCD files with `$dumpports`, `$dumpportsoff`, `$dumpportson`,
+  `$dumpportsall`, `$dumpportsflush` and `$dumpportslimit` (§21.7.3, §21.7.4).
+- Honour `` `delay_mode_zero `` and `` `delay_mode_unit `` for the modules that
+  follow them; a `+delay_mode_*` option overrides them (Annex E.6, E.7).
+- Annotate SDF `PATHPULSE` and `PATHPULSEPERCENT` entries as the pulse limits
+  of the matching module paths; they take precedence over `PATHPULSE$` and turn
+  pulse filtering on for those paths. `SCOND` and `CCOND` of a two-port timing
+  check must match the conditions of its data and reference events (§30.7.3,
+  §32.4.1, §32.4.2).
+- Run every interleaving of a `rand join`, weighted by its expression, and let
+  a production recurse 256 levels deep, with an error past that (§18.17.5,
+  §18.17).
+- Streaming concatenations and bit-stream casts take and fill unpacked
+  structures held in an array, a queue, an associative array or a class
+  property, and cast one to and from a vector or an array (§11.4.14,
+  §6.24.3). They gave 0 or changed nothing.
+- Suppress `$skew`, `$timeskew` and `$fullskew` checks whose timestamp event had
+  a false condition, and keep a `$fullskew` window active as its flags say
+  (§31.4.1 to §31.4.3). `+neg_tchk` honours negative limits of `$setuphold` and
+  `$recrem` by delaying the reference and data signals (§31.9).
+- Apply a module path delay to an output whose bits have drivers of their own
+  (part-select assignments and gates): they changed at once (§30.4).
+- Use the larger of a module path delay and the distributed delays inside the
+  module, instead of their sum (§30.6).
+- Call VPI callbacks at the start and end of a thread, for the assertion system
+  controls, and around a save and a restart, with `vpi_put_data` and
+  `vpi_get_data` (§38.36, §39.4.1, §37.44). `vpi_iterate(vpiStmt, ...)` gives
+  statement handles, which `cbStmt` accepts (§37.60, §38.36.1.1).
+- Evaluate the 16 programmable logic array tasks, `$async$and$array` to
+  `$sync$nor$plane` (§20.16).
+- `C #(leaf)::st = new(6)` with `static T st` constructs a `leaf`, and members
+  below it are read and written, also through a typedef of the specialization
+  (§8.9, §8.25). The property stayed unusable.
+- Take transitions of `ignore_bins` and `illegal_bins` out of the other
+  transition bins of the coverpoint (§19.5.5, §19.5.6).
+- `$getpattern` returns its memory element, `$log` and `$nolog` copy the output
+  to a file, and `$key` creates its file (Annex D).
+- Read `MTM_SPEC`, `SCALE_FACTORS` and `SCALE_TYPE` from the configuration file
+  argument of `$sdf_annotate`; the call's own arguments override them (§32.9).
 - Keep the declared widths of a function's or task's formals, locals and
   result where the calling module has wider signals of those names, in
   compiled and in interpreted calls: with an 8-bit formal `w`, `~w == 4'h3`
@@ -300,6 +728,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - A known 1 in the condition of `?:` selects the first arm when other bits
   of the condition are x or z. Compiled continuous assignments and clocked
   blocks merged the two arms (§11.4.11).
+- `$sampled` and concurrent assertions read a static class property from before
+  the time step, like any variable (§16.5.1, §16.9.3). They read the value that
+  the clocked block had just written.
 - Parse and evaluate IEEE 1800-2023 §12.6.2/.3 `cond_predicate` chains —
   pattern `matches` clauses and `&&&`-joined sequential-conjunction predicates —
   in both `if` conditions and conditional `?:` predicates. Each successful clause
@@ -333,6 +764,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - Preserve signed expression widths and merge unknown conditional outcomes
   using the declared operand type, including strings and class handles
   (§11.4.11, §11.6, §11.8).
+- A member below an element of a clockvar (`cb.s.n[1].a`) reads the sample, is
+  driven at the clocking event and can be waited on, and a clockvar can be bound
+  to one (§14.3, §14.5, §14.13, §14.16). The read gave 0 and the drive was lost.
 - Keep imported subroutines in their declaring package and resolve
   hierarchical array queries through generated instances (§20.7, §23.6,
   §26.3).
@@ -363,6 +797,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - Record associative-array entries created by struct writes and preserve
   unpacked struct keys through nested rows and `foreach` loops
   (§7.8.5, §7.8.6, §12.7.3).
+- The elements of a `randc` array go through every value that the constraints
+  leave before one repeats, and constraints between the elements are solved
+  (§18.4.2). Values repeated, and an ordering of the elements made
+  `randomize()` return 0.
 - Read and write hierarchical multidimensional arrays from subroutines.
   Wake waiters on an automatic variable when it changes in a parent frame
   or through a `ref` formal (§7.4.5, §9.4.3, §13.5.2, §23.6).
@@ -433,6 +871,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   running after `n` passes ends the simulation with an error naming it,
   and an explicit `XEZIM_LOOP_LIMIT=0` (like an unset value) disables the
   guard (§12.7).
+- The parser rejects member selections on class constructors such as
+  `(new txn).set_a(7)`. An escaped identifier named `\new` remains a
+  valid receiver (§5.6.1, §8.7).
+- Chained calls resolve members using the declared return type. The
+  compiler diagnoses missing members and selections on scalar or
+  `void` results. Nonvirtual methods use the declared class even when
+  the object belongs to a subclass (§6.13, §8.14, §8.16).
+- Access checks for `local` and `protected` members also apply through
+  indexed collections (§8.18).
+- Calls such as `h.c.set_v(5)` bind `this` to the class handle stored in
+  the unpacked structure member, including anonymous structures and
+  structures declared at module scope (§7.2, §8.6, §8.11).
 - Preserve equal strings and handles in unknown conditionals while evaluating
   both arms. Accept wide positive streaming slice sizes and reject tagged
   union parameter initializers in child instances (§6.20, §11.4.11, §11.4.14).
@@ -481,6 +931,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the Cranelift JIT (§11.4.10, #2258, #2263).
 - Run calls with writable formals once in audited conditions (§12.4, §13.5, #2252).
 - Snapshot only the initialized time words in VPI array writes (§38.35, #2255).
+- An array member of a structure that a class property, an array element or a
+  queue holds is a DPI open-array actual (§35.5.6.1, §7.2). The C code got one
+  element.
 - Declare supply nets and ports in the scope of their named power domain
   (IEEE 1801 §6.20, #2253).
 - Stop the named task activation when `disable` uses an instance path,
@@ -587,6 +1040,67 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+- Annotate an SDF file from its parsed cells, which share the ports, delay
+  lists and limits that they repeat. Every entry was copied into a second
+  table first (§32.4, §32.9).
+- Compile a class method whose formal is a type parameter bound to an
+  unpacked struct (`uvm_analysis_port#(T)::write(T t)`,
+  `uvm_analysis_imp::write`) when the body only passes the formal whole to
+  method calls. Each such call binds the struct by name from the method's
+  frame, so every subscriber still gets its own copy of every member
+  (§8.25, §13.5.1, §13.5.2). These methods ran on the interpreter; a UVM
+  mixed-signal testbench that writes a struct through an analysis port on
+  every boundary crossing runs in 5% fewer instructions.
+- Compile a class method that reads members of an unpacked-struct input
+  formal (`t.kind`, `t.v`, `t.inner.a`), whether the formal is declared as
+  the struct (a scoreboard's `write(xact_t t)`) or is a type parameter
+  bound to it. Each member the body names is a register seeded from the
+  frame entry the argument binder fills, so a write to it stays in the
+  callee (§7.2, §13.5.1, §13.5.2). A member that is an unpacked array, a
+  dynamic member, an enum, a class handle or a packed struct, and a body
+  that both reads members and passes the formal whole, keep the
+  interpreter. The UVM mixed-signal testbench above runs in 16%
+  fewer instructions.
+- A loop in a process block compiles when it uses a static variable the
+  block declares before it, as in `initial begin logic [31:0] rnd; for
+  (...) rnd = ...; end`. The loop reads the variable into a register and
+  writes it back when the loop ends. Before, the loop ran on the
+  interpreter, as it did not find the name (§6.21).
+- Compile module subroutines that do real arithmetic. A task whose locals
+  include a two-dimensional array (`real m [0:2][0:1]`) or that stores into a
+  2-D module array at run-time indices (`m[i][j] = v`) now inlines into the
+  calling block; a function that calls a real math function (`$exp`, `$sqrt`)
+  inlines; a function with an `inout` formal inlines; and a function or method
+  with a `real` result or `real` formals (output and inout included) runs as a
+  compiled method when the interpreter calls it (§7.4.2, §13.4, §13.5,
+  §20.8.2). Each such call ran on the interpreter: an event-driven model
+  whose block calls such a task, a real function and an inout function per
+  wake (`bench/timed/t3_real_task_calls.sv`) runs in 26x fewer instructions.
+- Inline a task whose locals are named like a module variable, a variable
+  of another module or the calling block's own locals; the body is its own
+  scope (§13.4, §6.21). Inline a function that writes module variables or
+  calls a task where its call runs exactly once (an `if` condition, the
+  right-hand side of an assignment to a variable), outside comb blocks
+  (§13.4, §11.4.7). Each such call ran on the interpreter: a generated loop
+  filter driven by a recorded charge-pump current runs in about 15x fewer
+  simulation instructions.
+- Keep the VPI object model in compact records, and make the objects of a
+  module path or timing check when a VPI client first asks for them. The first
+  VPI call of a gate-level design makes the model of every cell instance: for
+  5,000 cells with 16 paths and checks each it took 237 MB and now takes 26 MB
+  (§37, #2612).
+- The bytecode compiler can run module helper functions that access their
+  own instance's variables or call a child instance's function. Calls
+  across instances use the callee's scope and timescale (§13.4, §20.3,
+  §23.8).
+- Evaluate a path or timing check condition made of one-bit signals and
+  comparisons with `1'b0` and `1'b1` (`CP==1'b1 && D==1'b0`) from the
+  signals, without an expression for each. The paths and checks of the
+  5,000 cells below now take 67 MB (§30.4.4, §31.7).
+- Share the module paths and timing checks of a cell between its instances,
+  and make their conditions when they are first evaluated. The simulator kept
+  a copy for each instance: for 5,000 cells with eight conditional paths and
+  eight checks each, they took 159 MB and now take 134 MB (§30.4, §31).
 - Find the checks an SDF `TIMINGCHECK` entry names by instance and by cell
   type. Every entry scanned every timing check of the design, so annotation
   time grew with the square of a gate-level design's size (§32.4.2).
@@ -601,6 +1115,28 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   they covered, so a reader of one field of a wide record or struct ran again
   whenever any other field moved. `XEZIM_SENS_CHECK=1` runs every skipped
   reader again after each settle and stops the run at a stale value.
+- A function whose body calls a real math function (`$exp`, `$sqrt`,
+  `$tanh`, ...) is pure in its arguments and is inlined into the calling
+  block. Each call ran on the AST interpreter (§13.4, §20.8.2).
+- Event-driven real blocks with unpacked real arrays indexed in loops
+  (`acc = acc + m[i][k] * x[k]`), inlined real functions, signed `/` and `%`,
+  negative constants, `integer` locals and an error report on a path the
+  block rarely takes run on the two-state executor. They ran on the
+  four-state VM (§6.12, §7.4, §11.4.2, §12.7).
+- `XEZIM_TS_JIT=1` (a `--features jit` build, opt-in) runs hot edge-block and
+  combinational streams of the two-state executor as native code. That
+  covers control flow, loops, reals, array elements, NBAs and delayed NBAs.
+  Same-shaped streams share one body, and whole stores to quiet variables
+  write in place. A bail hands the activation back to the executor, so
+  the output is the executor's.
+- A block that reads and then stores an unpacked array of more than a few
+  hundred elements runs on the two-state executor: each store into such an
+  array saves the element it overwrites, for a bail to put back. Such a
+  block, a bank of pole states updated in loops for example, stayed on the
+  four-state VM (§7.4, §6.12). Under `XEZIM_TS_JIT=1` an edge block whose
+  loops run long becomes native code once the loop work it has done would
+  pay for compiling it, rather than after 32 activations per instruction.
+
 - Compile calls of functions that select a formal, local or result declared
   with an ascending range or one that does not end at 0 (`input [0:7] a;`).
   Each select is mapped to its bit position when the call is inlined
@@ -611,6 +1147,68 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   sent the whole function to the interpreter at every call (§7.4.1, §11.5.1).
   A signed local, the function's result variable, an ascending or offset
   range and a run-time part-select base still do.
+- Lower the fixed cost of a process wake: skip the combinational settle
+  when no written signal has a continuous-assignment reader, go straight to
+  the waiter drain in an edge pass with no edge to detect, and commit matured
+  delayed nonblocking updates without splitting their queue. Event-floor
+  micro-benchmarks (`bench/event_floor/`) run 4–13% fewer instructions per
+  wake.
+- Lower it further: a lean edge pass for a detect over a few changed signals,
+  no call into an idle region drain, a FIFO for delayed nonblocking updates
+  scheduled in time order, and no Active-region pass over a time step that
+  only commits delayed updates. The event-floor micro-benchmarks run 10–32%
+  fewer instructions per wake (`XEZIM_EDGE_SMALL_PASS=0` and
+  `XEZIM_QUIET_TICK=0` turn the first and last off for A/B checks).
+- Lower it again: an edge block's compiled delayed write or time read takes
+  its scope's timescale from a lookup made once per block, with no `log10`,
+  and such a block skips the scope set-up an AST fallback needs; a process
+  resumes without probing its empty bookkeeping tables; and the hot paths
+  read an inline signal value's planes without a call. The event-floor
+  micro-benchmarks (`bench/event_floor/`) run 2–10% fewer instructions per
+  wake, and a clocked RTL pipeline and an NBA fan-out 3% fewer per cycle.
+- Digital RTL shapes: a negative signed constant (`v > 0 ? 1 : -1`,
+  `x + -8'sd1`) lowers to the two-state executor, sign-extended where the
+  expression is signed and wider (§11.8.2); a delay-loop process whose
+  delays are integral (`always begin #1 phi1 = 1; #4 phi1 = 0; ... end`)
+  resumes in two-state code; and a whole-variable nonblocking or matured
+  delayed update commits without the general write's conversion and force
+  checks. A clocked RTL pipeline runs 4% fewer instructions per cycle, an
+  NBA fan-out 5% fewer, and a clocked block of 64 nonblocking counters 13%
+  fewer.
+- Process resumes and quiet time steps: a process FSM the timing wheel wakes
+  resumes without the general process wrapper's bookkeeping, and installs
+  its name scope only when something reads it; an edge pass with nothing to
+  detect is skipped; and a time step whose only work is such a resume or a
+  clock generator toggle, and whose writes reach no edge-sensitive block in
+  their static fanout, ends without the time step's other regions (§4.4.2).
+  A clocked RTL pipeline on a two-phase clock process runs 10% fewer
+  instructions per cycle, the clock process alone 28% fewer, and an
+  `always #5 clk = ~clk` generator alone 30% fewer (`XEZIM_LEAN_RESUME=0`
+  turns the lean resume and the early end off for A/B checks).
+- Timed wakes: the timing wheel keeps each process's event count and event
+  locations in one record, hashed once when the process is scheduled and
+  once when it is popped (up to seven hash probes per delay-loop wake
+  before). A time step whose only work is a process the lean resume does not
+  take (a real-valued delay loop run on the bytecode VM, an AST process) also
+  ends early now when that process leaves every later region idle (§4.4.2),
+  and a process state machine's activation skips a settle with nothing to
+  evaluate. A real-valued `always begin #(d); ... end` loop runs 12% fewer
+  instructions per wake (17% with an empty body), a two-state delay loop 8%
+  fewer, and a clocked pipeline on a two-phase clock process 4% fewer per
+  cycle (`XEZIM_LEAN_RESUME=0` turns the early end and the settle shortcut
+  off for A/B checks).
+- Timed stimulus replay: an `initial` process that replays recorded
+  real-valued stimulus (`repeat (n) begin #d x = $bitstoreal(v[k]);
+  $fwrite(fd, ...); k++; end` runs, rows sharing one wait, a `for` over a
+  table of real delays), with a delay loop that writes a real variable,
+  runs as a process state machine by default, in a design where no gate or
+  UDP reads what it writes. `$bitstoreal` and `$realtobits` compile
+  (§20.5), and a process's `$fwrite`/`$fdisplay` with a literal format of
+  `%e`/`%f`/`%g` (any flags, width and precision) and the integral
+  specifiers fills its text in compiled code (§21.3.1). `%g` converts its
+  value once, and `%e`/`%g` write in place. Such a replay logging two reals
+  per row runs about 9k instructions per row instead of 41k, and 12k instead
+  of 88k when its delays come from a table (the log is byte-identical).
 - A `release` or `deassign` returns at once while no `force` and no procedural
   `assign` is active anywhere (§10.6.1, §10.6.2). A testbench that releases
   idle forces at every clock no longer resolves each target.
@@ -623,14 +1221,49 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   that calls them, run without interpreter fallbacks (§20.8.2, §9.4.5).
   The delayed assignment also runs on the two-state executor, so an integer
   block that re-arms itself stays there.
+- Run real arithmetic on the two-state executor: an event-driven block of
+  `real` variables, `$realtime`, real math functions and delayed
+  nonblocking assignments no longer falls back to the four-state VM. An
+  exact-update block of about 100 real operations per wake runs in half the
+  instructions (§6.12, §20.3, §20.8.2).
   `XEZIM_REAL_MATH_BYTECODE=0` and `XEZIM_NBA_DELAY_BYTECODE=0` restore the
   interpreter for A/B checks.
 - Compile edge blocks with `real` arithmetic, `$time`/`$stime`/`$realtime`,
   the real math functions and `lhs <= #(d) rhs` to native code under
   `XEZIM_JIT=1` (`--features jit`). Every register gets a static real or
-  integral type; a block that cannot be typed stays on the VM. An
-  event-driven exact-update block runs about 1.6x faster per wake
-  (§6.12, §20.3, §20.8.2, §9.4.5).
+  integral type; a block that cannot be typed stays on the VM. Real `<=`,
+  `**`, `==` against a real constant and real-to-integer moves compile
+  too. Native registers live in machine registers, and a store to a plain
+  `real` is compared and written in native code, its bookkeeping batched
+  until the next instruction that could observe it. Continuous assignments
+  and `always_comb` blocks with real values compile too, unless they read
+  the time or schedule a delayed write. An event-driven exact-update block
+  runs about 2.6x faster per wake than on the VM (§6.12, §20.3, §20.8.2,
+  §9.4.5, §10.4.2).
+- Compile on demand under `XEZIM_JIT=1`: a block runs on the VM until it
+  has woken `XEZIM_JIT_HOT` times (default 64), and the blocks that got hot
+  in a time slot are compiled together at its end, with one finalize per
+  batch. Elaboration compiles nothing, and a block that never gets hot is
+  never compiled; a block the gates refuse is not tried again.
+  `XEZIM_JIT_EAGER=1` compiles every block at elaboration, as before.
+- Under `XEZIM_JIT=1`, edge blocks of the same shape (the instances of one
+  module) share one native body, which reads the signal ids and
+  parameter-derived constants that differ between them from a per-block
+  map. A design that repeats a module 2,000 times runs one copy of its code
+  instead of 2,000 that missed the instruction cache on every wake: native
+  code was 16% slower than the VM there and is now 5% faster, and its
+  compile batch takes 14 ms instead of 0.5 s. `XEZIM_JIT_SHARE=0` compiles
+  each block separately.
+- Under `XEZIM_JIT=1`, stores cost what they cost without the JIT until
+  native code needs them to cost more. The plane mirror that native code
+  reads is allocated at the first on-demand compile batch, not at
+  elaboration, so a run where no block gets hot keeps no mirror (it cost the
+  delay-loop bench 2% per event). Once it exists, a store to a signal with
+  no edge-block reader or waiter refreshes it and stops there instead of
+  taking the full write-observer path. A native whole store to an inline
+  integral signal updates the signal in place, as the two-state executor's
+  stores do, instead of building a `Value` for `write_sig!` (about 6% fewer
+  instructions per event on the integer-block bench).
 - Keep compilation-unit binds in one elaboration pass when their only
   blockers are in definitions outside the selected design (§23.10.1,
   §23.11, #721).
@@ -652,14 +1285,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 - Preserve the terminating signal's exit status when saving the transcript
   with `--tee`.
-- Open FST dumps in the optional `xezim-wave` viewer or launch a live view
-  with `--gui`. FST scopes identify their design units. The `--control`
-  option uses a Unix socket for run control and signal inspection.
+- FST scopes identify their design units. The `--control` option uses a
+  Unix socket for run control and signal inspection.
 - Collect atomic guard outcomes with `--code-coverage=condition`.
 - Use `--relax-format-zero-pad` to enable zero fill for C-style decimal
   widths such as `%02d`. The default follows IEEE 1800 §21.2.1.3.
 - Use `--always-rerun-late-inputs` to re-evaluate selected level-sensitive
   blocks after a later input changes in the same settle.
+- Use `--late-zero-delays` to update the target of a continuous assignment
+  with an explicit zero delay after the other events of the Active region
+  and before `#0` waits and nonblocking assignments (§4.7, §10.3.3).
 - Recompile artifacts and regenerate checkpoints for the updated format.
 
 - **BREAKING:** a `.v`/`.vh` file is now read with the Verilog-2005
@@ -722,6 +1357,40 @@ Recompile `.xez` and `.xzc` designs saved with earlier releases. A
 
 **Correctness**
 
+- Build `pool[key] = new` with the class its type-parameter element type
+  binds (`T pool[KEY]` in `pool_c #(string, queue_c #(item_c))`), not with the
+  type arguments of another scope's variable of the same name; the element got
+  the wrong type binding and the class-object collector freed objects it still
+  held (§8.25, §8.7).
+- Stream an unpacked struct member by member in a streaming concatenation,
+  as an operand (`d = {>> {st}}`), as an operand of a streaming target
+  (`{>> {st}} = v`) and as the target of a stream (`st = {>> {v}}`); each gave
+  zeros (§11.4.14.1, §11.4.14.3).
+- Write a property through an element of a local class-handle array in a
+  static task or function (`C a[2]; a[0].addr = 5;`); the write was dropped
+  because the array's scoped name hid its element class (§8.4, §13.3.1).
+- Solve `randc` variables that constraints tie to each other (`c == b; b < d;`)
+  jointly with the rest of the set, each held to its cycle's unused values, so
+  `randomize()` no longer fails on a satisfiable set (§18.4.2, §18.5).
+- An empty match of an implication or followed-by antecedent
+  (`a[*0:2] |-> b`, `a[*0] #-# b`) starts no consequent; only its nonempty
+  matches do, so the property no longer fails at every clock while `a` is
+  low (§16.12.7, Annex F).
+- `s.triggered` and `s.matched` of a named sequence declared in an
+  instantiated module, read inside that module, see its matches; they were
+  always false there and worked only in the top module (§16.13.6, #1989).
+- A subroutine called from a sequence match item runs in the scope of the
+  assertion evaluating it, as its action block does: `%m` there names the
+  instance and the assertion's label (`t.u1.ap`) instead of the hierarchy
+  root or whatever process ran last (§21.2.1.7, §16.11).
+- Give the action blocks of a procedural concurrent assertion the
+  automatic variables it captured when its instance was queued, such as
+  the variable of an enclosing `for` loop, instead of x (§16.14.6.1).
+- Return the Preponed-region value from `$sampled` in procedural code
+  (`initial` and `always` blocks, functions and tasks), not the value after
+  an update earlier in the time slot, as in assertions (§16.9.3, §16.5.1).
+  held (§8.25, §8.7). `this.x = new` and `this.x[i] = new` of such a property
+  keep the binding's own type arguments too (§8.11).
 - Order supported zero-delay fixed-bit continuous-assignment chains by actual
   packed-bit dependencies, including chains wider than the default settle budget
   (§10.3, §11.5.1). Preserve runtime subscriptions and legacy handling of
@@ -732,6 +1401,9 @@ Recompile `.xez` and `.xzc` designs saved with earlier releases. A
 - Keep a bus that is written bit by bit and read whole by many entries on the
   legacy join instead of expanding it into the writer x reader product
   (§10.3, §11.5.1); invalidate prepared ordering caches again.
+- A package import inside a block or a subroutine is a declaration, not a
+  statement (§26.3, A.2.8): a constructor may import a package before
+  `super.new` (§8.15), and the block still runs compiled.
 - Use the object's specialized bounds and declared order for fixed unpacked
   class properties, including fixed arrays of queues and array queries
   (§7.4.2, §8.25, §20.7, core #504).
@@ -767,6 +1439,10 @@ Recompile `.xez` and `.xzc` designs saved with earlier releases. A
 - Initialize packed typedef and packed struct checker free variables with
   an unconstrained draw (§17.7.2, core #513).
 
+- Print the result of a string method (`toupper`, `tolower`, `substr`) or
+  of an enumeration's `name()` as text when a display task gives it no
+  format specification (§21.2.1.2, §6.16, §6.19.5.6), and that of a class
+  method that returns `string`, called through a handle.
 - Keep an input port's declared packed shape when its actual is a
   multi-dimensional packed element select; the formal keeps its own net
   driven by the connection assign instead of substituting the actual

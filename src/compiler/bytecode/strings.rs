@@ -30,6 +30,9 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     pub(super) fn expr_is_string_static(&self, e: &Expression) -> bool {
+        if self.method_mode && self.struct_leaf(e).is_some_and(|cell| cell.width == 0) {
+            return true;
+        }
         match &e.kind {
             ExprKind::StringLiteral(_) => true,
             // §7.10 / §6.16: an element of a string queue / dynamic array
@@ -47,6 +50,7 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Paren(inner) => self.expr_is_string_static(inner),
             ExprKind::SystemCall(bx_system_call) => { let (name, args) = (&bx_system_call.name, &bx_system_call.args); match name.as_str() {
                 "$sformatf" | "$psprintf" => true,
+                "$__vh_real_image" | "$__vh_real_fixed" | "$__vh_os" => xezim_core::vhdl::enabled(),
                 // §6.24.3: `string'(x)` compiles to a string value (ToStr).
                 "$__xz_type_cast" | "$__xz_named_cast" => self.cast_arg_targets_string(args),
                 _ => false,
@@ -184,9 +188,6 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
         let class = self.method_handle_chain_class(base);
-        if class.as_deref() == Some(self.method_class.as_deref().unwrap_or("")) {
-            return false;
-        }
         class.is_some_and(|class| {
             self.method_admission.as_ref().is_some_and(|admission| {
                 admission
@@ -259,7 +260,11 @@ impl<'a> BytecodeCompiler<'a> {
                 // `p.q[i].name`) is a string receiver too.
                 if let ExprKind::MemberAccess(bx_member_access5) = &recv_expr.kind
                 {let (base, field) = (&bx_member_access5.expr, &bx_member_access5.member);
-                    if !self.dotted_string_member(base, &field.name) {
+                    if !self.dotted_string_member(base, &field.name)
+                        && !self
+                            .struct_leaf(&recv_expr)
+                            .is_some_and(|leaf| leaf.width == 0)
+                    {
                         return None;
                     }
                     return Some((recv_expr, member.name.as_str()));
@@ -346,6 +351,22 @@ impl<'a> BytecodeCompiler<'a> {
     /// t/p/m/u/z/e/f/g/v). The consumed-argument COUNT must be settled here
     /// so the compile arm can match it against the actual list.
     pub(super) fn parse_format_template(fmt: &str) -> Option<(Vec<FmtSeg>, usize)> {
+        Self::parse_format_template_with(fmt, false)
+    }
+
+    /// `parse_format_template`, and with `reals` also the real specs
+    /// e/f/g (either case) with the `+` flag and a precision, as
+    /// `FmtSeg::Real` (§21.2.1.2); the flags are then read as the AST
+    /// formatter reads them, any run of `-` and `+`, and `+` or a
+    /// precision on any other spec keeps the template interpreted.
+    pub(super) fn parse_format_template_with(
+        fmt: &str,
+        reals: bool,
+    ) -> Option<(Vec<FmtSeg>, usize)> {
+        Self::parse_template_mode(fmt, reals, false)
+    }
+
+    fn parse_template_mode(fmt: &str, reals: bool, console: bool) -> Option<(Vec<FmtSeg>, usize)> {
         let mut segs: Vec<FmtSeg> = Vec::new();
         let mut lit = String::new();
         let mut nargs = 0usize;
@@ -356,21 +377,69 @@ impl<'a> BytecodeCompiler<'a> {
                 continue;
             }
             let mut left = false;
-            if chars.peek() == Some(&'-') {
-                left = true;
-                chars.next();
-            }
-            if chars.peek() == Some(&'+') {
-                return None;
+            let mut plus = false;
+            if reals {
+                loop {
+                    match chars.peek() {
+                        Some('-') => left = true,
+                        Some('+') => plus = true,
+                        _ => break,
+                    }
+                    chars.next();
+                }
+            } else {
+                if chars.peek() == Some(&'-') {
+                    left = true;
+                    chars.next();
+                }
+                if chars.peek() == Some(&'+') {
+                    return None;
+                }
             }
             let mut wstr = String::new();
             while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
                 wstr.push(chars.next().unwrap());
             }
+            let mut precision: Option<u32> = None;
             if chars.peek() == Some(&'.') {
-                return None;
+                if !reals {
+                    return None;
+                }
+                chars.next();
+                let mut p = String::new();
+                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    p.push(chars.next().unwrap());
+                }
+                precision = Some(if p.is_empty() {
+                    0
+                } else {
+                    p.parse::<u32>().ok()?
+                });
             }
             let spec = chars.next()?;
+            let width = if wstr.is_empty() {
+                None
+            } else {
+                Some(wstr.parse::<u32>().ok()?)
+            };
+            if reals && matches!(spec, 'e' | 'E' | 'f' | 'F' | 'g' | 'G') {
+                if !lit.is_empty() {
+                    segs.push(FmtSeg::Lit(std::mem::take(&mut lit)));
+                }
+                segs.push(FmtSeg::Real {
+                    spec,
+                    width,
+                    left,
+                    zero: wstr.starts_with('0'),
+                    plus,
+                    precision,
+                });
+                nargs += 1;
+                continue;
+            }
+            if plus || precision.is_some() {
+                return None;
+            }
             if spec == '%' {
                 if left || !wstr.is_empty() {
                     return None;
@@ -379,18 +448,16 @@ impl<'a> BytecodeCompiler<'a> {
                 continue;
             }
             let spec_lc = spec.to_ascii_lowercase();
-            if !matches!(spec_lc, 'd' | 'b' | 'h' | 'x' | 'o' | 's' | 'c') {
+            if !matches!(spec_lc, 'd' | 'b' | 'h' | 'x' | 'o' | 's' | 'c')
+                && !(console && spec_lc == 't')
+            {
                 return None;
             }
-            let width = if wstr.is_empty() {
-                None
-            } else {
-                Some(wstr.parse::<u32>().ok()?)
-            };
             if !lit.is_empty() {
                 segs.push(FmtSeg::Lit(std::mem::take(&mut lit)));
             }
             segs.push(FmtSeg::Spec {
+                scoped_clock: None,
                 spec: spec_lc,
                 width,
                 left,
@@ -403,6 +470,65 @@ impl<'a> BytecodeCompiler<'a> {
             segs.push(FmtSeg::Lit(lit));
         }
         Some((segs, nargs))
+    }
+
+    /// §21.3.1, §21.2.1: `$fwrite(fd, "template", args...)` /
+    /// `$fdisplay(...)` as `Insn::FormatWrite` when the template is a
+    /// literal `parse_format_template_with` takes (real specs included), it
+    /// consumes exactly the arguments given, none of them is a string (the
+    /// interpreter decides `%s` and string operands by the expression) and
+    /// each compiles. The descriptor and the arguments are evaluated in
+    /// source order, as the interpreter evaluates them. False, with nothing
+    /// emitted, otherwise.
+    pub(super) fn compile_format_write(&mut self, name: &str, args: &[Expression]) -> bool {
+        let newline = match name {
+            "$fwrite" => false,
+            "$fdisplay" => true,
+            _ => return false,
+        };
+        let Some(ExprKind::StringLiteral(fmt)) = args.get(1).map(|a| &a.kind) else {
+            return false;
+        };
+        let Some((segs, nargs)) = Self::parse_format_template_with(fmt, true) else {
+            return false;
+        };
+        if nargs != args.len() - 2
+            || segs
+                .iter()
+                .any(|s| matches!(s, FmtSeg::Spec { spec: 's', .. }))
+            || args[2..].iter().any(|a| {
+                matches!(a.kind, ExprKind::StringLiteral(_) | ExprKind::Empty)
+                    || self.expr_is_string_static(a)
+            })
+        {
+            return false;
+        }
+        let start = self.insns.len();
+        let start_reg = self.next_reg;
+        let bail = self.bail_reason;
+        let regs = (|| {
+            let fd = self.compile_expr(&args[0], 0)?;
+            let mut arg_regs: Vec<RegId> = Vec::with_capacity(nargs);
+            for a in &args[2..] {
+                arg_regs.push(self.compile_expr(a, 0)?);
+            }
+            (!self.register_overflow).then_some((fd, arg_regs))
+        })();
+        let Some((fd, arg_regs)) = regs else {
+            self.truncate_insns(start);
+            self.next_reg = start_reg;
+            self.bail_reason = bail;
+            return false;
+        };
+        self.emit(Insn::FormatWrite(Box::new(FormatWriteData {
+            fd: Some(fd),
+            fmt: FormatData {
+                segs,
+                args: arg_regs,
+            },
+            newline,
+        })));
+        true
     }
 
     /// Step 8 (string formals): true if the expression mentions a
@@ -693,7 +819,8 @@ impl<'a> BytecodeCompiler<'a> {
         if depth == 1 && hier.path.len() == 1 {
             let nm = hier.path[0].name.name.as_str();
             if let Some(bank) = self.local_array_regs.get(nm) {
-                return matches!(bank.element, Some(LocalKind::Str)).then_some(true);
+                return (bank.cols.is_none() && matches!(bank.element, Some(LocalKind::Str)))
+                    .then_some(true);
             }
             if self.local_coll_names.contains(nm) {
                 return self.local_coll_strings.contains(nm).then_some(true);
@@ -864,5 +991,85 @@ impl<'a> BytecodeCompiler<'a> {
                         .is_some_and(|colls| colls.contains(member))
                 })
             })
+    }
+}
+
+impl BytecodeCompiler<'_> {
+    // §21.2.1: only immediate tasks with a literal, fully supported template.
+    pub(super) fn compile_console_write(&mut self, name: &str, args: &[Expression]) -> bool {
+        let newline = match name {
+            "$display" => true,
+            "$write" => false,
+            _ => return false,
+        };
+        let Some(ExprKind::StringLiteral(fmt)) = args.first().map(|e| &e.kind) else {
+            return false;
+        };
+        let Some((mut segs, nargs)) = Self::parse_template_mode(fmt, false, true) else {
+            return false;
+        };
+        if nargs != args.len() - 1 || args.iter().any(|e| matches!(e.kind, ExprKind::Empty)) {
+            return false;
+        }
+        let mut clocks = Vec::new();
+        let mut i = 1;
+        for seg in &mut segs {
+            if let FmtSeg::Spec {
+                spec,
+                str_valued,
+                scoped_clock,
+                ..
+            } = seg
+            {
+                if *spec == 't' {
+                    let ExprKind::SystemCall(c) = &args[i].kind else {
+                        return false;
+                    };
+                    match c.name.as_str() {
+                        "$time" | "$stime" if c.args.is_empty() => {}
+                        "$__xz_time_at" | "$__xz_stime_at" if c.args.len() == 1 => {
+                            let ExprKind::Number(n) = &c.args[0].kind else {
+                                return false;
+                            };
+                            let crate::ast::expr::NumberLiteral::Real(unit) = &**n else {
+                                return false;
+                            };
+                            *scoped_clock = Some((
+                                *unit as i32,
+                                if c.name == "$__xz_time_at" { 64 } else { 32 },
+                            ));
+                            clocks.push(i);
+                        }
+                        _ => return false,
+                    }
+                }
+                if *spec == 's' {
+                    *str_valued = self.expr_is_string_static(&args[i]);
+                }
+                i += 1;
+            }
+        }
+        let start = self.insns.len();
+        let reg = self.next_reg;
+        let bail = self.bail_reason;
+        let mut regs = Vec::with_capacity(nargs);
+        for (i, arg) in args.iter().enumerate().skip(1) {
+            if clocks.contains(&i) {
+                continue;
+            }
+            let Some(r) = self.compile_expr(arg, 0) else {
+                self.truncate_insns(start);
+                self.next_reg = reg;
+                self.bail_reason = bail;
+                return false;
+            };
+            regs.push(r);
+        }
+        self.emit(Insn::FormatWrite(Box::new(FormatWriteData {
+            fd: None,
+            fmt: FormatData { segs, args: regs },
+            newline,
+        })));
+        true
     }
 }

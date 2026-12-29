@@ -400,6 +400,15 @@ fn instruction<const COUNT: bool>(
         LoadProcessLocal(..)
         | LoadStaticLocal(..)
         | StoreStaticLocal(..)
+        | AppendStruct(..)
+        | NewSequence(..)
+        | ClassParameter(..)
+        | FlushChannels(..)
+        | Urandom(..)
+        | DynamicBits(..)
+        | InsideEq(..)
+        | BitQuery(..)
+        | LoadVifSignal(..)
         | LoadProcessStatus(..)
         | Format(..)
         | StrOp(..)
@@ -420,6 +429,7 @@ fn instruction<const COUNT: bool>(
         | CallStaticScoped(..)
         | CallCollMethod(..)
         | LoadCollElem(..)
+        | NbaMember(..)
         | StoreCollElem(..)
         | Cast(..)
         | ForeachKeys(..)
@@ -432,7 +442,8 @@ fn instruction<const COUNT: bool>(
         | QueuePop(..)
         | TimeRead(..)
         | RealMath(..)
-        | NbaAssignDelayedReg(..) => return Err(Reason::ObservableOrStateful),
+        | NbaAssignDelayedReg(..)
+        | FormatWrite(..) => return Err(Reason::ObservableOrStateful),
         LoadConst(..) | Resize(..) | Add(..) | Sub(..) | Mul(..) | Div(..) | Mod(..)
         | BitAnd(..) | BitOr(..) | BitXor(..) | BitXnor(..) | LogAnd(..) | LogOr(..) | Eq(..)
         | Neq(..) | CaseEq(..) | CaseLut(..) | CaseJump(..) | CaseMaskJump(..) | CmpBranch(..)
@@ -570,6 +581,7 @@ fn analyze<const COUNT: bool>(
             delay: 0,
             delay_target: None,
             delay_exprs: None,
+            hdl_delay: false,
         } => {
             let scope = entry.cold.scope_hint.as_deref();
             let dst = resolve_bit(lhs, scope).ok_or(Reason::UnsupportedEntry)?;

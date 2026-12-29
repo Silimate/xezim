@@ -164,6 +164,12 @@ impl<'a> BytecodeCompiler<'a> {
         ctx_width: u32,
         unsigned_context: bool,
     ) -> Option<RegId> {
+        // §13.5.2: a frame formal's register holds none of its value; only a
+        // call can take it, whole and by name (`call_frame_args`).
+        if self.reads_frame_formal(expr) {
+            self.bail("frame_formal_read");
+            return None;
+        }
         if let Some(q) = self.own_pkg_qualified(expr) {
             return self.compile_expr_typed(&q, ctx_width, unsigned_context);
         }
@@ -182,6 +188,7 @@ impl<'a> BytecodeCompiler<'a> {
         // makes the call itself, so the compiled one must not stay.
         let call_start =
             matches!(expr.kind, ExprKind::Call(_)).then(|| (self.insns.len(), self.next_reg));
+        let start = self.insns.len();
         let Some(result) = self.compile_expr_inner(expr, ctx_width, unsigned_context) else {
             if let Some((start, first_reg)) = call_start {
                 self.truncate_insns(start);
@@ -189,9 +196,27 @@ impl<'a> BytecodeCompiler<'a> {
             }
             return None;
         };
+        // §6.21, §13.4: a select chain rooted in a formal or local reads it,
+        // never a design signal of its name.
+        if matches!(
+            expr.kind,
+            ExprKind::Ident(_)
+                | ExprKind::Index { .. }
+                | ExprKind::RangeSelect(_)
+                | ExprKind::MemberAccess(_)
+        ) && self.frame_chain_hides(expr, start)
+        {
+            return None;
+        }
         // §7.4.1: an element of a packed array of a named signed type
         // (`lane_t [0:8] x; x[1]`) is signed; the slice that read it is not.
-        if matches!(expr.kind, ExprKind::Index { .. }) && self.packed_named_select_signed(expr) {
+        // A select of a member reached through member selects
+        // (`a.R[k].ts[1]`) is signed in the same way, as
+        // `member_select_signed` tells the sign lookup.
+        if matches!(expr.kind, ExprKind::Index { .. })
+            && (self.packed_named_select_signed(expr)
+                || self.member_select_signed(expr) == Some(true))
+        {
             self.emit(Insn::SetSigned(result));
         }
         let propagates = matches!(
@@ -210,12 +235,46 @@ impl<'a> BytecodeCompiler<'a> {
         Some(result)
     }
 
+    /// Compile an operand of `?:` or of an equality. When the other operand is
+    /// a handle, so is this one, and a conditional here has to know it
+    /// (§11.4.11).
+    fn compile_beside(
+        &mut self,
+        handle: bool,
+        expr: &Expression,
+        ctx_width: u32,
+        unsigned_context: bool,
+    ) -> Option<RegId> {
+        self.handle_operand = handle && Self::is_conditional(expr);
+        let result = self.compile_expr_typed(expr, ctx_width, unsigned_context);
+        self.handle_operand = false;
+        result
+    }
+
     fn compile_expr_inner(
         &mut self,
         expr: &Expression,
         ctx_width: u32,
         unsigned_context: bool,
     ) -> Option<RegId> {
+        // §7.4.2: a two-dimensional local bank (an inlined task's scratch
+        // matrix) is read element by element; a row, a select inside an
+        // element or any other shape keeps the interpreter.
+        if !self.local_array_regs.is_empty()
+            && matches!(
+                expr.kind,
+                ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::Ident(_)
+            )
+            && let Some((_, depth)) = self.local_bank2_root(expr)
+        {
+            if depth == 2
+                && let Some((bank, i, j)) = self.local_bank2_elem(expr)
+            {
+                return self.compile_local_bank2_read(bank, i, j);
+            }
+            self.bail("local_array2_shape");
+            return None;
+        }
         // §7.10: `$` is the last index of the queue its select indexes. The
         // interpreter evaluates a select chain holding one whole, binding each
         // `$` to its own base.
@@ -248,6 +307,116 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit(Insn::LoadSignal(dest, as_sig_id(id)));
             }
             return Some(dest);
+        }
+        if self.method_mode
+            && let ExprKind::SystemCall(call) = &expr.kind
+            && matches!(call.name.as_str(), "$countones" | "$isunknown")
+            && call.args.len() == 1
+        {
+            let src = self.compile_expr(&call.args[0], 0)?;
+            let dest = self.alloc_reg();
+            self.emit(Insn::BitQuery(dest, src, call.name == "$isunknown"));
+            return Some(dest);
+        }
+        if self.method_mode
+            && let Some(cell) = self.struct_leaf(expr)
+        {
+            return self.compile_struct_leaf(cell, None);
+        }
+        if self.method_mode
+            && let ExprKind::MemberAccess(m) = &expr.kind
+            && !m.scoped
+            && let ExprKind::MemberAccess(p) = &m.expr.kind
+            && p.scoped
+            && let ExprKind::Specialization(spec) = &p.expr.kind
+            && spec.type_args_text.trim().is_empty()
+            && let ExprKind::Ident(h) = &spec.base.kind
+            && h.root.is_none()
+            && h.path.len() == 1
+            && h.path[0].selects.is_empty()
+            && self.method_admission.as_ref().is_some_and(|facts| {
+                facts
+                    .struct_parameters
+                    .contains(&(h.path[0].name.name.clone(), p.member.name.clone()))
+            })
+        {
+            let dest = self.alloc_reg();
+            self.emit(Insn::ClassParameter(
+                dest,
+                Box::new(ParameterRead::Field(m.clone())),
+            ));
+            return Some(dest);
+        }
+        if self.method_mode
+            && let ExprKind::Index { expr: base, index } = &expr.kind
+            && let ExprKind::MemberAccess(m) = &base.kind
+            && !m.scoped
+            && let Some(class) = self.method_handle_chain_class(&m.expr)
+            && let Some(cd) = self.classes.and_then(|c| c.get(&class))
+            && cd.param_order.is_empty()
+            && cd.array_properties.contains_key(&m.member.name)
+            && matches!(
+                cd.property_types.get(&m.member.name),
+                Some(
+                    crate::ast::types::DataType::IntegerVector { .. }
+                        | crate::ast::types::DataType::IntegerAtom { .. }
+                )
+            )
+            && self.method_class.as_ref() == Some(&class)
+            && !self.lexical_elements.contains(&m.member.name)
+            && let Some(handle) = self.method_member_handle_reg(&m.expr)
+        {
+            let idx = self.compile_expr(index, 0)?;
+            let d = self.alloc_reg();
+            self.emit(Insn::LoadCollElem(LoadCollElemData::boxed(
+                d,
+                handle,
+                m.member.name.as_str().into(),
+                idx,
+            )));
+            return Some(d);
+        }
+        if self.method_mode
+            && let ExprKind::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } = &expr.kind
+            && let Some(r) = self.compare_structs(left, right)
+        {
+            return Some(r);
+        }
+        if self.method_mode
+            && matches!(expr.kind, ExprKind::Call(_) | ExprKind::MemberAccess(_))
+            && let Some(reg) = self.property_projection(expr)
+        {
+            return Some(reg);
+        }
+        if self.fixed_element(expr).is_some() {
+            return self.emit_fixed_element(expr, None);
+        }
+        if !self.loop_indices.is_empty()
+            && let Some(r) = self.compile_row_load(expr)
+        {
+            return Some(r);
+        }
+        if self.method_mode
+            && self.reg_var_loop_depth > 0
+            && let Some((key, packed)) = self.loop_projection(expr)
+            && let ExprKind::MemberAccess(m) = &expr.kind
+            && let ExprKind::Index { index, .. } = &m.expr.kind
+        {
+            let idx = self.compile_expr(index, 0)?;
+            let dest = self.alloc_reg();
+            let mut load = LoadCollElemData::boxed(dest, 0, key.into_boxed_str(), idx);
+            load.projection = Some((m.member.name.as_str().into(), packed));
+            self.emit(Insn::LoadCollElem(load));
+            return Some(dest);
+        }
+        if self.method_mode
+            && let Some(plan) = self.vif_expr_plan(expr)
+        {
+            return self.compile_vif_read(expr, plan, ctx_width);
         }
         let whole = expr;
         match &expr.kind {
@@ -417,6 +586,17 @@ impl<'a> BytecodeCompiler<'a> {
                         // through class_static_get starting at the lexical
                         // class; the executor does exactly that with the
                         // baked defining class.
+                        if self.inlining_stack.is_empty()
+                            && self.value_parameters.contains(bare)
+                            && hier.path[0].selects.is_empty()
+                        {
+                            let dest = self.alloc_reg();
+                            self.emit(Insn::ClassParameter(
+                                dest,
+                                Box::new(ParameterRead::Scalar(bare.to_string().into_boxed_str())),
+                            ));
+                            return Some(dest);
+                        }
                         if self.static_member_names.contains(bare)
                             || self.class_const_names.contains(bare)
                         {
@@ -445,7 +625,9 @@ impl<'a> BytecodeCompiler<'a> {
                             // subclass that re-declares it (§8.14). This
                             // replaces the per-statement AST fallback for the
                             // dominant hot case D.5 measured.
-                            if self.member_safe_names.contains(bare) {
+                            if self.member_safe_names.contains(bare)
+                                || self.bare_real_property(bare)
+                            {
                                 let dest = self.alloc_reg();
                                 let hint =
                                     self.member_slot_hint(self.method_class.as_deref(), bare);
@@ -494,9 +676,25 @@ impl<'a> BytecodeCompiler<'a> {
                         // sequence (uvm_complete_test: run_test silently
                         // produced nothing). Decline the body unless every
                         // such name was explicitly admitted.
+                        // A module helper's own instance variable, spelled
+                        // with its instance path by elaboration, is a signal
+                        // (`module_helper_owns`) and reads as one below.
                         if self.free_function_mode
                             && !self.method_handle_names.contains(bare)
                             && !self.string_formal_names.contains(bare)
+                            && !(hier.path[0].selects.is_empty()
+                                && (self.module_helper_owns(bare)
+                                    || self.inlining_stack.is_empty()
+                                        && self.method_pkg.as_ref().is_some_and(|(pkg, _)| {
+                                            self.method_admission
+                                                .as_ref()
+                                                .and_then(|facts| {
+                                                    facts
+                                                        .package_cells
+                                                        .get(&format!("{pkg}::{bare}"))
+                                                })
+                                                .is_some_and(|k| k == bare)
+                                        })))
                         {
                             self.bail("free_fn_pkg_variable");
                             return None;
@@ -830,7 +1028,17 @@ impl<'a> BytecodeCompiler<'a> {
                     && self.expr_is_string_static(right)
                     && (self.expr_has_string_type_static(left)
                         || self.expr_has_string_type_static(right));
-                let sub_ctx = if string_cmp {
+                // §8.4, §11.4.5: nor has a handle. An element compared with
+                // `null`, or one whose width is a guess, was cut to one bit;
+                // the comparison extends operands of different widths.
+                let handle_cmp = matches!(
+                    op,
+                    BinaryOp::Eq | BinaryOp::Neq | BinaryOp::CaseEq | BinaryOp::CaseNeq
+                ) && (self.yields_handle(left) || self.yields_handle(right));
+                let whole_cmp = handle_cmp
+                    || (is_self_determined
+                        && (self.width_is_guessed(left) || self.width_is_guessed(right)));
+                let sub_ctx = if string_cmp || whole_cmp {
                     0
                 } else if matches!(
                     op,
@@ -915,7 +1123,7 @@ impl<'a> BytecodeCompiler<'a> {
                 } else {
                     sub_ctx
                 };
-                let l = self.compile_expr_typed(left, l_sub_ctx, left_unsigned)?;
+                let l = self.compile_beside(handle_cmp, left, l_sub_ctx, left_unsigned)?;
                 // §11.4.10: a shift's RIGHT operand is SELF-DETERMINED — its
                 // width never affects the result, so it keeps its own.
                 let is_shift = matches!(
@@ -928,7 +1136,7 @@ impl<'a> BytecodeCompiler<'a> {
                 let r = if is_shift || matches!(op, BinaryOp::Power) {
                     self.compile_expr(right, self.expr_max_width(right))?
                 } else {
-                    self.compile_expr_typed(right, r_sub_ctx, right_unsigned)?
+                    self.compile_beside(handle_cmp, right, r_sub_ctx, right_unsigned)?
                 };
                 // Context width resizing for arithmetic / bitwise ops only.
                 // For self-determined comparisons we must NOT resize to
@@ -1206,6 +1414,9 @@ impl<'a> BytecodeCompiler<'a> {
                 then_expr,
                 else_expr,
             } => {
+                let handles = std::mem::take(&mut self.handle_operand)
+                    || self.yields_handle(then_expr)
+                    || self.yields_handle(else_expr);
                 // §11.4.11/§11.8.2: with a REAL arm the result is real and no
                 // context width applies; see `compile_real_arm`.
                 if self.expr_is_real_static(then_expr) || self.expr_is_real_static(else_expr) {
@@ -1222,9 +1433,21 @@ impl<'a> BytecodeCompiler<'a> {
                 let arms_unsigned = unsigned_context
                     || self.expr_signedness(then_expr) == Some(false)
                     || self.expr_signedness(else_expr) == Some(false);
-                let arm_ctx = ctx_width
-                    .max(self.lrm_self_width(then_expr))
-                    .max(self.lrm_self_width(else_expr));
+                // §6.16, §8.4, §11.4.11: a string or a handle has no width. An
+                // element that holds one counts as one bit, so both arms are
+                // taken whole, and so is an arm whose width is a guess when
+                // nothing around it has one.
+                let str_cond = self.expr_has_string_type_static(then_expr)
+                    || self.expr_has_string_type_static(else_expr);
+                let guessed = ctx_width == 0
+                    && (self.width_is_guessed(then_expr) || self.width_is_guessed(else_expr));
+                let arm_ctx = if handles || str_cond || guessed {
+                    0
+                } else {
+                    ctx_width
+                        .max(self.lrm_self_width(then_expr))
+                        .max(self.lrm_self_width(else_expr))
+                };
                 // §11.4.11: a known condition evaluates only the selected
                 // arm, which matters when an arm has an effect (`h == null ?
                 // "" : h.name()` must not call through null). Applies in
@@ -1256,24 +1479,29 @@ impl<'a> BytecodeCompiler<'a> {
                     let to_else = branch_on(self, 0);
                     pick = Some((to_then, to_else, self.alloc_reg()));
                 }
-                let str_cond = self.expr_has_string_type_static(then_expr)
-                    || self.expr_has_string_type_static(else_expr);
                 let select_kind = if str_cond {
                     SelectKind::String
-                } else if self.method_handle_chain_class(then_expr).is_some()
-                    || self.method_handle_chain_class(else_expr).is_some()
-                    || self.is_class_signal(then_expr)
-                    || self.is_class_signal(else_expr)
-                {
+                } else if handles {
                     SelectKind::ClassHandle
                 } else {
                     SelectKind::Bits
                 };
+                // §11.4.11, §8.4: with class-handle operands (or a `null`
+                // one) the result is a handle, not an integral value, so no
+                // width applies. An arm such as a member collection element
+                // (`aa[k]`) has no width entry, and its inferred 1-bit
+                // self-width truncated the handle to another object.
+                let handle_arms = select_kind == SelectKind::ClassHandle
+                    || matches!(then_expr.kind, ExprKind::Null)
+                    || matches!(else_expr.kind, ExprKind::Null);
+                let arm_ctx = if handle_arms { 0 } else { arm_ctx };
                 // §11.6.1: a self-determined integral conditional
                 // still extends both arms to the wider arm's width.
-                let result_width = if str_cond { 0 } else { arm_ctx };
-                let mut then_reg = self.compile_expr_typed(then_expr, arm_ctx, arms_unsigned)?;
-                let mut else_reg = self.compile_expr_typed(else_expr, arm_ctx, arms_unsigned)?;
+                // §11.4.11: strings and class handles have no integral context.
+                let arm_ctx = if select_kind == SelectKind::Bits { arm_ctx } else { 0 };
+                let result_width = arm_ctx;
+                let mut then_reg = self.compile_beside(handles, then_expr, arm_ctx, arms_unsigned)?;
+                let mut else_reg = self.compile_beside(handles, else_expr, arm_ctx, arms_unsigned)?;
                 if str_cond {
                     if !self.expr_has_string_type_static(then_expr) {
                         let tr = self.alloc_reg();
@@ -1336,7 +1564,7 @@ impl<'a> BytecodeCompiler<'a> {
                     if let Insn::BranchIfFalse(reg, _) = self.insns[at] {
                         self.insns[at] = Insn::BranchIfFalse(reg, here);
                     }
-                    let mut r = self.compile_expr_typed(arm, arm_ctx, arms_unsigned)?;
+                    let mut r = self.compile_beside(handles, arm, arm_ctx, arms_unsigned)?;
                     if str_cond && !self.expr_has_string_type_static(arm) {
                         let tr = self.alloc_reg();
                         self.emit(Insn::StrOp(StrOpData::boxed(tr, StrOpKind::ToStr, Box::new(vec![r]))));
@@ -1360,6 +1588,11 @@ impl<'a> BytecodeCompiler<'a> {
             }
             ExprKind::Paren(inner) => self.compile_expr_typed(inner, ctx_width, unsigned_context),
             ExprKind::Index { expr, index } => {
+                if self.method_mode && self.member_coll_elem_width(expr) == Some(0) {
+                    // Keep opaque and specialization-dependent values out of integral sizing.
+                    self.bail("unresolved_collection_element_width");
+                    return None;
+                }
                 // A register-bound formal shadows every other reading of
                 // the name (see `compile_formal_member_elem`).
                 if let Some(r) = self.compile_formal_member_elem(whole) {
@@ -1391,6 +1624,17 @@ impl<'a> BytecodeCompiler<'a> {
                 if matches!(&expr.kind, ExprKind::Index { .. }) && chain_has_call_base(expr) {
                     self.bail("call_member_index_chain");
                     return None;
+                }
+                if let Some(k) = self.own_package_var(expr, true) {
+                    let idx = self.compile_expr(index, 0)?;
+                    let d = self.alloc_reg();
+                    self.emit(Insn::LoadCollElem(LoadCollElemData::boxed(
+                        d,
+                        0,
+                        format!("\0pkg:{k}").into_boxed_str(),
+                        idx,
+                    )));
+                    return Some(d);
                 }
                 // A fixed matrix of associative arrays stores each row
                 // separately. The next select is a key, not a packed bit.
@@ -1691,7 +1935,7 @@ impl<'a> BytecodeCompiler<'a> {
                             let hi_reg = self.alloc_reg();
                             self.emit(Insn::Add(hi_reg, lo_reg, ewm1));
                             self.emit(Insn::Resize(hi_reg, 32));
-                            self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, src, hi_reg, lo_reg)));
+                            self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, src, hi_reg, lo_reg, ew)));
                             self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
                             return Some(dest);
                         }
@@ -1751,7 +1995,14 @@ impl<'a> BytecodeCompiler<'a> {
                         let dest = self.alloc_reg();
                         // §7.5 / §7.10: a dynamic array or queue reads its
                         // live collection (see `Insn::LoadDynElem`).
-                        if self.is_dynamic_collection(&name) {
+                        // §8.9: a static fixed array's cells live in named storage
+                        // and are watched through the class proxy.
+                        let static_fixed = name.split_once("::").is_some_and(|(class, prop)| {
+                            self.classes.and_then(|m| m.get(class)).is_some_and(|cd| {
+                                cd.static_fixed_arrays.iter().any(|(n, ..)| n == prop)
+                            })
+                        }) && self.arrays.contains_key(&name);
+                        if self.is_dynamic_collection(&name) || static_fixed {
                             let cells = self
                                 .array_first_id
                                 .and_then(|m| m.get(name.as_str()).copied());
@@ -1768,7 +2019,8 @@ impl<'a> BytecodeCompiler<'a> {
                             )));
                             return Some(dest);
                         }
-                        let (array, idx_reg) = self.array_operand_index(name, idx_reg)?;
+                        let (array, idx_reg) =
+                            self.array_operand_index(name, Some(index), idx_reg)?;
                         self.emit(Insn::LoadArrayElem(LoadArrayElemData::boxed(dest, array, idx_reg)));
                         return Some(dest);
                     }
@@ -1969,6 +2221,28 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                     }
                 }
+                // §7.2.1, §7.4.1: an index into a member with more than one
+                // packed dimension (`a.R[1].m[k]` on `logic [2:1][0:3] m`)
+                // selects an element of the next dimension, at the labels the
+                // member is declared with.
+                // §13.4: a chain rooted in a formal or local of unknown type
+                // cannot be placed.
+                if self.member_chain_local_unplaced(expr) {
+                    self.bail("member_chain_local_type");
+                    return None;
+                }
+                // §7.4.1: an index into a member that is a packed array of
+                // structures selects a whole element at its label.
+                if let Some(dims) = self.member_chain_struct_elem_dims(expr) {
+                    return self.compile_member_elem_select(whole, ctx_width, expr, index, &dims);
+                }
+                if self.member_range_unresolved(expr) {
+                    self.bail("member_range_unknown");
+                    return None;
+                }
+                if let Some(dims) = self.member_chain_dims(expr).filter(|d| d.len() > 1) {
+                    return self.compile_member_elem_select(whole, ctx_width, expr, index, &dims);
+                }
                 // §7.4.1: a base whose labels need mapping compiles only when
                 // that map is known here; the rest keep the AST path, which
                 // applies the mapping itself.
@@ -2092,6 +2366,20 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("range_sel_base_maps");
                         return None;
                     }
+                    // §7.4.3: a part-select of a member with more than one
+                    // packed dimension selects elements.
+                    if self.member_chain_local_unplaced(expr) {
+                        self.bail("member_chain_local_type");
+                        return None;
+                    }
+                    if self.member_range_unresolved(expr) {
+                        self.bail("member_range_unknown");
+                        return None;
+                    }
+                    if self.member_chain_dims(expr).is_some_and(|d| d.len() > 1) {
+                        self.bail("range_sel_member_elements");
+                        return None;
+                    }
                     // §7.4.1, §11.6.1: on an element of an unpacked array of
                     // `[0:N]` vectors the bounds are taken at their own width
                     // and sign; bounds that do not fold keep the interpreter.
@@ -2185,7 +2473,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 rr,
                                 Box::new(Value::from_u64(phys_r as u32 as u64, 32)),
                             ));
-                            self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, base, lr, rr)));
+                            self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, base, lr, rr, 0)));
                             return Some(dest);
                         }
                         self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(
@@ -2211,8 +2499,11 @@ impl<'a> BytecodeCompiler<'a> {
                         if self.packed_elem_width_of(h).is_some_and(|w| w > 1))
                         || matches!(&expr.kind, ExprKind::Index { .. }
                             if self.part_select_elem(expr).is_some());
-                    let plain =
-                        !elems && matches!(&expr.kind, ExprKind::Ident(_) | ExprKind::Index { .. });
+                    let plain = !elems
+                        && matches!(
+                            &expr.kind,
+                            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::MemberAccess(_)
+                        );
                     let dim = self.sel_base_dim(expr).filter(|_| plain);
                     let interpreted = if elems {
                         Some("range_sel_dyn_elements")
@@ -2244,12 +2535,24 @@ impl<'a> BytecodeCompiler<'a> {
                         (l, r) = (pl, pr);
                     }
                     let dest = self.alloc_reg();
-                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, base, l, r)));
+                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, base, l, r, 0)));
                     Some(dest)
                 }
                 RangeKind::IndexedUp | RangeKind::IndexedDown => {
                     if self.sel_base_needs_ast(expr) && self.sel_base_dim(expr).is_none() {
                         self.bail("range_sel_base_maps");
+                        return None;
+                    }
+                    if self.member_chain_local_unplaced(expr) {
+                        self.bail("member_chain_local_type");
+                        return None;
+                    }
+                    if self.member_range_unresolved(expr) {
+                        self.bail("member_range_unknown");
+                        return None;
+                    }
+                    if self.member_chain_dims(expr).is_some_and(|d| d.len() > 1) {
+                        self.bail("range_sel_member_elements");
                         return None;
                     }
                     // §7.4.1, §11.6.1: on an element of an unpacked array of
@@ -2326,6 +2629,8 @@ impl<'a> BytecodeCompiler<'a> {
                             // An index has already selected an element; what
                             // remains is a vector of bits or of elements.
                             ExprKind::Index { .. } => true,
+                            // §7.2.1: a member of known range is a vector of bits.
+                            ExprKind::MemberAccess(_) => self.sel_base_dim(expr).is_some(),
                             _ => false,
                         };
                         if (plain || elem.is_some()) && r >= 0 {
@@ -2502,6 +2807,57 @@ impl<'a> BytecodeCompiler<'a> {
             // `{<<8{x}}` ran ~32% slower than the same swap written out by
             // hand).
             ExprKind::StreamOp(bx_stream_op) => {let (left_to_right, slice_size, exprs) = (&bx_stream_op.left_to_right, &bx_stream_op.slice_size, &bx_stream_op.exprs);
+                // §11.4.14.4: capture a variable start once. A fixed count
+                // permits a bounded series of ordinary element loads.
+                if !*left_to_right
+                    && !self.method_mode
+                    && exprs.len() == 1
+                    && let ExprKind::RangeSelect(sel) = &exprs[0].kind
+                    && matches!(sel.kind, RangeKind::IndexedUp | RangeKind::IndexedDown)
+                    && let ExprKind::Ident(h) = &sel.expr.kind
+                    && let Some(name) = self.lookup_array_name(h)
+                    && let Some(count @ 1..=32) = self.eval_const_bound(&sel.right)
+                    && let Some((id, _, _)) = self
+                        .array_first_id
+                        .and_then(|m| m.get(name.as_str()))
+                        .copied()
+                    && self.array_elem_two_state(&name, id)
+                    && let Some(dims) = self.unpacked_decl_dims.and_then(|m| m.get(name.as_str()))
+                    && dims.len() == 1
+                    && !Self::expr_has_write(&sel.left)
+                {
+                    let desc = dims[0].0 > dims[0].1;
+                    let start = self.compile_expr(&sel.left, 0)?;
+                    let wide = self.alloc_reg();
+                    self.emit(Insn::MoveResize(wide, start, 64));
+                    let mut parts = Vec::new();
+                    for i in 0..count {
+                        let offset = if sel.kind == RangeKind::IndexedUp {
+                            i
+                        } else {
+                            i - count + 1
+                        };
+                        let delta = self.alloc_reg();
+                        self.emit(Insn::LoadConst(
+                            delta,
+                            Box::new(Value::from_u64(offset as u64, 64)),
+                        ));
+                        let idx = self.alloc_reg();
+                        self.emit(Insn::Add(idx, wide, delta));
+                        let (array, index) = self.array_operand_index(name.clone(), None, idx)?;
+                        let part = self.alloc_reg();
+                        self.emit(Insn::LoadArrayElem(LoadArrayElemData::boxed(
+                            part, array, index,
+                        )));
+                        parts.push(part);
+                    }
+                    if desc {
+                        parts.reverse();
+                    }
+                    let dst = self.alloc_reg();
+                    self.emit(Insn::Concat(dst, Box::new(parts)));
+                    return Some(dst);
+                }
                 // Widths must be known to place the slices; a part whose width
                 // the compiler cannot size keeps the AST path.
                 // The LRM self-determined width, cross-checked against
@@ -2542,6 +2898,16 @@ impl<'a> BytecodeCompiler<'a> {
                             if h.path.len() == 1
                                 && h.path[0].selects.is_empty()
                                 && self.stream_name_sized_at_run_time(&h.path[0].name.name) =>
+                        {
+                            0
+                        }
+                        // §11.4.14.1: an unpacked struct streams its member
+                        // leaves; its container signal holds no data.
+                        ExprKind::Ident(h)
+                            if h.path.iter().all(|s| s.selects.is_empty())
+                                && self.unpacked_structs.is_some_and(|m| {
+                                    self.lookup_signal_id(h).is_some_and(|id| m.contains_key(&id))
+                                }) =>
                         {
                             0
                         }
@@ -2594,8 +2960,44 @@ impl<'a> BytecodeCompiler<'a> {
                     return Some(src);
                 }
                 // `{<<N{…}}`: N must be a constant to know the chunking.
+                // §11.4.14: N may instead be a simple_type, sized by
+                // the type's bit width — and a member/qualified name
+                // (`obj.N`, `p::N`) may be a value that shares its
+                // leaf with a typedef, which the constant folder
+                // would size as that typedef. Only a plain constant
+                // expression folds here; every other spelling keeps
+                // the AST path, which resolves type vs value.
+                fn slice_foldable(e: &Expression) -> bool {
+                    match &e.kind {
+                        ExprKind::Number(_) => true,
+                        ExprKind::Ident(h) => {
+                            h.root.is_none()
+                                && h.path.len() == 1
+                                && h.path[0].selects.is_empty()
+                        }
+                        ExprKind::Paren(inner) => slice_foldable(inner),
+                        ExprKind::Unary { operand, .. } => slice_foldable(operand),
+                        ExprKind::Binary { left, right, .. } => {
+                            slice_foldable(left) && slice_foldable(right)
+                        }
+                        ExprKind::Conditional {
+                            condition,
+                            then_expr,
+                            else_expr,
+                        } => {
+                            slice_foldable(condition)
+                                && slice_foldable(then_expr)
+                                && slice_foldable(else_expr)
+                        }
+                        _ => false,
+                    }
+                }
                 let slice = match slice_size {
                     None => 1u32,
+                    Some(e) if !slice_foldable(e) => {
+                        self.bail("Stream_slice_nonconst");
+                        return None;
+                    }
                     Some(e) => match self.fold_select_i64(e) {
                         Some(n) if n > 0 && n <= i64::from(u32::MAX) => n as u32,
                         _ => {
@@ -2626,7 +3028,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Box::new(Value::from_u64(lo as u64, 32)),
                     ));
                     let d = me.alloc_reg();
-                    me.emit(Insn::RangeSelect(RangeSelectData::boxed(d, src, hr, lr)));
+                    me.emit(Insn::RangeSelect(RangeSelectData::boxed(d, src, hr, lr, slice)));
                     d
                 };
                 for k in 0..full {
@@ -2683,6 +3085,11 @@ impl<'a> BytecodeCompiler<'a> {
                 // native filler covers exactly — parsed once here, filled
                 // from register Values at exec. Anything else (non-literal
                 // fmt, %t/%p/%m/…, arg-count mismatch) keeps the AST path.
+                "$urandom" if self.method_mode && args.is_empty() => {
+                    let dest = self.alloc_reg();
+                    self.emit(Insn::Urandom(dest));
+                    Some(dest)
+                }
                 "$sformatf" | "$psprintf" => {
                     let mut native: Option<(Vec<FmtSeg>, Vec<RegId>)> = None;
                     if let Some(ExprKind::StringLiteral(fmt)) = args.first().map(|a| &a.kind) {
@@ -2829,54 +3236,8 @@ impl<'a> BytecodeCompiler<'a> {
                     None
                 }
                 "$bits" => {
-                    let w: Option<u32> = args.first().and_then(|a| {
-                        // §20.6.2, §23.6: a hierarchical name is sized by the
-                        // declaration it names, as a local name is.
-                        if let Some(nm) = self.hier_query_name(a) {
-                            return self.declared_bits(&nm);
-                        }
-                        match &a.kind {
-                            ExprKind::Ident(h)
-                                if h.root.is_none()
-                                    && h.path.len() == 1
-                                    && h.path[0].selects.is_empty() =>
-                            {
-                                let nm = &h.path[0].name.name;
-                                // §8.5, §20.6.2: in a method a bare name of the
-                                // class's own members is that property, not a
-                                // design variable of the same name; its size is
-                                // read at run time.
-                                if self.method_mode
-                                    && (self.bare_member_names.contains(nm.as_str())
-                                        || self.class_shadow_names.contains(nm.as_str()))
-                                {
-                                    return None;
-                                }
-                                // §20.6.2: an associative array or a collection
-                                // of collections (or a property a method names
-                                // like one) is sized by its current contents at
-                                // run time.
-                                if self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
-                                    || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
-                                {
-                                    return None;
-                                }
-                                self.cast_widths
-                                    .and_then(|m| m.get(nm).map(|&(w, _)| w))
-                                    .or_else(|| {
-                                        // §20.6.2, §11.4.14.1: a class handle is
-                                        // sized by its object at run time, not
-                                        // by the handle's storage.
-                                        if self.decl_names_class(nm) {
-                                            return None;
-                                        }
-                                        self.lookup_signal_id(h).map(|id| self.signal_widths[id])
-                                    })
-                            }
-                            _ => None,
-                        }
-                    });
-                    if let Some(w) = w.filter(|&w| w > 0) {
+                    let w = args.first().and_then(|a| self.static_bits(a));
+                    if let Some(w) = w {
                         // §20.6.2: `$bits` returns an `integer` — signed,
                         // so `$bits(a) - 200` is negative, not 2**32 - 72.
                         let mut c = Value::from_u64(w as u64, 32);
@@ -2885,6 +3246,17 @@ impl<'a> BytecodeCompiler<'a> {
                         self.emit(Insn::LoadConst(r, Box::new(c)));
                         Some(r)
                     } else {
+                        // §20.6.2: the current size of a class handle or collection.
+                        if !self.method_mode && self.inlining_stack.is_empty()
+                            && let [arg] = args.as_slice()
+                            && let ExprKind::Ident(h) = &arg.kind
+                            && h.path.len() == 1 && h.path[0].selects.is_empty()
+                            && !self.local_var_regs.contains_key(&h.path[0].name.name)
+                        {
+                            let dest = self.alloc_reg();
+                            self.emit(Insn::DynamicBits(dest, Arc::new(expr.clone())));
+                            return Some(dest);
+                        }
                         if let Some(r) = self.emit_expr_fallback(expr, ctx_width, "SystemCall_bits")
                         {
                             return Some(r);
@@ -3165,11 +3537,12 @@ impl<'a> BytecodeCompiler<'a> {
                     self.emit(Insn::TimeRead(r, kind));
                     Some(r)
                 }
-                // §20.8.2: a real math function with its full operand
-                // list; each operand compiles self-determined, as the
-                // interpreter evaluates it, and is read as a real at run
-                // time (`Value::to_f64`). Any other arity stays on the
-                // interpreter.
+                // §20.8.2, §20.5: a real math function or real conversion
+                // (`$rtoi`, `$itor`, `$realtobits`, ...) with its full
+                // operand list; each operand compiles self-determined, as the
+                // interpreter evaluates it, and is read at run time as the
+                // interpreter's arm reads it (`RealMathOp`). Any other arity
+                // stays on the interpreter.
                 n if RealMathOp::from_name(n).is_some_and(|(_, k)| k == args.len())
                     && let Some(r) = self.compile_real_math(n, args) =>
                 {
@@ -3193,6 +3566,44 @@ impl<'a> BytecodeCompiler<'a> {
                         let dest = self.alloc_reg();
                         self.emit(Insn::LoadConst(dest, Box::new(v)));
                         return Some(dest);
+                    }
+                    if let Some(k) = self.own_package_var(expr, false) {
+                        let id = self.lookup_signal_id_by_name(&k)?;
+                        let dest = self.alloc_reg();
+                        self.emit(Insn::LoadSignal(dest, as_sig_id(id)));
+                        return Some(dest);
+                    }
+                    if self.method_mode
+                        && self.inlining_stack.is_empty()
+                        && let ExprKind::Ident(h) = &base.kind
+                        && h.root.is_none()
+                        && h.path.len() == 1
+                        && h.path[0].selects.is_empty()
+                    {
+                        let scope = &h.path[0].name.name;
+                        if self.method_class.as_ref() == Some(scope)
+                            && self.static_member_names.contains(&member.name)
+                        {
+                            let d = self.alloc_reg();
+                            self.emit(Insn::LoadClassStatic(
+                                d,
+                                Box::new(NamePair(
+                                    scope.as_str().into(),
+                                    member.name.as_str().into(),
+                                )),
+                            ));
+                            return Some(d);
+                        }
+                        if let Some(key) = self.method_admission.as_ref().and_then(|facts| {
+                            facts
+                                .package_cells
+                                .get(&format!("{scope}::{}", member.name))
+                        }) && let Some(id) = self.signal_name_to_id.get(key.as_str()).copied()
+                        {
+                            let d = self.alloc_reg();
+                            self.emit(Insn::LoadSignal(d, as_sig_id(id)));
+                            return Some(d);
+                        }
                     }
                     self.bail("scoped_member_read");
                     return None;
@@ -3307,6 +3718,19 @@ impl<'a> BytecodeCompiler<'a> {
                 let member_start = self.insns.len();
                 let member_reg = self.next_reg;
                 if let Some(dest) = self.compile_indexed_packed_member(base, &member.name) {
+                    // §7.2.1: the member keeps its declared type's sign, the
+                    // one the sign lookup gives. A select with run-time
+                    // bounds leaves its width unknown to the JIT, which then
+                    // cannot sign-extend it; a resize to the member's width
+                    // gives the JIT that width.
+                    if self.packed_member_read_signed(expr) == Some(true) {
+                        if matches!(self.insns.last(), Some(Insn::RangeSelect(s)) if s.dest == dest)
+                            && let Some(w) = self.member_chain_width(expr)
+                        {
+                            self.emit(Insn::Resize(dest, w));
+                        }
+                        self.emit(Insn::SetSigned(dest));
+                    }
                     return Some(dest);
                 }
                 self.truncate_insns(member_start);
@@ -3345,11 +3769,15 @@ impl<'a> BytecodeCompiler<'a> {
                     let (off, width) = (f.offset, f.width);
                     let dest = self.alloc_reg();
                     self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, root, off + width - 1, off)));
-                    // §7.2.1: the member keeps its declared type's sign.
+                    // §7.2.1: the member keeps its declared type's sign, also
+                    // through an element select of a member (`a.R[k].sd`,
+                    // whose element is keyed `a.R`), as the sign lookup
+                    // (`packed_member_read_signed`) gives it.
                     let var = Self::hier_raw_name(&hier);
                     if self
                         .packed_member_signed(&key, &member.name)
                         .or_else(|| self.packed_member_signed(&var, &member.name))
+                        .or_else(|| self.member_chain_signed(expr))
                         == Some(true)
                     {
                         self.emit(Insn::SetSigned(dest));
@@ -3403,6 +3831,13 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     return Some(dest);
                 }
+                let start = self.insns.len();
+                let reg = self.next_reg;
+                if let Some(r) = self.compile_indexed_leaf(expr) {
+                    return Some(r);
+                }
+                self.truncate_insns(start);
+                self.next_reg = reg;
                 if let Some(r) = self.emit_expr_fallback(expr, ctx_width, "Expr_MemberAccess") {
                     return Some(r);
                 }
@@ -3496,6 +3931,21 @@ impl<'a> BytecodeCompiler<'a> {
                             }
                         }
                     }
+                }
+                if !ok
+                    && self.method_mode
+                    && let [item] = ranges.as_slice()
+                    && matches!(item.kind, ExprKind::Binary { .. })
+                    && !Self::expr_has_effect(item)
+                    && !self.expr_is_string_static(item)
+                    && !self.expr_is_string_static(e)
+                {
+                    let w = self.lrm_self_width(item).max(self.lrm_self_width(e));
+                    let a = self.compile_expr(e, w)?;
+                    let b = self.compile_expr(item, w)?;
+                    let r = self.alloc_reg();
+                    self.emit(Insn::InsideEq(r, a, b));
+                    return Some(r);
                 }
                 if !ok || members.is_empty() {
                     if let Some(r) = self.emit_expr_fallback(expr, ctx_width, "Expr_Inside") {
@@ -3830,7 +4280,17 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                    for a in args {
+                    let frame_args = self.call_frame_args(args);
+                    for (ai, a) in args.iter().enumerate() {
+                        // A frame actual's slot is ignored by the call; it
+                        // takes the formal's (placeholder) register.
+                        if let Some(fa) = &frame_args
+                            && let Some((_, n)) = fa.iter().find(|f| f.0 as usize == ai)
+                            && let Some(&(r, _)) = self.local_var_regs.get(n.as_ref())
+                        {
+                            arg_values.push(r);
+                            continue;
+                        }
                         match self.compile_expr(a, 0) {
                             Some(r) => arg_values.push(r),
                             None => {
@@ -3889,16 +4349,19 @@ impl<'a> BytecodeCompiler<'a> {
                             // handle still dispatches through the object (its
                             // runtime class carries the specialization); a
                             // NULL one falls back to the baked declared class.
-                            self.emit(Insn::CallScopedMethod(CallScopedMethodData::boxed(
-                                dest,
-                                handle_reg,
-                                Box::new(NamePair(
-                                    target.clone().into_boxed_str(),
-                                    member.name.clone().into_boxed_str(),
-                                )),
-                                arg_start,
-                                n,
-                            )));
+                            self.emit(Insn::CallScopedMethod(
+                                CallScopedMethodData::boxed(
+                                    dest,
+                                    handle_reg,
+                                    Box::new(NamePair(
+                                        target.clone().into_boxed_str(),
+                                        member.name.clone().into_boxed_str(),
+                                    )),
+                                    arg_start,
+                                    n,
+                                )
+                                .with_frame_args(frame_args.clone()),
+                            ));
                             let wb_target = rc_decl.as_deref().unwrap_or(target.as_str());
                             self.emit_arg_slot_writeback(
                                 args,
@@ -3906,16 +4369,19 @@ impl<'a> BytecodeCompiler<'a> {
                                 Some((wb_target, member.name.as_str())),
                             )?;
                         } else if let Some(target) = static_target {
-                            self.emit(Insn::CallScopedMethod(CallScopedMethodData::boxed(
-                                dest,
-                                handle_reg,
-                                Box::new(NamePair(
-                                    target.clone().into_boxed_str(),
-                                    member.name.clone().into_boxed_str(),
-                                )),
-                                arg_start,
-                                n,
-                            )));
+                            self.emit(Insn::CallScopedMethod(
+                                CallScopedMethodData::boxed(
+                                    dest,
+                                    handle_reg,
+                                    Box::new(NamePair(
+                                        target.clone().into_boxed_str(),
+                                        member.name.clone().into_boxed_str(),
+                                    )),
+                                    arg_start,
+                                    n,
+                                )
+                                .with_frame_args(frame_args.clone()),
+                            ));
                             self.emit_arg_slot_writeback(
                                 args,
                                 arg_start,
@@ -3925,18 +4391,21 @@ impl<'a> BytecodeCompiler<'a> {
                             let static_class = rc_decl.as_deref().map(|rc| {
                                 rc.split('#').next().unwrap_or(rc).to_owned().into_boxed_str()
                             });
-                            self.emit(Insn::CallMethod(CallMethodData::boxed(
-                                dest,
-                                handle_reg,
-                                Box::new(super::instructions::MethodCallTarget {
-                                    method: member.name.clone().into_boxed_str(),
-                                    static_class,
-                                    vslot_plus1: std::cell::Cell::new(0),
-                                    static_const_defaults: std::cell::RefCell::new(None),
-                                }),
-                                arg_start,
-                                n,
-                            )));
+                            self.emit(Insn::CallMethod(
+                                CallMethodData::boxed(
+                                    dest,
+                                    handle_reg,
+                                    Box::new(super::instructions::MethodCallTarget {
+                                        method: member.name.clone().into_boxed_str(),
+                                        static_class,
+                                        vslot_plus1: std::cell::Cell::new(0),
+                                        static_const_defaults: std::cell::RefCell::new(None),
+                                    }),
+                                    arg_start,
+                                    n,
+                                )
+                                .with_frame_args(frame_args.clone()),
+                            ));
                             self.emit_arg_slot_writeback(
                                 args,
                                 arg_start,
@@ -3974,9 +4443,13 @@ impl<'a> BytecodeCompiler<'a> {
                     && let ExprKind::Ident(h) = &func.kind
                     && h.path.len() == 1
                     && h.path[0].selects.is_empty()
-                    && self
+                    && (self
                         .class_method_names
                         .contains(h.path[0].name.name.as_str())
+                        || (h.path[0].name.name == "randomize"
+                            && args.is_empty()
+                            && self.method_this_reg.is_some()
+                            && self.inlining_stack.is_empty()))
                 {
                     let this_reg = if let Some(tr) = self.method_this_reg {
                         tr
@@ -4051,7 +4524,16 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
+                    let frame_args = self.call_frame_args(args);
                     for (ai, a) in args.iter().enumerate() {
+                        // A frame actual: see the receiver form above.
+                        if let Some(fa) = &frame_args
+                            && let Some((_, n)) = fa.iter().find(|f| f.0 as usize == ai)
+                            && let Some(&(r, _)) = self.local_var_regs.get(n.as_ref())
+                        {
+                            arg_values.push(r);
+                            continue;
+                        }
                         let ctx = callee_widths
                             .as_ref()
                             .and_then(|w| w.get(ai).copied())
@@ -4090,16 +4572,19 @@ impl<'a> BytecodeCompiler<'a> {
                             .get(h.path[0].name.name.as_str())
                             .cloned()
                         {
-                            self.emit(Insn::CallScopedMethod(CallScopedMethodData::boxed(
-                                dest,
-                                this_reg,
-                                Box::new(NamePair(
-                                    target.clone().into_boxed_str(),
-                                    h.path[0].name.name.clone().into_boxed_str(),
-                                )),
-                                arg_start,
-                                n,
-                            )));
+                            self.emit(Insn::CallScopedMethod(
+                                CallScopedMethodData::boxed(
+                                    dest,
+                                    this_reg,
+                                    Box::new(NamePair(
+                                        target.clone().into_boxed_str(),
+                                        h.path[0].name.name.clone().into_boxed_str(),
+                                    )),
+                                    arg_start,
+                                    n,
+                                )
+                                .with_frame_args(frame_args.clone()),
+                            ));
                             self.emit_arg_slot_writeback(
                                 args,
                                 arg_start,
@@ -4108,20 +4593,23 @@ impl<'a> BytecodeCompiler<'a> {
                             return Some(dest);
                         }
                         let this_cls = self.method_class.clone();
-                        self.emit(Insn::CallMethod(CallMethodData::boxed(
-                            dest,
-                            this_reg,
-                            Box::new(super::instructions::MethodCallTarget {
-                                method: h.path[0].name.name.clone().into_boxed_str(),
-                                static_class: this_cls.as_deref().map(|c| {
-                                    c.split('#').next().unwrap_or(c).to_owned().into_boxed_str()
+                        self.emit(Insn::CallMethod(
+                            CallMethodData::boxed(
+                                dest,
+                                this_reg,
+                                Box::new(super::instructions::MethodCallTarget {
+                                    method: h.path[0].name.name.clone().into_boxed_str(),
+                                    static_class: this_cls.as_deref().map(|c| {
+                                        c.split('#').next().unwrap_or(c).to_owned().into_boxed_str()
+                                    }),
+                                    vslot_plus1: std::cell::Cell::new(0),
+                                    static_const_defaults: std::cell::RefCell::new(None),
                                 }),
-                                vslot_plus1: std::cell::Cell::new(0),
-                                static_const_defaults: std::cell::RefCell::new(None),
-                            }),
-                            arg_start,
-                            n,
-                        )));
+                                arg_start,
+                                n,
+                            )
+                            .with_frame_args(frame_args),
+                        ));
                         self.emit_arg_slot_writeback(
                             args,
                             arg_start,
@@ -4151,10 +4639,17 @@ impl<'a> BytecodeCompiler<'a> {
                     && let Some(name) = self.scoped_callee_name(h.path[0].name.name.clone())
                     && let Some(fd) = self.functions.and_then(|f| f.get(name.as_str()))
                     && fd.ports.len() == args.len()
-                    && fd
-                        .ports
-                        .iter()
-                        .all(|p| matches!(p.direction, crate::ast::types::PortDirection::Input))
+                    && fd.ports.iter().zip(args).all(|(p, a)| {
+                        use crate::ast::types::{PortDirection, UnpackedDimension};
+                        matches!(p.direction, PortDirection::Input)
+                            || (matches!(p.direction, PortDirection::Ref)
+                                && matches!(
+                                    p.dimensions.as_slice(),
+                                    [UnpackedDimension::Queue { max_size: None, .. }]
+                                )
+                                && self.decl_is_string(&p.data_type, None)
+                                && self.local_string_coll(a))
+                    })
                     && !args
                         .iter()
                         .any(|a| matches!(a.kind, ExprKind::NamedArg(_)))
@@ -4167,7 +4662,19 @@ impl<'a> BytecodeCompiler<'a> {
                     // width (the inline path binds the same way); unpacked
                     // formals keep the self-determined compile.
                     let fn_scope = name.rsplit_once('.').map(|(s, _)| s.to_string());
+                    let mut ref_locals = Vec::new();
                     for (ai, a) in args.iter().enumerate() {
+                        if matches!(
+                            fd.ports[ai].direction,
+                            crate::ast::types::PortDirection::Ref
+                        ) && let ExprKind::Ident(h) = &a.kind
+                        {
+                            ref_locals.push((ai, h.path[0].name.name.clone()));
+                            let slot = self.alloc_reg();
+                            self.emit(Insn::LoadConst(slot, Box::new(Value::zero(1))));
+                            arg_values.push(slot);
+                            continue;
+                        }
                         let port_dt = Self::port_effective_type(&fd.ports, ai);
                         let port_is_str = fd.ports[ai].dimensions.is_empty()
                             && self.decl_is_string(port_dt, fn_scope.as_deref());
@@ -4213,12 +4720,14 @@ impl<'a> BytecodeCompiler<'a> {
                                 self.emit(Insn::Move(slot, v));
                             }
                         }
-                        self.emit(Insn::CallFreeFunction(CallFreeFunctionData::boxed(
+                        let mut call = CallFreeFunctionData::boxed(
                             dest,
                             Box::new(Name(name.into_boxed_str())),
                             arg_start,
                             n,
-                        )));
+                        );
+                        call.ref_locals = ref_locals;
+                        self.emit(Insn::CallFreeFunction(call));
                         return Some(dest);
                     }
                     self.truncate_insns(call_start);
@@ -4366,6 +4875,17 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 self.truncate_insns(start);
                 self.next_reg = first_reg;
+                if !self.method_mode
+                    && !self.comb_block
+                    && self.allow_ast_fallback
+                    && self.inlining_stack.is_empty()
+                {
+                    if let Some(reg) = self.process_object_call(func, args) {
+                        return Some(reg);
+                    }
+                    self.truncate_insns(start);
+                    self.next_reg = first_reg;
+                }
                 self.emit_expr_fallback(expr, ctx_width, "Expr_Call_impure")
             }
             // `$` inside a collection select resolves to `dollar_reg`; outside a select it bails (§7.10).
@@ -4529,6 +5049,10 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         if let Some(bank) = self.local_array_regs.get(nm) {
+            // A two-dimensional bank's queries stay on the interpreter.
+            if bank.cols.is_some() {
+                return None;
+            }
             if name == "$unpacked_dimensions" {
                 return Some(signed_i64_32(1));
             }
@@ -4602,14 +5126,8 @@ impl<'a> BytecodeCompiler<'a> {
     /// fixes it. A collection, string or class handle is sized at run time;
     /// so is an unpacked array without a recorded width (its own signal row
     /// is one element).
-    fn declared_bits(&self, nm: &str) -> Option<u32> {
-        if self.assoc_arrays.is_some_and(|a| a.contains_key(nm))
-            || self.coll_shapes.is_some_and(|c| c.contains_key(nm))
-            || self.dynamic_arrays.is_some_and(|d| d.contains(nm))
-            || self.queue_vars.is_some_and(|q| q.contains(nm))
-            || self.string_signals.is_some_and(|s| s.contains(nm))
-            || self.decl_names_class(nm)
-        {
+    pub(super) fn declared_bits(&self, nm: &str) -> Option<u32> {
+        if self.sized_at_run_time(nm) {
             return None;
         }
         if let Some(&(w, _)) = self.cast_widths.and_then(|m| m.get(nm)) {
@@ -4815,7 +5333,11 @@ impl<'a> BytecodeCompiler<'a> {
         let pq = match (nm.rsplit_once('.'), self.params) {
             (Some((scope, _)), Some(base)) => crate::compiler::elaborate::type_query_dims_of(
                 dt,
-                Some(&InstanceParams { scope, base }),
+                Some(&InstanceParams {
+                    scope,
+                    pkg: None,
+                    base,
+                }),
                 self.typedefs,
                 self.typedef_types,
             ),
@@ -4919,9 +5441,22 @@ impl<'a> BytecodeCompiler<'a> {
 /// §23.10, §27.5: parameters as a declaration in `scope` sees them. A name
 /// is the innermost enclosing scope's (`u.g.W`, then `u.W` for a declaration
 /// in the generate block `u.g`), then the design's bare one.
-struct InstanceParams<'a> {
+pub(super) struct InstanceParams<'a> {
     scope: &'a str,
+    /// §26.3: the package a typedef's body is in, whose parameters its
+    /// names see before the design's bare ones.
+    pkg: Option<&'a str>,
     base: &'a HashMap<String, Value>,
+}
+
+impl<'a> InstanceParams<'a> {
+    pub(super) fn new(
+        scope: &'a str,
+        pkg: Option<&'a str>,
+        base: &'a HashMap<String, Value>,
+    ) -> Self {
+        InstanceParams { scope, pkg, base }
+    }
 }
 
 impl InstanceParams<'_> {
@@ -4948,6 +5483,9 @@ impl InstanceParams<'_> {
 
 impl crate::compiler::elaborate::ParamLookup for InstanceParams<'_> {
     fn get(&self, key: &str) -> Option<&Value> {
+        if let Some(v) = self.pkg.and_then(|p| self.base.get(&format!("{p}::{key}"))) {
+            return Some(v);
+        }
         self.scopes()
             .find_map(|scope| self.base.get(&cat_dot(scope, key)))
             .or_else(|| self.base.get(key))
@@ -4971,5 +5509,90 @@ impl crate::compiler::elaborate::ParamLookup for InstanceParams<'_> {
             }
         }
         out
+    }
+}
+
+impl BytecodeCompiler<'_> {
+    // §8.20, §13.5: a direct instance function with integral input ports.
+    fn process_object_call(&mut self, func: &Expression, args: &[Expression]) -> Option<RegId> {
+        use crate::ast::{
+            decl::ClassMethodKind,
+            types::{DataType, PortDirection},
+        };
+        let (obj, name) = match &func.kind {
+            ExprKind::MemberAccess(m) if !m.scoped => {
+                let ExprKind::Ident(h) = &m.expr.kind else {
+                    return None;
+                };
+                if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+                    return None;
+                }
+                (&h.path[0].name.name, &m.member.name)
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none()
+                    && h.path.len() == 2
+                    && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                (&h.path[0].name.name, &h.path[1].name.name)
+            }
+            _ => return None,
+        };
+        if self.names_local(obj) || self.process_local_names.contains(obj) {
+            return None;
+        }
+        let id = self.lookup_signal_id_by_name(obj)?;
+        let DataType::TypeReference { name: ty, .. } = self.var_decl_types?.get(obj)? else {
+            return None;
+        };
+        let class = &ty.name.name;
+        let cd = self.classes?.get(class)?;
+        let method = cd.methods.get(name)?;
+        let ClassMethodKind::Function(f) = &method.kind else {
+            return None;
+        };
+        if !method.qualifiers.is_empty()
+            || cd.extends.is_some()
+            || !cd.param_order.is_empty()
+            || f.ports.len() != args.len()
+            || !matches!(
+                f.return_type,
+                DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
+            )
+            || f.ports.iter().any(|p| {
+                !matches!(p.direction, PortDirection::Input)
+                    || !p.dimensions.is_empty()
+                    || !matches!(
+                        p.data_type,
+                        DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }
+                    )
+            })
+        {
+            return None;
+        }
+        let handle = self.alloc_reg();
+        self.emit(Insn::LoadSignal(handle, as_sig_id(id)));
+        let arg_start = self.alloc_reg();
+        for _ in 1..args.len() {
+            self.alloc_reg();
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let r = self.compile_expr(arg, 0)?;
+            self.emit(Insn::Move(arg_start + i as RegId, r));
+        }
+        let dest = self.alloc_reg();
+        self.emit(Insn::CallMethod(CallMethodData::boxed(
+            dest,
+            handle,
+            Box::new(MethodCallTarget {
+                method: name.as_str().into(),
+                static_class: Some(class.as_str().into()),
+                vslot_plus1: std::cell::Cell::new(0),
+                static_const_defaults: std::cell::RefCell::new(None),
+            }),
+            arg_start,
+            args.len() as _,
+        )));
+        Some(dest)
     }
 }

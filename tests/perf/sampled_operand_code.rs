@@ -284,6 +284,79 @@ fn a_past_before_its_history_has_its_operands_sign() {
     assert!(counter(&on, "compiled=") >= 4, "{on}");
 }
 
+/// Selects whose index is worked out from a `$past` (§11.5.1, §16.9.3), with
+/// the counts of the ticks at which they are x. `s`, `u` and `k` are 0, 1 and 0
+/// at the first six ticks, past those the audit checks. Then `s` is
+/// 32'h4000_0000 at every other tick, where 4 times the first row of
+/// `r[$past(s) - b +: 2]` is 0 again in 32 bits; `u` is 0 at every third, where
+/// `$past(u) - c` is 32'hffff_ffff and names no bit of `o`; and `k` counts from
+/// 0 to 3, one more than the rows of `r`. The first two booleans stay with the
+/// interpreter. The other two compile: their index is two bits wide.
+const PAST_INDEX: &str = "`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  initial forever #5 clk = ~clk;
+  logic [2:0][3:0] r = 12'h5a3;
+  logic [3:-4] o = 8'h5a;
+  logic signed [31:0] s = 0;
+  logic [31:0] u = 1;
+  logic [1:0] k = 0;
+  logic b = 0, c = 1;
+  int n = 0;
+  int pc [4], fc [4];
+  always @(negedge clk) begin
+    n <= n + 1;
+    if (n >= 5) begin
+      s <= n % 2 != 0 ? 32'h4000_0000 : 1;
+      u <= n % 3 == 0 ? 0 : 2;
+      k <= n;
+    end
+  end
+  a0: assert property (@(posedge clk) $isunknown(r[$past(s) - b +: 2])) pc[0]++; else fc[0]++;
+  a1: assert property (@(posedge clk) $isunknown(o[$past(u) - c])) pc[1]++; else fc[1]++;
+  a2: assert property (@(posedge clk) $isunknown(r[$past(k)])) pc[2]++; else fc[2]++;
+  a3: assert property (@(posedge clk) $isunknown(o[$past(k, 2)])) pc[3]++; else fc[3]++;
+  initial #198 begin
+    for (int i = 0; i < 4; i++) $display(\"T %0d pass %0d fail %0d\", i, pc[i], fc[i]);
+    $finish;
+  end
+endmodule
+";
+
+/// Before its history `$past` is the variable's initial value, so `a3`, whose
+/// index names a bit of `o` at every tick, is never x.
+const PAST_INDEX_EXPECTED: [&str; 4] = [
+    "T 0 pass 7 fail 13",
+    "T 1 pass 4 fail 16",
+    "T 2 pass 3 fail 17",
+    "T 3 pass 0 fail 20",
+];
+
+/// The width and the sign of a `$past` count in what its index can reach.
+#[test]
+fn a_select_whose_past_index_can_wrap_stays_with_the_interpreter() {
+    let dir = design_dir("past_index", PAST_INDEX);
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), PAST_INDEX_EXPECTED, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(
+                refused_of(&text, "sva_leaf"),
+                [("index_range".to_string(), 2, 40)],
+                "{env:?}:\n{text}"
+            );
+        }
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&interpreted), PAST_INDEX_EXPECTED, "{interpreted}");
+}
+
 /// `lines` without `a0`'s.
 fn but_a0(lines: Vec<&str>) -> Vec<&str> {
     lines

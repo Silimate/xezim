@@ -10,6 +10,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* In a design with a clocking block, a concurrent assertion reads a member of
+  a packed structure that arrives through a port. It read the whole structure
+  (§23.3.3, §16.5.1, issue #691).
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the

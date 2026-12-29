@@ -1681,3 +1681,43 @@ endmodule
         ],
     );
 }
+
+/// §13.4.1: a method that returns an array of two dimensions, by `return` or
+/// through its own name, does so on every one of its calls.
+#[test]
+fn arrays_of_two_dimensions_from_repeated_calls() {
+    check(
+        r#"typedef int two_t [2][3];
+typedef string str_t [2][2];
+class P;
+  typedef int own_t [2:1][0:1];
+  int m [2][3] = '{'{1, 2, 3}, '{4, 5, 6}};
+  function two_t whole(); return m; endfunction
+  static function two_t fill(int k); fill[1][2] = k; endfunction
+  virtual function two_t next(two_t x); foreach (x[i, j]) next[i][j] = x[i][j] + 1; endfunction
+  static function str_t names(string s); names[0][1] = s; names[1][0] = {s, s}; endfunction
+  static function own_t own(int k); own_t x; foreach (x[i, j]) x[i][j] = 10 * i + j + k; return x; endfunction
+  function int sum(int k); two_t x; x = fill(k); x = next(x); return x[0][0] + x[1][2]; endfunction
+endclass
+class D extends P; virtual function two_t next(two_t x); next = x; next[0][0] += 2; endfunction endclass
+module top;
+  P p = new; D d = new; P v; two_t a, b, c, e; str_t s; P::own_t o; int wrong [7];
+  initial begin
+    v = d;
+    for (int i = 1; i <= 100; i++) begin
+      a = p.whole(); foreach (a[x, y]) wrong[0] += a[x][y] != 3 * x + y + 1;
+      b = P::fill(i); wrong[1] += b[1][2] != i || b[0][0] != 0;
+      c = p.next(a); foreach (c[x, y]) wrong[2] += c[x][y] != 3 * x + y + 2;
+      e = v.next(a); wrong[3] += e[0][0] != 3 || e[1][2] != 6;
+      s = P::names("ab"); wrong[4] += s[0][1] != "ab" || s[1][0] != "abab" || s[0][0] != "";
+      o = P::own(i); wrong[5] += o[2][1] != 21 + i || o[1][0] != 10 + i;
+      wrong[6] += p.sum(i) != i + 2;
+    end
+    $display("T|wrong %0d %0d %0d %0d %0d %0d %0d", wrong[0], wrong[1], wrong[2], wrong[3], wrong[4], wrong[5], wrong[6]);
+    $display("T|last %0d %0d %0d %0d %s %0d", a[1][2], b[1][2], c[1][2], e[0][0], s[1][0], o[2][1]);
+  end
+endmodule
+"#,
+        &["wrong 0 0 0 0 0 0 0", "last 6 100 7 3 abab 121"],
+    );
+}

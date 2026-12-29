@@ -565,6 +565,25 @@ impl Simulator {
             .then_some(TypeParamKind::Class)
     }
 
+    /// §6.18, §8.25: whether the type `dt` of a formal names an array with unpacked
+    /// dimensions: a typedef of one, or a type parameter that the running
+    /// specialization binds to one.
+    fn names_unpacked_array(&self, dt: &DataType) -> bool {
+        let has_dims = |dims: Vec<_>| !dims.is_empty();
+        if self.named_type_unpacked_dims(dt).is_some_and(has_dims) {
+            return true;
+        }
+        let DataType::TypeReference { name, .. } = dt else {
+            return false;
+        };
+        let bound = name.scopes.is_empty().then_some(&name.name.name);
+        let bound = bound.and_then(|name| self.resolve_type_param_binding(name));
+        let class = self.class_context_stack.last().and_then(|c| c.as_deref());
+        bound
+            .and_then(|t| Self::typedef_dims_via_tables(&self.module, class?, t.trim()))
+            .is_some_and(has_dims)
+    }
+
     /// §13.5.1, §13.5.2: does `body` use the formal `name` only as a bare,
     /// whole argument of subroutine calls (`f(t)`, `h.m(t)`), and declare
     /// nothing of that name? Such a formal never has to live in a register:
@@ -2995,11 +3014,9 @@ impl Simulator {
                 // An unpacked formal (`input bit [7:0] data[]`) is a whole
                 // array; its packed type alone passed the scalar gate below,
                 // so the register held no elements and `data[0]` read 0. So is
-                // a formal of a typedef of such an array (§6.18).
-                if !port.dimensions.is_empty()
-                    || (self.named_type_unpacked_dims(&port.data_type))
-                        .is_some_and(|dims| !dims.is_empty())
-                {
+                // a formal of a typedef of such an array (§6.18), also through a
+                // type parameter (§8.25).
+                if !port.dimensions.is_empty() || self.names_unpacked_array(&port.data_type) {
                     trace_decline("formal_unpacked");
                     self.compiled_method_skip.insert((cid, mid, spec_id));
                     return None;

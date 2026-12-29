@@ -175,21 +175,33 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   levels up has its own too: that of an `L #(L #(G #(6)))` and of an `extends L
   #(G #(A + 1))` had the default of `G`. `T h = new;` in a class that extends
   its `T` builds an object of the type it was given. A handle of the type of
-  the inner `L` reads and writes the properties of that one, but still those of
-  the outer one where a typedef or a type parameter names its type in a formal
-  of a method or in the elements of an array of a module, and where the
-  property is an array or a queue. A string in an argument of `extends` keeps
-  the name of a parameter in it (`G #("K N")`), and the base gets a real
-  default with a sign (`real R = -0.5`) also where a string parameter comes
-  first. A whole real (`3.0`) stays a real there: for a parameter without a
-  type, the base read the integer. A method of `G` called on a `G #(G #(P))`
-  through a handle of type `G #(P)` runs with the base of the object's class.
+  the inner `L` reads and writes the properties of that one, also a static
+  handle (`C::h`) and one whose type is a type parameter of its class (`T h;`),
+  but still those of the outer one where a typedef or a type parameter names
+  its type in a formal of a method or in the elements of an array of a module
+  or of a queue of another object (`b.q[0].m`), for a static handle named
+  through a specialization (`Box #(B)::h.m`), and where the property is an
+  array or a queue. A string in an argument of `extends` keeps the name of a
+  parameter in it (`G #("K N")`), and the base gets a real default with a sign
+  (`real R = -0.5`) also where a string parameter comes first. A whole real
+  (`3.0`) stays a real there: for a parameter without a type, the base read the
+  integer. An operation on a real parameter in a nested argument (`extends X
+  #(G #(V + 1))`) has its value there. A string with an escaped quote or
+  backslash (`G #("a\"b", K)`) still takes the arguments behind it away where a
+  parameter of the base has the name of one of the class. An integer default
+  computed from a real parameter (`class A #(real V = 3.0, int N = V * 2)
+  extends I #(V, N)`) still gives the base its own default, and an operation on
+  a real parameter gives an integer one of the base the wrong value (`extends I
+  #(V + 1)`). A method of `G` called on a `G #(G #(P))` through a handle of
+  type `G #(P)` runs with the base of the object's class. A formal `T x` of a
+  compiled method keeps its elements where `T` is bound to an array or a queue.
   `G #(C #(7))::J`, for a `J` that the base declares, and a static method of
   the base (`g.sf()`) that a module calls, are still those of the default type.
   `C::p` names the static of the class `C` also where a variable `C` is visible
-  (§5.7.2, §5.9, §6.19, §6.20.3, §6.20.4, §6.24.1, §20.6.2, §20.7, §23.9, §8.7,
-  §8.9, §8.10, §8.13, §8.14, §8.20, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2,
-  §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6). (Silimate/xezim#619)
+  (§5.7.2, §5.9, §6.18, §6.19, §6.20.3, §6.20.4, §6.24.1, §20.6.2, §20.7,
+  §23.9, §8.7, §8.9, §8.10, §8.13, §8.14, §8.20, §8.23, §8.25, §11.2.1,
+  §11.3.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4,
+  §35.5.6). (Silimate/xezim#619)
 * A blocking store to an element of a two-dimensional array of strings
   through an index that isn't constant (`s[i][j] = v`), in a process loop, a
   clocked block or an `always_comb`, keeps the string's own length (§6.16,

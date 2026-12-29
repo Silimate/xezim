@@ -74,6 +74,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   array (`typedef int row_t [3];`) keeps its elements in every call (§6.18,
   §13.5). They read zero once the method had been compiled, after some 30
   calls. (Silimate/xezim#665)
+* A method's local struct, struct formal or local array of structs hides a
+  class's queue, dynamic or associative array of the same name also when a
+  variable outside the class or another class's static has that name (§23.9).
+  Its members read 0 and lost their writes. (Silimate/xezim#665)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

@@ -21,7 +21,8 @@
 //! a packed value declared 2-state (`bit`, `int`) whose index can leave the
 //! range or have x bits (it is 0, and the compiler reads x), a part select, or
 //! a select from a range with negative labels, whose index can wrap below 0
-//! (`i - 1` of an unsigned `i`: it is x, and the compiler can read bits), or a
+//! (`i - 1` of an unsigned `i`: it is x, and the compiler can read bits), a
+//! part select of rows whose bit offset can wrap in 32 bits (the same), or a
 //! name that does not denote the same variable in the flat namespace as in
 //! the assertion's scope leaves the boolean to the interpreter
 //! (`[PROF] pure_refused` counts the booleans and

@@ -1241,22 +1241,34 @@ impl<'a> BytecodeCompiler<'a> {
     /// unsigned one of 2^31 or more (`i - 1` when an unsigned `i` is 0,
     /// §11.8.1), or one wider than 32 bits, can name a negative label or
     /// start a part select just below the range. A constant bound below 0
-    /// counts too: `r[2:-1]` of rows reads `r[2:0]` here.
+    /// counts too: `r[2:-1]` of rows reads `r[2:0]` here. So does an index of
+    /// rows whose bit offset, a 32-bit product here, can wrap:
+    /// `r[32'h4000_0000 +: 1]` of 4-bit rows reads `r[0]`.
     pub(crate) fn select_apart_out_of_range(
         &mut self,
         base: &Expression,
         index: &Expression,
         part: bool,
     ) -> bool {
-        let plain = match self.packed_index_bounds(index) {
-            Some((lo, hi)) => lo >= 0 && hi <= i64::from(i32::MAX),
+        let bounds = match self.packed_index_bounds(index) {
+            Some((lo, hi)) => (lo >= 0 && hi <= i64::from(i32::MAX)).then_some((lo, hi)),
             None => {
-                self.expr_signedness(index) == Some(true)
-                    && (1..=32).contains(&self.lrm_self_width(index))
+                let w = self.lrm_self_width(index);
+                (self.expr_signedness(index) == Some(true) && (1..=32).contains(&w))
+                    .then(|| (-(1 << (w - 1)), (1 << (w - 1)) - 1))
             }
         };
-        if plain || part {
-            return !plain;
+        if part {
+            let Some((lo, hi)) = bounds else {
+                return true;
+            };
+            return self.part_select_elem(base).is_some_and(|((l, r), row)| {
+                let slots = lo.abs().max(hi) + l.abs().max(r.abs()) + 1;
+                slots.saturating_mul(i64::from(row)) > i64::from(i32::MAX)
+            });
+        }
+        if bounds.is_some() {
+            return false;
         }
         let mut root = base;
         while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &root.kind {

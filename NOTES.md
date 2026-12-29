@@ -236,7 +236,7 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   name and worked out every width again at each evaluation: 400 assertions
   over members of packed structures, whose 800 booleans are evaluated 5,018
   times in ten clock cycles, took 68.6 million instructions over those
-  cycles and now take 33.0 million; the same assertions over plain names
+  cycles and now take 32.9 million; the same assertions over plain names
   cost about the same as before (28.9 million instructions interpreted, 29.3
   million compiled). A boolean stays with the interpreter when it reads a
   sequence's local variable (§16.10), calls a sampled-value function
@@ -249,17 +249,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   signed, which the interpreter extends by its sign and the compiler with
   zeros (`refused` counts it under `signed_literal`), or gives a fill literal
   its own width by a cast, `$signed`, `$unsigned` or a replication
-  (`bit'('1)`, `{1{'1}}`, §5.7.1; `fill_literal`), or selects bits or a
-  packed row of a 2-state variable (`bit`, `int`, ...) with an index that can
-  leave the range or have x bits, which reads 0 there (§11.5.1) and x in the
-  compiled program (`two_state_select`), or starts a part select, or selects
-  from a range with negative labels, with an index that can wrap below 0
-  (`i - 1` of an unsigned `i`), or selects rows with `+:` or `-:` and an index
-  whose bit offset can wrap in 32 bits (an `int`), which reads x and can read
-  bits in the compiled program (`index_range`); so does the copy a
-  property with a future sampled-value function makes at each tick. Its
-  first four evaluations also run the interpreter; a disagreement leaves the
-  boolean there, prints `[PURE-DIVERGE]` and counts in `audit_off`.
+  (`bit'('1)`, `{1{'1}}`, §5.7.1; `fill_literal`), or has a select with a
+  constant index out of the range (`index_range`), an index wider than 32 bits
+  (`index_width`), a variable whose declared range is not known
+  (`select_range`), or a declared width or sign the compiler does not find
+  (`select_width`, `select_sign`); so does the copy a property with a future
+  sampled-value function makes at each tick. At a tick where the index of a
+  select has x or z bits or is out of the range (§11.5.1), the interpreter
+  evaluates the boolean (`index_value`). The first four runs of a program also
+  run the interpreter; a disagreement leaves the boolean there, prints
+  `[PURE-DIVERGE]` and counts in `audit_off`.
   `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…
   refused=… evals_compiled=… evals_interpreted=… audit_off=…` and the
   booleans and evaluations left to the interpreter by reason;

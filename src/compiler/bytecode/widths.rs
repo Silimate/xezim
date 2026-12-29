@@ -388,7 +388,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// headroom (expr_max_width deliberately over-reports so temporaries
     /// never truncate; a shift/divide OPERAND must take the LRM width or the
     /// dropped carry returns: `(a<<4)>>2` at 8 bits read 0x8c for 0x0c).
-    pub(super) fn lrm_self_width(&mut self, e: &Expression) -> u32 {
+    pub(crate) fn lrm_self_width(&mut self, e: &Expression) -> u32 {
         if let Some((width, _)) = self.fixed_element(e) {
             return width;
         }
@@ -488,7 +488,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    pub(super) fn expr_signedness(&mut self, e: &Expression) -> Option<bool> {
+    pub(crate) fn expr_signedness(&mut self, e: &Expression) -> Option<bool> {
         super::elaborate::expression_signedness(e, self)
     }
 

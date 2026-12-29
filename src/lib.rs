@@ -81,6 +81,7 @@ pub fn record_source_details(
     elab: &mut xezim_core::elaborate::ElaboratedModule,
 ) {
     static_array_bounds::record_static_array_bounds(definitions, elab);
+    class_constant_names::restore_class_constant_names(elab);
     class_type_ranges::record_class_type_ranges(definitions, elab);
     genvar_args::record_genvar_args(definitions, elab);
 }
@@ -94,6 +95,7 @@ pub fn relax_flags() -> impl Iterator<Item = &'static sv_parser::RelaxFlag> {
 }
 
 pub mod benchw;
+pub mod class_constant_names;
 pub mod class_type_ranges;
 pub mod compiler;
 pub mod dpi_sources;

@@ -12,6 +12,11 @@
 //! keep. So does an argument with a hierarchical name, which can reach a
 //! block variable the loop holds in a register (§6.21, §23.6).
 //!
+//! Each process draws from a generator of its own (§18.14), and a forked
+//! process's generator is seeded from its parent's: a compiled loop leaves the
+//! generator in the state the interpreted loop leaves it in, whatever other
+//! processes draw in between.
+//!
 //! Every expected line holds in every mode and was the same before these
 //! loops compiled.
 use std::path::PathBuf;
@@ -111,15 +116,15 @@ endmodule
 "#;
 
 const CALLS_EXPECTED: [&str; 18] = [
-    "T two 2639059834",
-    "T one 2080927329",
-    "T swapped 3244849276",
-    "T none 2491603953",
-    "T empty 2840357380",
-    "T names 4006996319",
-    "T exprs 1425475357",
-    "T local 28718715",
-    "T xarg 33",
+    "T two 3030440257",
+    "T one 3716343248",
+    "T swapped 2448955949",
+    "T none 2665396702",
+    "T empty 3527867383",
+    "T names 663248515",
+    "T exprs 1657632030",
+    "T local 887565222",
+    "T xarg 31",
     "T seed 1636517634",
     "T nba 89 110 23",
     "T operand 1591230 tern 1489 m 0 0 sel 2854",
@@ -127,8 +132,8 @@ const CALLS_EXPECTED: [&str; 18] = [
     "T r2 3065294304",
     "T s77 3113974188",
     "T cls 69 34 3604130027",
-    "T second 135728511",
-    "T always 14 5 15 3",
+    "T second 38557008",
+    "T always 3 3 2 3",
 ];
 
 /// `$urandom_range` given the loop's block variable by its one-part name
@@ -177,6 +182,129 @@ const PATHS_EXPECTED: [&str; 9] = [
     "T top block 10 40",
     "T top rooted 50 80",
     "T top name 90 120",
+];
+
+/// Two processes with the same seed that draw in turn, one from loops that
+/// compile and one from loops with the call as an operand; states saved,
+/// restored and seeded between the loops; forks before, inside and after them.
+const STREAMS: &str = r#"
+`timescale 1ns/1ps
+module plain;
+  int unsigned a [0:15];
+  function automatic int unsigned fold();
+    int unsigned r = 0;
+    for (int i = 0; i < 16; i++) r = r * 31 + a[i];
+    return r;
+  endfunction
+  initial begin
+    process p;
+    p = process::self();
+    p.srandom(41);
+    for (int i = 0; i < 16; i++) a[i] = $urandom;
+    $display("T turn 0 %0d %0d", fold(), $urandom);
+    #2;
+    for (int i = 0; i < 16; i++) a[i] = $urandom;
+    $display("T turn 1 %0d %0d", fold(), $urandom);
+    #2;
+    for (int i = 0; i < 16; i++) a[i] = $urandom;
+    $display("T turn 2 %0d %0d", fold(), $urandom);
+  end
+endmodule
+module operand;
+  int unsigned a [0:15];
+  function automatic int unsigned fold();
+    int unsigned r = 0;
+    for (int i = 0; i < 16; i++) r = r * 31 + a[i];
+    return r;
+  endfunction
+  initial begin
+    process p;
+    p = process::self();
+    p.srandom(41);
+    for (int i = 0; i < 16; i++) a[i] = 0 + $urandom;
+    $display("T turn 0 %0d %0d", fold(), $urandom);
+    #2;
+    for (int i = 0; i < 16; i++) a[i] = 0 + $urandom;
+    $display("T turn 1 %0d %0d", fold(), $urandom);
+    #2;
+    for (int i = 0; i < 16; i++) a[i] = 0 + $urandom;
+    $display("T turn 2 %0d %0d", fold(), $urandom);
+  end
+endmodule
+module top;
+  plain u0 ();
+  operand u1 ();
+  int unsigned a [0:15];
+  int unsigned c [0:3][0:7];
+  int unsigned x;
+  function automatic int unsigned fold();
+    int unsigned r = 0;
+    for (int i = 0; i < 16; i++) r = r * 31 + a[i];
+    return r;
+  endfunction
+  initial begin
+    process p;
+    string s0, s1, s2;
+    #20;
+    p = process::self();
+    s0 = p.get_randstate();
+    for (int i = 0; i < 16; i++) a[i] = $urandom;
+    s1 = p.get_randstate();
+    x = fold();
+    p.set_randstate(s0);
+    for (int i = 0; i < 16; i++) a[i] = 1 * $urandom;
+    s2 = p.get_randstate();
+    $display("T state moved=%0d same=%0d draws=%0d", s0 != s1, s1 == s2, x == fold());
+    x = $urandom(99);
+    for (int i = 0; i < 16; i++) a[i] = $urandom;
+    $display("T seeded %0d %0d next %0d", x, fold(), $urandom);
+    for (int i = 0; i < 16; i++) begin
+      if (i == 5) x = $urandom(7);
+      a[i] = $urandom;
+    end
+    $display("T seed inside %0d next %0d", fold(), $urandom);
+    p.srandom(12);
+    for (int i = 0; i < 16; i++) a[i] = $urandom;
+    fork
+      begin
+        for (int i = 0; i < 8; i++) c[0][i] = $urandom;
+        $display("T child0 %0d %0d", c[0][0], c[0][7]);
+      end
+      begin
+        #1;
+        for (int i = 0; i < 8; i++) c[1][i] = 0 + $urandom;
+        $display("T child1 %0d %0d", c[1][0], c[1][7]);
+      end
+    join
+    for (int i = 0; i < 16; i++) a[i] = $urandom;
+    $display("T after fork %0d next %0d", fold(), $urandom);
+    for (int i = 0; i < 3; i++) begin
+      a[i] = $urandom;
+      fork
+        automatic int k = i;
+        for (int j = 0; j < 8; j++) c[k][j] = $urandom_range(1000);
+      join
+      for (int j = 8; j < 16; j++) a[j] = $urandom;
+    end
+    $display("T fork inside %0d %0d %0d next %0d", c[0][7], c[2][0], fold(), $urandom);
+  end
+endmodule
+"#;
+
+const STREAMS_EXPECTED: [&str; 13] = [
+    "T turn 0 1592776383 2231062200",
+    "T turn 0 1592776383 2231062200",
+    "T turn 1 2400006505 717540383",
+    "T turn 1 2400006505 717540383",
+    "T turn 2 226292595 3182250936",
+    "T turn 2 226292595 3182250936",
+    "T state moved=1 same=1 draws=1",
+    "T seeded 25193669 1765698529 next 2703446695",
+    "T seed inside 4024826627 next 345817266",
+    "T child0 4056031984 3612357750",
+    "T child1 2300039482 3613084285",
+    "T after fork 721145357 next 3723727706",
+    "T fork inside 642 91 2525015878 next 801177446",
 ];
 
 /// The modes every expected line holds in.
@@ -250,6 +378,27 @@ fn a_hierarchical_argument_keeps_the_loop_interpreted() {
         assert_eq!(
             loops(&text, "reason=SystemCall_other"),
             6,
+            "{env:?}:\n{text}"
+        );
+    }
+}
+
+/// Every process draws the numbers it drew when its loops were interpreted
+/// and leaves its generator in the same state: beside another process, after
+/// a restored state and a seed, and as the parent of a fork. Seven loops
+/// compile. The five with the call as an operand or with a seed argument do
+/// not, nor do the three whose variables live in a frame of the process (a
+/// branch of a fork, the body of an interpreted `for`).
+#[test]
+fn a_compiled_loop_draws_from_its_own_process() {
+    for env in MODES {
+        let text = run(STREAMS, "streams", env);
+        let t: Vec<&str> = text.lines().filter(|l| l.starts_with("T ")).collect();
+        assert_eq!(t, STREAMS_EXPECTED, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=true"), 7, "{env:?}:\n{text}");
+        assert_eq!(
+            loops(&text, "reason=SystemCall_other"),
+            8,
             "{env:?}:\n{text}"
         );
     }

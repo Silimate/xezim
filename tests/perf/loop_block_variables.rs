@@ -1,5 +1,6 @@
 //! §6.21, §9.3.4: a process loop that reads or writes the static variables
-//! of its process's named or unnamed blocks compiles. The loop holds each
+//! of its process's named or unnamed blocks compiles, in an instance, after a
+//! delay and in a block nested in the declaring one too. The loop holds each
 //! variable in a register, loaded from the variable's cell where the loop
 //! starts and stored back where it ends, so a name a block variable hides
 //! never reaches the module's, the instance's or the top module's variable
@@ -224,6 +225,86 @@ endmodule
 
 const STATICS_EXPECTED: [&str; 2] = ["T h=47537 u=659165", "T p.h=47537"];
 
+/// Loops that hold a block's variables and call functions that write or read
+/// a module variable of the same name or the block's variable by its path,
+/// leave the loop early, or store to the variable with a nonblocking
+/// assignment.
+const CALLS: &str = r#"
+`timescale 1ns/1ps
+module m #(parameter int ID = 0);
+  int s = 1000, t = 7, n = 0;
+  int y [0:7];
+  function int rd(); return b.s; endfunction
+  function int wr(int v); b.s = b.s + v; return b.s; endfunction
+  function int ms(int v); s = s + v; return s; endfunction
+  function automatic int ma(int v); n = n + v; t = t + n; return t; endfunction
+  function automatic int rm(int v); return s * v + t; endfunction
+  function automatic int lo(int v);
+    int s;
+    s = v + 1;
+    for (int t = 0; t < 3; t++) s = s + t;
+    return s;
+  endfunction
+  initial begin : b
+    int s, t, q;
+    s = ID;
+    #1;
+    for (int k = 0; k < 4; k++) begin s = s + 1; y[k] = rd(); end
+    $display("T %0d.rd %0d %0d %0d", ID, s, y[0], y[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 1; y[k] = wr(10); end
+    $display("T %0d.wr %0d %0d %0d", ID, s, y[0], y[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 1; y[k] = ms(3); end
+    $display("T %0d.ms %0d %0d %0d", ID, s, y[0], y[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 1; t = ma(k); end
+    $display("T %0d.ma %0d %0d", ID, s, t);
+    for (int k = 0; k < 4; k++) begin s = s + 1; y[k] = rm(t); end
+    $display("T %0d.rm %0d %0d %0d", ID, s, y[0], y[3]);
+    for (int k = 0; k < 4; k++) begin s = s + 1; t = t + lo(s); end
+    $display("T %0d.lo %0d %0d", ID, s, t);
+    begin : in
+      for (int k = 0; k < 6; k++) begin s = s + k; if (k == 3) disable in; end
+      s = 0;
+    end
+    $display("T %0d.disable %0d", ID, s);
+    for (int k = 0; k < 6; k++) begin s = s + k; if (k == 3) break; end
+    $display("T %0d.break %0d", ID, s);
+    for (int k = 0; k < 6; k++) begin if (k & 1) continue; s = s + k; end
+    $display("T %0d.continue %0d", ID, s);
+    for (int k = 0; k < 3; k++) begin q <= k; q = 9; end
+    $display("T %0d.nba %0d", ID, q);
+    #1 $display("T %0d.after %0d s=%0d t=%0d n=%0d", ID, q, m.s, m.t, n);
+  end
+endmodule
+module top;
+  m #(1) u1 ();
+  m #(2) u2 ();
+endmodule
+"#;
+
+const CALLS_EXPECTED: [&str; 22] = [
+    "T 1.rd 5 2 5",
+    "T 1.wr 49 16 49",
+    "T 1.ms 53 1003 1012",
+    "T 1.ma 57 17",
+    "T 1.rm 61 17221 17221",
+    "T 1.lo 65 287",
+    "T 1.disable 71",
+    "T 1.break 77",
+    "T 1.continue 83",
+    "T 1.nba 9",
+    "T 2.rd 6 3 6",
+    "T 2.wr 50 17 50",
+    "T 2.ms 54 1003 1012",
+    "T 2.ma 58 17",
+    "T 2.rm 62 17221 17221",
+    "T 2.lo 66 291",
+    "T 2.disable 72",
+    "T 2.break 78",
+    "T 2.continue 84",
+    "T 2.nba 9",
+    "T 1.after 2 s=1012 t=17 n=6",
+    "T 2.after 2 s=1012 t=17 n=6",
+];
 /// The modes every expected line holds in.
 const MODES: [&[(&str, &str)]; 5] = [
     &[],
@@ -268,9 +349,9 @@ fn loops(text: &str, what: &str) -> usize {
         .count()
 }
 
-/// Every loop compiles, in both instances. Before, the loops over the
-/// block's variables stayed on the interpreter (`ident_lookup`, and
-/// `blocking_target` for a store indexed by one).
+/// Every loop compiles, in both instances. Before, the loops over a named
+/// block's variables in an instance stayed on the interpreter
+/// (`ident_lookup`, and `blocking_target` for a store indexed by one).
 #[test]
 fn loops_over_shadowing_block_variables_compile() {
     for (design, tag, expected, n) in [
@@ -307,6 +388,20 @@ fn only_a_static_cell_is_held() {
         assert_eq!(t_lines(&text), STATICS_EXPECTED, "{env:?}:\n{text}");
         assert_eq!(loops(&text, "compiled=true"), 2, "{env:?}:\n{text}");
         assert_eq!(loops(&text, "reason=ident_lookup"), 1, "{env:?}:\n{text}");
+    }
+}
+
+/// A called function reaches the variable it names: the block's by its path,
+/// the module's by a name the block hides, or its own. A loop that ends
+/// early keeps the value it reached. In each instance the loops that call
+/// `ma`, `rm` and `lo` compile with the variables held in registers; the
+/// others stay on the interpreter.
+#[test]
+fn a_call_from_a_loop_reaches_the_variable_it_names() {
+    for env in MODES {
+        let text = run(CALLS, "calls", env);
+        assert_eq!(t_lines(&text), CALLS_EXPECTED, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=true"), 6, "{env:?}:\n{text}");
     }
 }
 

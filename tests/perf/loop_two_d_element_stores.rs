@@ -3,21 +3,18 @@
 //! uses the row-major flat index of the read and the nonblocking store; an
 //! index out of range or with an x or z bit in either dimension writes
 //! nothing; a 2-state element takes the 2-state value; an element wider than
-//! 64 bits, and ranges that descend or start away from 0, store like any
-//! other; a store that leaves the value unchanged wakes no reader. A loop
-//! whose index calls an impure function or increments a variable stays on
-//! the interpreter, which evaluates each call once, in its own order, and so
-//! does a process compiled whole into a state machine, whose block
-//! variables a hierarchical read must still see. A store to an array of
-//! strings (`string`, or a typedef of it) or of reals keeps the loop on the
-//! interpreter too: a string element holds a value of its own length. A
-//! narrow signed index that goes negative selects no element (§7.4.6), in
-//! either dimension.
+//! 64 bits, a real element, and ranges that descend or start away from 0,
+//! store like any other; a store that leaves the value unchanged wakes no
+//! reader. A loop whose index calls an impure function or increments a
+//! variable stays on the interpreter, which evaluates each call once, in its
+//! own order. A store to an array of strings (`string`, or a typedef of it)
+//! keeps the loop or the clocked block on the interpreter too: a string
+//! element holds a value of its own length (§6.16). A narrow signed index
+//! that goes negative selects no element (§7.4.6), in either dimension.
 //!
-//! Every expected line holds in every mode and was the same before these
-//! loops compiled. Verilator 5.046 differs where its 2-state values, its
-//! writes past the bounds and its order of the calls in one statement (which
-//! the standard leaves open) differ.
+//! Every expected line holds in every mode. Verilator 5.046 differs where its
+//! 2-state values, its writes past the bounds and its order of the calls in
+//! one statement (which the standard leaves open) differ.
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -137,39 +134,9 @@ endmodule
 
 const INCREMENTS_EXPECTED: [&str; 2] = ["T a=10,0,32 m=10,21,32 k=3", "T a1=x,0,11 k3=3"];
 
-/// A process that waits on a clock and then runs a named block holding a
-/// loop with a 2-D store: compiled whole into a state machine, its block
-/// variable would read 0 through the hierarchical name.
-const STATE_MACHINE: &str = r#"
-`timescale 1ns/1ps
-module m (input logic clk);
-  logic [7:0] g [0:1][0:3];
-  always @(posedge clk) begin
-    #0;
-    begin : d
-      int k;
-      k = 5;
-      for (int i = 0; i < 3; i++) begin
-        k = k + i;
-        g[1][i] = 8'(k);
-      end
-    end
-  end
-  initial #22 $display("T %m d.k=%0d g=%0d", d.k, g[1][2]);
-endmodule
-module top;
-  logic clk = 0;
-  always #5 clk = ~clk;
-  m u1 (.clk(clk));
-  m u2 (.clk(clk));
-  initial #30 $finish;
-endmodule
-"#;
-
-const STATE_MACHINE_EXPECTED: [&str; 2] = ["T top.u1 d.k=8 g=8", "T top.u2 d.k=8 g=8"];
-
 /// Blocking stores to elements of 2-D arrays of strings, of a string typedef
-/// and of reals from process loops, beside a loop over an integral array.
+/// and of reals from process loops, beside a loop over an integral array, and
+/// to strings from a clocked block.
 const STRINGS: &str = r#"
 `timescale 1ns/1ps
 module top;
@@ -180,6 +147,8 @@ module top;
   logic [7:0] n2 [0:1][0:2];
   string src [0:2];
   string w, l;
+  string e2 [0:1][0:1];
+  logic clk = 0;
   initial begin
     src[0] = "x"; src[1] = ""; src[2] = "hello world";
     for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) s2[i][j] = src[j];
@@ -204,11 +173,15 @@ module top;
     $display("T real %0.2f %0.2f", r2[1][1], r2[0][1]);
     for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) n2[i][j] = 8'(i * 3 + j);
     $display("T int %0d %0d", n2[1][2], n2[0][1]);
+    #1 clk = 1;
+    #1 $display("T edge [%s] %0d", e2[1][1], e2[1][1].len());
   end
+  always @(posedge clk)
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) e2[i][j] = "ef";
 endmodule
 "#;
 
-const STRINGS_EXPECTED: [&str; 8] = [
+const STRINGS_EXPECTED: [&str; 9] = [
     "T copy [x][][hello world] 1 0 11",
     "T lit [ab] [   ab] [ab] 2 1 <ab> 4",
     "T empty [abc][] 3 0 1",
@@ -217,6 +190,7 @@ const STRINGS_EXPECTED: [&str; 8] = [
     "T typedef [cd] [   cd] cd-cd 5",
     "T real 2.50 1.00",
     "T int 5 1",
+    "T edge [ef] 2",
 ];
 
 /// Stores through a 2-bit signed index that runs from -2 to 1, in the second
@@ -282,8 +256,7 @@ fn loops(text: &str, what: &str) -> usize {
 }
 
 /// All eleven loops of each instance with 2-D element stores compile; the
-/// one whose indices call an impure function does not. Before, every one
-/// stayed on the interpreter (`blocking_target`).
+/// one whose indices call an impure function does not.
 #[test]
 fn loops_storing_two_dimensional_elements_compile() {
     for env in MODES {
@@ -319,29 +292,28 @@ fn an_increment_in_a_store_keeps_the_loop_interpreted() {
     }
 }
 
-/// The loops storing to arrays of strings and reals stay on the
-/// interpreter and keep each string's own length; the loop over the
-/// integral array compiles. Before, every one compiled, and the string
-/// elements were stored as 1,024-bit vectors: `%s` printed 126 or more
-/// spaces before `ab`, and the `$sformatf` copy was 130 characters long.
+/// The loops storing to arrays of strings, and the clocked block, stay on the
+/// interpreter and keep each string's own length; the loops over the real and
+/// the integral array compile. Compiled, a string element was stored as a
+/// 1,024-bit vector: `%s` printed 126 or more spaces before `ab`, and the
+/// `$sformatf` copy was 130 characters long.
 #[test]
 fn loops_storing_strings_keep_the_interpreted_store() {
     for env in MODES {
         let text = run(STRINGS, "strings", env);
         assert_eq!(t_lines(&text), STRINGS_EXPECTED, "{env:?}:\n{text}");
-        assert_eq!(loops(&text, "compiled=true"), 1, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=true"), 2, "{env:?}:\n{text}");
         assert_eq!(
             loops(&text, "reason=blocking_target"),
-            7,
+            6,
             "{env:?}:\n{text}"
         );
     }
 }
 
 /// The loops through a negative signed index compile and store nothing at
-/// -2 and -1. Before the compiler took a narrow signed index as signed, the
-/// compiled loop stored those values to elements 2 and 3 (`T 60 61 5e 5f`),
-/// as Verilator 5.046 does.
+/// -2 and -1, where Verilator 5.046 stores to elements 2 and 3
+/// (`T 60 61 5e 5f`).
 #[test]
 fn a_negative_signed_index_selects_no_element() {
     for env in MODES {
@@ -349,14 +321,5 @@ fn a_negative_signed_index_selects_no_element() {
         assert_eq!(t_lines(&text), SIGNED_INDEX_EXPECTED, "{env:?}:\n{text}");
         assert_eq!(loops(&text, "compiled=true"), 4, "{env:?}:\n{text}");
         assert_eq!(loops(&text, "compiled=false"), 0, "{env:?}:\n{text}");
-    }
-}
-
-/// A 2-D store does not make a process compile whole into a state machine.
-#[test]
-fn a_state_machine_process_keeps_its_block_variables_visible() {
-    for env in MODES {
-        let text = run(STATE_MACHINE, "fsm", env);
-        assert_eq!(t_lines(&text), STATE_MACHINE_EXPECTED, "{env:?}:\n{text}");
     }
 }

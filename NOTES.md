@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A blocking store to an element of a two-dimensional array of strings
+  through an index that isn't constant (`s[i][j] = v`), in a process loop, a
+  clocked block or an `always_comb`, keeps the string's own length (§6.16,
+  §7.4.2). Compiled, it padded the value to 1,024 bits, so `%s` printed up to
+  127 spaces before it. A store in a clocked block with constant indices
+  (`s[1][1] = v`, `s[1][1] <= v`) still pads. (Silimate/xezim#685)
 * In a design with a clocking block, a concurrent assertion reads a member of
   a packed structure that arrives through a port. It read the whole structure
   (§23.3.3, §16.5.1, issue #691).
@@ -223,6 +229,33 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its operands is written, like a process waiting on any other expression of
   names and operators (§9.4.2, §11.4.12.1). It was examined at every
   scheduling pass.
+* A process loop that reads or writes static integral variables of its
+  process's named or unnamed blocks runs compiled wherever it stands
+  (§6.21, §9.3.4): after a delay or an event control, in a block nested in
+  the one that declares the variable, and where the module has a variable of
+  that name. It holds each in a register, loaded where the loop starts and
+  written back where it ends, and a net that a continuous assignment drives
+  from the variable by its hierarchical name takes the written-back value
+  (§10.3.2), which a write the interpreter makes does not yet reach. Only a
+  loop in the block that declares the variable, with no wait between them,
+  ran compiled before; any other stayed on the interpreter, which looked
+  each name up in the block scopes at every use. Only names that nothing
+  else could mean are held, so a module or instance variable of the same
+  name is never reached instead. An unpacked array, a variable a called
+  function or task reaches by its hierarchical name, a loop with a delay and
+  a subroutine's static variable keep the loop on the interpreter. Compiling
+  a loop looks up only the names it uses, so the start-up work grows with
+  the number of loops, not with loops times the block variables of every
+  instance. (Silimate/xezim#685)
+* A process loop whose assignment takes the whole of a `$urandom` or
+  `$urandom_range` call with plain arguments as its right side runs
+  compiled (§18.13.1, §18.13.2): the call runs in the interpreter, from the
+  same process's generator, so it draws the same numbers (§18.14.1). A call
+  that is an operand, a condition, an index or a case selector, or one with
+  a seed argument or a hierarchical name as an argument, keeps the loop on
+  the interpreter, and so does a frame of the process around the loop: a
+  branch of a fork, or an outer `for` that is interpreted and declares its
+  own variable. (Silimate/xezim#685)
 
 **Coverage**
 

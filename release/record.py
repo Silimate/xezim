@@ -56,6 +56,11 @@ def owned(package, stop):
         directory = parent
 
 
+def read(path):
+    with open(path, errors="replace") as f:
+        return f.read().strip()
+
+
 def is_git(package):
     return (package["source"] or "").startswith("git+")
 
@@ -86,34 +91,28 @@ def sbom(version, binary, cdx, metadata, out, notices):
     for c in sorted(bom.get("components", []), key=lambda c: (c["name"], c["version"])):
         p = packages.get((c["name"], c["version"]))
         crates.append((c, p, owned(p, home) if p else []))
-    # For a crate that ships no text: these two licenses name no copyright
-    # holder, so their text is the same for every crate.
-    shared = {
-        "Apache-2.0": [os.path.abspath("LICENSE")],
-        "MPL-2.0": next((f for _, p, f in crates if f and p.get("license") == "MPL-2.0"), []),
-    }
+    # For a crate that ships no text: the terms of these two licenses are the same
+    # for every crate. xezim's copyright follows the terms in its own LICENSE.
+    mpl = next((f[0] for _, p, f in crates if f and p.get("license") == "MPL-2.0"), None)
+    terms, end, _ = read("LICENSE").partition("END OF TERMS AND CONDITIONS")
+    shared = {"Apache-2.0": end and terms + end, "MPL-2.0": mpl and read(mpl)}
     blocks, missing = [], []
     for c, p, files in crates:
         base = os.path.dirname(p["manifest_path"]) if p else ""
-        if p and not files:
+        parts = [(os.path.relpath(path, base), read(path)) for path in files]
+        if p and not parts:
             choices = (p.get("license") or "").replace("/", " OR ").split(" OR ")
-            files = next((shared[x] for x in choices if x in shared), [])
-            base = os.path.dirname(files[0]) if files else ""
-        if not files:
+            parts = [(x, shared[x]) for x in choices if shared.get(x)][:1]
+        if not parts:
             missing.append(f"{c['name']} {c['version']}")
             continue
         expr = p.get("license") or "see below"
-        # A git dependency can be a modified copy, so name the commit that was built
-        source = (
-            p["source"].removeprefix("git+").split("#")[0]
-            if is_git(p)
-            else p.get("repository") or p.get("homepage") or ""
-        )
+        source = p.get("repository") or p.get("homepage") or ""
+        if is_git(p):  # can be a modified copy: link the commit that was built
+            url, _, commit = p["source"].removeprefix("git+").partition("#")
+            source = f"{url.split('?')[0].removesuffix('.git')}/tree/{commit}"
         head = f"{c['name']} {c['version']} ({expr})" + (f"\n{source}" if source else "")
-        body = "\n\n".join(
-            f"--- {os.path.relpath(path, base)}\n\n" + open(path, errors="replace").read().strip()
-            for path in files
-        )
+        body = "\n\n".join(f"--- {name}\n\n{text}" for name, text in parts)
         blocks.append(f"{'=' * 78}\n{head}\n{'=' * 78}\n\n{body}\n")
     if missing:
         sys.exit("no license text found for: " + ", ".join(missing))

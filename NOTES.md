@@ -164,19 +164,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`return J;`) from the 33rd call on, when the method is compiled, and in a
   call from a module from the first. A constant that a class and its base both
   declare has the value of `C #(16)` where a method of a class that extends `C
-  #(16)` is the first to read it, not that of `C #()`. A constant of a base
-  (`localparam int J = W * 7;` in a `class A #(int W)`) is still worked out
-  with the `W` of the object's class where that has one too (`class C #(int W)
-  extends A #(23)`), but not with `XEZIM_METHOD_TIER=0`, and a method of a base
-  reads its own `W` or one that it inherits as that `W`. A method of `G` called
-  on a `G #(G #(P))` through a handle of type `G #(P)` runs with the base of
-  the object's class. `G #(C #(7))::J`, for a `J` that the base declares, and a
-  static method of the base (`g.sf()`) that a module calls, are still those of
-  the default type.
-  `C::p` names the static of the class `C` also where a variable `C` is visible
-  (§6.19, §6.20.3, §6.20.4, §6.24.1, §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10,
-  §8.13, §8.20, §8.23, §8.25, §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3,
-  §13.5, §18.5, §26.3, §27.4, §35.5.6).
+  #(16)` is the first to read it, not that of `C #()`. A method of a base reads
+  its own `W`, and a constant of the base (`localparam int J = W * 7;` in a
+  `class A #(int W)`) is worked out with it, where the object's class has a `W`
+  too (`class C #(int W) extends A #(23)`). The interpreter, which runs the
+  first 32 calls, read that of `C`. `this.W`, an element or a method of it
+  (`W[1]`, `S.len()`), the width of a property (`logic [W-1:0] v;`) and a
+  constraint of the base still read that of `C`. In an `L #(L #(B, 2), 3)` each
+  `L` has its own parameters, and `super` is the inner one. A method of `G`
+  called on a `G #(G #(P))` through a handle of type `G #(P)` runs with the
+  base of the object's class. `G #(C #(7))::J`, for a `J` that the base
+  declares, and a static method of the base (`g.sf()`) that a module calls, are
+  still those of the default type. `C::p` names the static of the class `C`
+  also where a variable `C` is visible (§6.19, §6.20.3, §6.20.4, §6.24.1,
+  §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.20, §8.23, §8.25,
+  §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4,
+  §35.5.6).
   (Silimate/xezim#619)
 * In a design with a clocking block, a concurrent assertion reads a member of
   a packed structure that arrives through a port. It read the whole structure

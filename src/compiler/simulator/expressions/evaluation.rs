@@ -1743,6 +1743,9 @@ impl Simulator {
                             if self.null_this_property_fault(handle, name) {
                                 return Value::new(32);
                             }
+                            if let Some(v) = self.hidden_param_value(name) {
+                                return v;
+                            }
                             // §8.10: a shadowed property resolves to the copy
                             // the EXECUTING method's class declares, not the
                             // leaf's.

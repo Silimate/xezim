@@ -3414,7 +3414,20 @@ impl Simulator {
                 let member_safe = self.class_member_access_safe_names_for(handle, cname);
                 // Step 9a: string members — bare/dotted reads lower to
                 // LoadClassMember (byte-vector Value round-trips verbatim).
-                let string_members = self.class_string_member_names_for(handle, cname);
+                let mut string_members = self.class_string_member_names_for(handle, cname);
+                // §8.25: not a string or real parameter that the object can have another
+                // value for: the interpreter finds the class's own (`hidden_param_value`).
+                let is_read_there = |name: &&String| {
+                    self.hidden_param_owner(cname, name).is_some_and(|owner| {
+                        let owner = self.module.classes.get(owner);
+                        let dt = owner.and_then(|cd| cd.param_types.get(*name));
+                        string_members.contains(*name)
+                            || dt.is_some_and(super::elaborate::is_type_real)
+                    })
+                };
+                let hidden = self.class_member_names().hidden_params.iter();
+                let hidden: HashSet<String> = hidden.filter(is_read_there).cloned().collect();
+                string_members.retain(|name| !hidden.contains(name));
                 // Step 6: body VarDecls of CLASS type hold heap handles in
                 // registers; the compiler needs their names (it cannot see
                 // the class table).
@@ -3630,6 +3643,11 @@ impl Simulator {
                     static_members.remove(vpn);
                     const_names.remove(vpn);
                     shadow_names.insert(vpn.clone());
+                }
+                for name in &hidden {
+                    static_members.remove(name);
+                    const_names.remove(name);
+                    shadow_names.insert(name.clone());
                 }
                 // A method naming a vif-capable static stays interpreted.
                 for vs in vif_statics.iter() {
@@ -4649,6 +4667,7 @@ impl Simulator {
                     }
                     compiler.set_local_typedef_types(local_typedef_types);
                     compiler.set_unresolved_type_names(unresolved_type_names);
+                    compiler.hidden_params = hidden;
                     if handle != 0 && self.class_chain_has_value_params(cname) {
                         let owners = self.prop_owners(cname);
                         for f in &member_safe {

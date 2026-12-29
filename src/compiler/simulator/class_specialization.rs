@@ -2186,6 +2186,29 @@ impl Simulator {
         if leaf_class == ancestor_class {
             return Some(leaf_sig.to_string());
         }
+        self.ancestor_spec_where(leaf_class, leaf_sig, &|parent| {
+            parent == ancestor_class || self.class_origin(parent) == ancestor_class
+        })
+    }
+
+    /// §8.25: the arguments that the class entry `entry` of an object has, which the class
+    /// `leaf_class` with `leaf_sig` is or extends. In an `L #(L #(B, 2), 3)` of a class `L
+    /// #(type T, int K) extends T`, those of the entry `L` are `B,2`, where `ancestor_spec`
+    /// takes the outer `L`. None when the chain has no such entry.
+    fn entry_spec(&self, leaf_class: &str, leaf_sig: &str, entry: &str) -> Option<String> {
+        if self.spec_entry_cow(leaf_class, leaf_sig) == entry {
+            return Some(leaf_sig.to_string());
+        }
+        self.ancestor_spec_where(leaf_class, leaf_sig, &|parent| parent == entry)
+    }
+
+    /// `ancestor_spec` for the first class entry above `leaf_class` that `is_wanted`.
+    fn ancestor_spec_where(
+        &self,
+        leaf_class: &str,
+        leaf_sig: &str,
+        is_wanted: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
         // Build the leaf's type-param bindings from its spec signature.
         let leaf_args = Self::split_spec_args(leaf_sig);
         let mut bindings: std::collections::HashMap<String, String> =
@@ -2364,7 +2387,7 @@ impl Simulator {
                     None => a,
                 })
                 .collect();
-            if parent == ancestor_class || self.class_origin(&parent) == ancestor_class {
+            if is_wanted(&parent) {
                 return Some(parent_args.join(","));
             }
             // Update bindings for the parent class.
@@ -2710,7 +2733,9 @@ impl Simulator {
         }
         let lexical = self.lexical_value_spec();
         let signature = |class: &str| match &lexical {
-            Some((base, sig)) if base == class => sig.clone(),
+            Some((base, sig)) if base == class || self.spec_entry_cow(base, sig) == class => {
+                sig.clone()
+            }
             Some((base, sig)) => self.ancestor_spec(base, sig, class).unwrap_or_default(),
             None => String::new(),
         };
@@ -3055,10 +3080,90 @@ impl Simulator {
         hit.then_some(out)
     }
 
+    /// Whether the class entry `class` itself declares `name` as a parameter, a constant or
+    /// a property.
+    pub(super) fn class_declares(&self, class: &str, name: &str) -> bool {
+        self.module.classes.get(class).is_some_and(|cd| {
+            cd.param_defaults.iter().any(|(n, _)| n == name)
+                || cd.param_order.iter().any(|n| n == name)
+                || cd.properties.contains_key(name)
+                || cd.static_properties.contains(name)
+        })
+    }
+
+    /// The class entry whose parameter or constant `name` a method of the entry `context`
+    /// sees, where an object can have another value under that name (`hidden_params`). None
+    /// when the method sees a property of that name.
+    pub(super) fn hidden_param_owner<'a>(
+        &'a self,
+        context: &'a str,
+        name: &str,
+    ) -> Option<&'a str> {
+        if !self.class_member_names().hidden_params.contains(name) {
+            return None;
+        }
+        let mut scopes = self.class_parameter_scopes(context).into_iter();
+        let owner = scopes.find(|class| self.class_declares(class, name))?;
+        let definition = self.module.classes.get(owner)?;
+        let is_param = definition.param_defaults.iter().any(|(n, _)| n == name);
+        is_param.then_some(owner)
+    }
+
+    /// §8.13, §8.25, §23.9: the value that the parameter or constant `name` of the running
+    /// method's class has, where a class below that one in the object declares the name
+    /// again: the object has only the value of the latter. None when no class does, when the
+    /// method sees a property of that name, and when the value isn't a number or a string that
+    /// the specialization has, as that of a function in an argument of `extends`.
+    pub(super) fn hidden_param_value(&mut self, name: &str) -> Option<Value> {
+        let context = self.class_context_stack.last()?.as_ref()?;
+        let owner = self.hidden_param_owner(context, name)?;
+        let handle = (*self.this_stack.last()?)?;
+        let mut class = self.heap.get(handle)?.as_ref()?.class_name.as_str();
+        while class != owner && !self.class_declares(class, name) {
+            class = self.module.classes.get(class)?.extends.as_deref()?;
+        }
+        if class == owner {
+            return None;
+        }
+        let owner = owner.to_string();
+        self.class_parameter_value(&owner, name)
+            .or_else(|| self.class_literal_parameter(&owner, name))
+    }
+
+    /// §6.12, §6.16, §8.25: the string or real number that the specialization of the running
+    /// method gives the parameter `name` of the class entry `owner`, or else its default.
+    /// None when that is no literal.
+    fn class_literal_parameter(&mut self, owner: &str, name: &str) -> Option<Value> {
+        let definition = self.module.classes.get(owner)?.clone();
+        let (base, args) = self.lexical_value_spec()?;
+        let is_own = base == owner || self.spec_entry_cow(&base, &args) == owner;
+        let args = match is_own {
+            true => args,
+            false => self.ancestor_spec(&base, &args, owner)?,
+        };
+        let index = definition.param_order.iter().position(|n| n == name);
+        let args = Self::split_spec_args(&args);
+        let argument = index.and_then(|index| args.get(index));
+        match argument.map(|argument| argument.trim()) {
+            Some(arg) if arg.starts_with('"') => self.eval_spec_arg_fragment(arg, None),
+            Some(arg) if arg.contains('.') => arg.parse().ok().map(Value::from_f64),
+            Some("") | None => {
+                let mut defaults = definition.param_defaults.iter();
+                let default = defaults.find(|(n, _)| n == name)?.1.as_ref()?;
+                matches!(default.kind, ExprKind::StringLiteral(_)).then(|| self.eval_expr(default))
+            }
+            Some(_) => None,
+        }
+    }
+
     /// §8.13, §8.25: the value of the class parameter `name` in the running method, as the
-    /// interpreter reads it: the one that the object was built with, which an argument of
-    /// `extends` can have from a function. Without an object, that of the specialization.
+    /// interpreter reads it: that of `hidden_param_value`, or else the one that the object
+    /// was built with, which an argument of `extends` can have from a function. Without an
+    /// object, that of the specialization.
     pub(super) fn running_param_value(&mut self, name: &str) -> Option<Value> {
+        if let Some(v) = self.hidden_param_value(name) {
+            return Some(v);
+        }
         if let Some(Some(handle)) = self.this_stack.last() {
             let shadowed = self.shadowed_prop_key(name, false);
             let key = shadowed.as_deref().unwrap_or(name);
@@ -4738,7 +4843,9 @@ impl Simulator {
             return None;
         }
         let inst = self.heap.get(handle)?.as_ref()?;
-        if self.class_origin(&inst.class_name) == origin {
+        // One of the bases of the object can be another specialization of its class.
+        let is_base = self.is_dep_class(origin) && self.extends_entry(&inst.class_name, declaring);
+        if !is_base && self.class_origin(&inst.class_name) == origin {
             return None;
         }
         // An object built by another one's initializer has its parameters
@@ -4751,14 +4858,32 @@ impl Simulator {
                 bound.as_ref()
             }
         };
+        let outer;
+        let spec = match spec {
+            None if is_base => {
+                outer = self.static_receiver_spec(&inst.class_name, origin)?;
+                Some(&outer)
+            }
+            spec => spec,
+        };
         if let Some((base, sig)) = spec {
-            let inherited = self.ancestor_spec(base, sig, origin)?;
+            let inherited = match is_base {
+                true => self.entry_spec(base, sig, declaring)?,
+                false => self.ancestor_spec(base, sig, origin)?,
+            };
             return Some((
                 origin.to_string(),
                 self.canonicalize_spec_sig(origin, &inherited),
             ));
         }
         self.static_receiver_spec(&inst.class_name, origin)
+    }
+
+    /// Whether the class entry `class` extends the entry `base`, directly or not.
+    fn extends_entry(&self, class: &str, base: &str) -> bool {
+        let up = |name: &&str| self.module.classes.get(*name)?.extends.as_deref();
+        let above = std::iter::successors(up(&class), up);
+        above.take(64).any(|name| name == base)
     }
 
     pub(super) fn static_receiver_spec(

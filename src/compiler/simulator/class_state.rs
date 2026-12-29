@@ -158,8 +158,12 @@ pub(super) struct ClassMemberNames {
     pub(super) static_or_param: HashSet<String>,
     /// Names of class constant arrays and fixed static arrays.
     pub(super) constant_arrays: HashSet<String>,
+    /// Names of class parameters and constants that a class below or inside declares
+    /// again, or can: those of a class that extends its type parameter. See
+    /// `hidden_param_value`.
+    pub(super) hidden_params: HashSet<String>,
     /// Names `plain_ident_read` leaves to the full path: static, vif and
-    /// struct-capable properties, and the UVM activity constants.
+    /// struct-capable properties, `hidden_params`, and the UVM activity constants.
     pub(super) ident_slow: HashSet<String>,
     /// Derived from `ident_slow` on first use, including after checkpoint restore.
     #[serde(skip)]

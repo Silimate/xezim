@@ -1068,6 +1068,9 @@ pub struct BytecodeCompiler<'a> {
     pub(crate) lexical_collections: HashSet<String>,
     pub(crate) lexical_elements: HashSet<String>,
     pub(crate) value_parameters: HashSet<String>,
+    /// §8.25: the string and real parameters that the object can have the value of another
+    /// class for. The interpreter reads them.
+    pub(crate) hidden_params: HashSet<String>,
     pub(crate) member_sequences: HashMap<String, u32>,
     // §7.2, §12.7.3: element projections, resolved against the live specialization.
     pub(crate) root_helper_decls: Option<&'a xezim_core::decl_types::DeclTypeMap>,
@@ -1656,6 +1659,7 @@ impl<'a> BytecodeCompiler<'a> {
             lexical_collections: HashSet::default(),
             lexical_elements: HashSet::default(),
             value_parameters: HashSet::default(),
+            hidden_params: HashSet::default(),
             member_sequences: HashMap::default(),
             root_helper_decls: None,
             bound_shapes: HashMap::default(),

@@ -7261,10 +7261,10 @@ impl Simulator {
                     cur = cd.extends.clone();
                 }
                 let declaring = declaring?;
-                if self.class_origin(&declaring) == base {
-                    Some((base, sig))
-                } else {
-                    self.inherited_method_spec(handle, &declaring)
+                let inherited = self.inherited_method_spec(handle, &declaring);
+                match self.class_origin(&declaring) == base {
+                    true => inherited.or(Some((base, sig))),
+                    false => inherited,
                 }
             });
         if handle != 0 {

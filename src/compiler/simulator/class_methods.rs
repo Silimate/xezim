@@ -499,6 +499,28 @@ impl Simulator {
                     }
                 }
             }
+            // §8.13, §23.9: what a class declares with the name of a parameter or constant that
+            // a base or a class around it has. An object keeps one value for both. §8.25: the
+            // base of a `G #(type T) extends T` can be another `G`.
+            let mut hidden_params: HashSet<String> = HashSet::default();
+            for (cn, cd) in self.module.classes.iter() {
+                if self.is_dep_class(self.class_origin(cn)) {
+                    let own = cd.param_defaults.iter().map(|(name, _)| name);
+                    let own = own.filter(|name| !cd.type_param_names.contains(*name));
+                    hidden_params.extend(own.cloned());
+                }
+                for scope in self.class_parameter_scopes(cn).into_iter().skip(1) {
+                    let Some(outer) = self.module.classes.get(scope) else {
+                        continue;
+                    };
+                    let hidden = outer.param_defaults.iter().map(|(name, _)| name);
+                    let hidden = hidden.filter(|name| {
+                        !outer.type_param_names.contains(*name) && self.class_declares(cn, name)
+                    });
+                    hidden_params.extend(hidden.cloned());
+                }
+            }
+            ident_slow.extend(hidden_params.iter().cloned());
             let mut param_first = [false; 256];
             for n in &params {
                 if let Some(&b) = n.as_bytes().first() {
@@ -565,6 +587,7 @@ impl Simulator {
                 }
             }
             ClassMemberNames {
+                hidden_params,
                 ident_slow,
                 ident_slow_first: std::cell::OnceCell::new(),
                 statics,

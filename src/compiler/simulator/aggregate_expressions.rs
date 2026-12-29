@@ -5323,7 +5323,10 @@ impl Simulator {
                     if let ExprKind::Ident(h) = &arg.kind
                         && h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty()
                         && let Some(bound) = self.resolve_type_param_binding(&h.path[0].name.name)
-                        && let Some(width) = self.concrete_type_width(&bound)
+                        // §8.25: the arguments in `C #(int)::t` size `t`.
+                        && let Some(width) = self
+                            .spec_scoped_type_bits(bound.trim())
+                            .or_else(|| self.width_here(&bound))
                     {
                         return Value::from_u64(width as u64, 32);
                     }

@@ -383,7 +383,8 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above; the `a...` range
 // is downstream's.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a250;
+// a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a257;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the

@@ -404,8 +404,8 @@ impl Simulator {
     /// of an input (`SAMPLED_INPUT`), in `$signed` or `$unsigned` for
     /// `$past` as its operand's sign gives, and add it to `out`. Its watch
     /// is looked up as the interpreter looks it up at each evaluation. Err:
-    /// a `$past` whose number of ticks is not a number, or a function with
-    /// no clock to sample on.
+    /// a `$past` of a fill literal or whose number of ticks is not a number,
+    /// or a function with no clock to sample on.
     fn sva_sampled_inputs(
         &mut self,
         e: &mut Expression,
@@ -422,6 +422,10 @@ impl Simulator {
                 return Err("sampled_value");
             };
             let args = c.args.clone();
+            // `$past` of a fill keeps the fill (§5.7.1).
+            if name == "$past" && args.first().is_some_and(Self::sva_leaf_is_fill) {
+                return Err("fill_literal");
+            }
             let n = match args
                 .get(1)
                 .filter(|a| name == "$past" && !matches!(a.kind, ExprKind::Null | ExprKind::Empty))

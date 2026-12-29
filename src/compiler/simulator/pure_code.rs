@@ -17,9 +17,14 @@
 //! compares with a wider operand not known to be signed (the interpreter
 //! extends it by its sign, the compiler with zeros), a fill literal that a
 //! cast, `$signed`, `$unsigned` or a replication gives its own width (the
-//! compiler can still fill the operand beside it), or a name that does not
-//! denote the same variable in the flat namespace as in the assertion's scope
-//! leaves the boolean to the interpreter (`[PROF] pure_refused` counts the booleans and
+//! compiler can still fill the operand beside it), a select of bits or rows of
+//! a packed value declared 2-state (`bit`, `int`) whose index can leave the
+//! range or have x bits (it is 0, and the compiler reads x), a part select, or
+//! a select from a range with negative labels, whose index can wrap below 0
+//! (`i - 1` of an unsigned `i`: it is x, and the compiler can read bits), or a
+//! name that does not denote the same variable in the flat namespace as in
+//! the assertion's scope leaves the boolean to the interpreter
+//! (`[PROF] pure_refused` counts the booleans and
 //! their evaluations by reason). The copy of a boolean that a property with a
 //! future sampled-value function makes for one tick (`sva_fold_edge`) is
 //! evaluated once, so it is not compiled; its evaluations count under
@@ -353,13 +358,23 @@ impl Simulator {
         let mut flat = e.clone();
         let mut reads = Vec::new();
         self.sva_leaf_flat(&mut flat, &mut reads)?;
+        self.compile_sva_flat(&flat, &reads)
+    }
+
+    /// Compile `flat`, which `sva_leaf_flat` rewrote and whose names denote
+    /// the cells `reads`. Err: why it stays with the interpreter.
+    fn compile_sva_flat(
+        &self,
+        flat: &Expression,
+        reads: &[(usize, usize)],
+    ) -> Result<PureProg, &'static str> {
         let mut compiler = self.pure_compiler();
-        let Some(reg) = compiler.compile_root_expr(&flat) else {
+        let Some(reg) = compiler.compile_root_expr(flat) else {
             return Err(compiler.bail_reason.unwrap_or("not_compiled"));
         };
         let block = compiler.finish();
         for insn in &block.instructions {
-            self.pure_insn_ok(insn, &reads)?;
+            self.pure_insn_ok(insn, reads)?;
         }
         Ok(PureProg::new(block, reg))
     }
@@ -527,14 +542,20 @@ impl Simulator {
                 None
             }
             ExprKind::Index { expr, index } => {
+                let first = reads.len();
                 self.sva_leaf_flat(expr, reads)?;
+                let names = first..reads.len();
                 self.sva_leaf_flat(index, reads)?;
+                self.sva_leaf_select(expr, index, None, names, reads)?;
                 None
             }
             ExprKind::RangeSelect(r) => {
+                let first = reads.len();
                 self.sva_leaf_flat(&mut r.expr, reads)?;
+                let names = first..reads.len();
                 self.sva_leaf_flat(&mut r.left, reads)?;
                 self.sva_leaf_flat(&mut r.right, reads)?;
+                self.sva_leaf_select(&r.expr, &r.left, Some(&**r), names, reads)?;
                 None
             }
             ExprKind::MemberAccess(m) => {
@@ -630,6 +651,101 @@ impl Simulator {
             } => Self::sva_leaf_is_fill(x) && Self::sva_leaf_is_fill(y),
             _ => false,
         }
+    }
+
+    /// Check the select `base[index]`, or the part select `part` of `base`
+    /// that starts at `index`, both flattened; the cells of `base` are
+    /// `reads[names]`, its variable's first. Err: out of the range (§11.5.1)
+    /// the interpreter and a program can read it differently. The checked
+    /// evaluations need not meet such an index.
+    fn sva_leaf_select(
+        &mut self,
+        base: &Expression,
+        index: &Expression,
+        part: Option<&RangeSelectData>,
+        names: std::ops::Range<usize>,
+        reads: &[(usize, usize)],
+    ) -> Result<(), &'static str> {
+        let constant = names.end == reads.len();
+        let two_state = reads[names]
+            .first()
+            .is_some_and(|&(id, _)| self.signal_two_state.get(id) == Some(&true));
+        if two_state && self.two_state_select_apart(base, index, part, constant, reads) {
+            return Err("two_state_select");
+        }
+        // The right bound of `[l:r]`; the width in `[i +: w]` is never apart.
+        let right = part.map(|r| &*r.right);
+        for bound in std::iter::once(index).chain(right) {
+            if self
+                .pure_compiler()
+                .select_apart_out_of_range(base, bound, part.is_some())
+            {
+                return Err("index_range");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the select of `sva_leaf_select`, of a variable of a type
+    /// declared 2-state or a part of one, can have an index out of the range
+    /// or with x or z bits: it selects 0 then, and a program reads x. An
+    /// index that reads no variable (`constant`) selects the same bits at
+    /// every evaluation, and an unsigned 2-state variable of at most 16 bits
+    /// stays in the range when its lowest and highest values do. An element
+    /// of an unpacked array is 0 in both.
+    fn two_state_select_apart(
+        &mut self,
+        base: &Expression,
+        index: &Expression,
+        part: Option<&RangeSelectData>,
+        constant: bool,
+        reads: &[(usize, usize)],
+    ) -> bool {
+        if let ExprKind::Ident(h) = &base.kind {
+            let name = Self::resolve_hier_name_static(h, &self.module);
+            if !self.signal_name_to_id.contains_key(name.as_str())
+                && self.array_first_id.contains_key(name.as_str())
+            {
+                return false;
+            }
+        }
+        let span = index.span;
+        let ends = if constant {
+            vec![index.clone()]
+        } else {
+            let ExprKind::Ident(h) = &index.kind else {
+                return true;
+            };
+            let name = Self::resolve_hier_name_static(h, &self.module);
+            let Some(&id) = self.signal_name_to_id.get(name.as_str()) else {
+                return true;
+            };
+            let w = self.infer_width(index);
+            if !self.signal_two_state[id] || self.signal_signed[id] || !(1..=16).contains(&w) {
+                return true;
+            }
+            vec![
+                super::event_bits::int_literal(0, span),
+                super::event_bits::int_literal((1 << w) - 1, span),
+            ]
+        };
+        // The value has no x bits, so an x is an index out of the range.
+        ends.into_iter().any(|end| {
+            let select = match part {
+                Some(r) => ExprKind::RangeSelect(Box::new(RangeSelectData {
+                    left: Box::new(end),
+                    ..r.clone()
+                })),
+                None => ExprKind::Index {
+                    expr: Box::new(base.clone()),
+                    index: Box::new(end),
+                },
+            };
+            match self.compile_sva_flat(&Expression::new(select, span), reads) {
+                Ok(prog) => self.run_pure_prog(&prog).has_xz(),
+                Err(_) => true,
+            }
+        })
     }
 
     /// The name a one-argument `SVA_SIG_MARKER` reads. Err: the marker

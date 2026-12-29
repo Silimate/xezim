@@ -1234,6 +1234,46 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// Whether a compiled read of `base[index]`, or with `part` of a part
+    /// select of `base` with the bound `index`, can give bits where the
+    /// interpreter gives none, because the index is out of the range
+    /// (§7.4.6, §11.5.1). An index is taken as a signed number here, so an
+    /// unsigned one of 2^31 or more (`i - 1` when an unsigned `i` is 0,
+    /// §11.8.1), or one wider than 32 bits, can name a negative label or
+    /// start a part select just below the range. A constant bound below 0
+    /// counts too: `r[2:-1]` of rows reads `r[2:0]` here.
+    pub(crate) fn select_apart_out_of_range(
+        &mut self,
+        base: &Expression,
+        index: &Expression,
+        part: bool,
+    ) -> bool {
+        let plain = match self.packed_index_bounds(index) {
+            Some((lo, hi)) => lo >= 0 && hi <= i64::from(i32::MAX),
+            None => {
+                self.expr_signedness(index) == Some(true)
+                    && (1..=32).contains(&self.lrm_self_width(index))
+            }
+        };
+        if plain || part {
+            return !plain;
+        }
+        let mut root = base;
+        while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &root.kind {
+            root = expr;
+        }
+        let mut dims = None;
+        if let ExprKind::Ident(h) = &root.kind {
+            let array = self.lookup_array_name(h).and_then(|n| self.arrays.get(&n));
+            if array.is_some_and(|&(lo, hi, _)| lo.min(hi) < 0) {
+                return true;
+            }
+            dims = self.packed_full_dims_of(h).map(<[_]>::to_vec);
+        }
+        dims.or_else(|| self.member_chain_dims(root))
+            .is_some_and(|dims| dims.iter().any(|&(l, r)| l.min(r) < 0))
+    }
+
     /// Combined guard for the plain bit/range select and store arms: bail
     /// when the base needs a label mapping those arms do not emit. A packed
     /// multi-D Ident base is excluded — its element machinery normalizes

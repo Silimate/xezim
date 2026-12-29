@@ -249,7 +249,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   signed, which the interpreter extends by its sign and the compiler with
   zeros (`refused` counts it under `signed_literal`), or gives a fill literal
   its own width by a cast, `$signed`, `$unsigned` or a replication
-  (`bit'('1)`, `{1{'1}}`, §5.7.1; `fill_literal`); so does the copy a
+  (`bit'('1)`, `{1{'1}}`, §5.7.1; `fill_literal`), or selects bits or a
+  packed row of a 2-state variable (`bit`, `int`, ...) with an index that can
+  leave the range or have x bits, which reads 0 there (§11.5.1) and x in the
+  compiled program (`two_state_select`), or starts a part select, or selects
+  from a range with negative labels, with an index that can wrap below 0
+  (`i - 1` of an unsigned `i`), which reads x and can read bits in the
+  compiled program (`index_range`); so does the copy a
   property with a future sampled-value function makes at each tick. Its
   first four evaluations also run the interpreter; a disagreement leaves the
   boolean there, prints `[PURE-DIVERGE]` and counts in `audit_off`.

@@ -1768,3 +1768,276 @@ endmodule
         &["'{200, 1} '{'hc8, 'h1} '{'hc8, 'h1}"],
     );
 }
+
+/// §7.6, §11.4.5: a row of a fixed-size static array has its declared direction
+/// in a subroutine too, whichever name reaches it. So has a row of a collection
+/// that is declared ascending. Assignments, comparisons, arguments and results
+/// pair the elements from the left.
+#[test]
+fn rows_of_opposite_directions_in_subroutines() {
+    check(
+        r#"package pk;
+  int pa [1][0:2];
+  class C; static int a [1][0:2]; static int d [1][2:0]; endclass
+endpackage
+typedef int up_t [0:2]; typedef int down_t [2:0];
+class S #(int W = 8); static int a [2][0:2]; static int d [2][3:1]; static int q [$][0:2]; endclass
+typedef S#(5) s5;
+class C;
+  static int a [1][0:2]; static int d [1][2:0]; static int q [$][0:2]; static int m [int][1:3]; static int n [][0:2];
+  int ia [1][0:2]; int id [1][2:0];
+  static function int own(); int x [2:0]; x = C::a[0]; return x[2] * 100 + x[1] * 10 + x[0]; endfunction
+  function int mine(); int x [2:0]; x = ia[0]; ia[0] = id[0]; return x[2] * 100 + ia[0][0]; endfunction
+  static function down_t back(); back = C::a[0]; endfunction
+endclass
+module top;
+  C o = new; int dst [2:0], up [0:2];
+  function automatic int down(int x [2:0]); return x[2] * 100 + x[1] * 10 + x[0]; endfunction
+  function automatic int asc(int x [0:2]); return x[0] * 100 + x[1] * 10 + x[2]; endfunction
+  function automatic void copies();
+    int x [2:0]; int y [0:2];
+    x = C::a[0]; y = C::d[0]; $display("T|class %0d %0d", down(x), asc(y));
+    x = pk::C::a[0]; y = pk::C::d[0]; $display("T|package %0d %0d", down(x), asc(y));
+    x = pk::pa[0]; $display("T|variable %0d", down(x));
+    x = s5::a[1]; y = s5::d[1]; $display("T|typedef %0d %0d", down(x), asc(y));
+    x = C::q[0]; $display("T|queue %0d", down(x));
+    x = C::m[7]; $display("T|associative %0d", down(x));
+    x = C::n[0]; $display("T|dynamic %0d", down(x));
+    x = s5::q[0]; $display("T|typedef queue %0d", down(x));
+    x = o.ia[0]; y = o.id[0]; $display("T|object %0d %0d", down(x), asc(y));
+    $display("T|own %0d %0d", C::own(), o.mine()); $display("T|after %0d", asc(o.ia[0]));
+  endfunction
+  function automatic void writes();
+    int x [2:0]; int y [0:2];
+    x = '{7, 8, 9}; y = '{4, 5, 6};
+    C::a[0] = x; C::d[0] = y; $display("T|to class %0d %0d", asc(C::a[0]), C::d[0][2] * 10 + C::d[0][0]);
+    s5::a[1] = x; s5::d[1] = y; $display("T|to typedef %0d %0d", s5::a[1][0] * 10 + s5::a[1][2], s5::d[1][3] * 10 + s5::d[1][1]);
+    C::q[0] = x; C::m[7] = x; C::n[0] = x; $display("T|to rows %0d %0d %0d", C::q[0][0], C::m[7][1], C::n[0][0]);
+    C::a[0] = C::d[0]; $display("T|class to class %0d", C::a[0][0]);
+  endfunction
+  function automatic void compares();
+    int x [2:0]; int y [0:2];
+    C::a[0] = '{1, 2, 3}; C::d[0] = '{1, 2, 3}; C::q[0] = '{1, 2, 3}; x = '{1, 2, 3}; y = '{3, 2, 1};
+    $display("T|equal %b%b%b%b%b", x == C::a[0], C::a[0] == x, C::a[0] == C::d[0], x === C::q[0], C::d[0] == C::q[0]);
+    $display("T|differ %b%b%b%b", y != C::a[0], y == C::d[0], y == C::q[0], x != C::a[0]);
+  endfunction
+  initial begin
+    C::a[0] = '{1, 2, 3}; C::d[0] = '{4, 5, 6}; pk::C::a[0] = '{1, 2, 3}; pk::C::d[0] = '{4, 5, 6}; pk::pa[0] = '{1, 2, 3};
+    s5::a[1] = '{1, 2, 3}; s5::d[1] = '{4, 5, 6}; up = '{1, 2, 3};
+    C::q.push_back(up); C::m[7] = up; C::n = new[1]; C::n[0] = up; s5::q.push_back(up);
+    o.ia[0] = '{1, 2, 3}; o.id[0] = '{4, 5, 6};
+    copies(); C::a[0] = '{1, 2, 3}; dst = C::back(); $display("T|result %0d", down(dst));
+    writes(); compares();
+    C::a[0] = '{1, 2, 3}; dst = C::a[0]; $display("T|process %0d %b", down(dst), dst == C::a[0]);
+  end
+endmodule
+"#,
+        &[
+            "class 123 456",
+            "package 123 456",
+            "variable 123",
+            "typedef 123 456",
+            "queue 123",
+            "associative 123",
+            "dynamic 123",
+            "typedef queue 123",
+            "object 123 456",
+            "own 123 104",
+            "after 456",
+            "result 123",
+            "to class 789 46",
+            "to typedef 79 46",
+            "to rows 7 7 7",
+            "class to class 4",
+            "equal 11111",
+            "differ 1000",
+            "process 123 1",
+        ],
+    );
+}
+
+/// §7.6: in a subroutine, rows declared `[2:0]` of a class's static collection
+/// and of a fixed-size static array keep their indexes in every form of a copy,
+/// also for a class in a package. A copy through a local queue keeps them too.
+#[test]
+fn descending_rows_of_static_collections() {
+    check(
+        r#"typedef int down_t [2:0];
+package pk;
+  class P; static int a [2][2:0]; static int m [int][2:0]; static int q [$][2:0]; endclass
+endpackage
+class C;
+  static int a [2][2:0]; static int m [int][2:0]; static int q [$][2:0]; static int d [][2:0]; static down_t t [int];
+  static function int by_index(int x [2:0]); return x[2] * 100 + x[1] * 10 + x[0]; endfunction
+  static function void copies(bit c);
+    int x [2:0]; down_t l [$];
+    m[1] = C::a[1]; C::m[2] = c ? C::a[1] : C::a[0]; C::m[3] = down_t'(C::a[1]); C::t[1] = down_t'(c ? C::a[1] : C::a[0]);
+    $display("T|m %0d%0d%0d %0d%0d%0d", C::m[1][2], C::m[1][1], C::m[1][0], C::m[2][2], C::m[2][1], C::m[2][0]);
+    $display("T|m %0d%0d%0d %0d%0d%0d", C::m[3][2], C::m[3][1], C::m[3][0], C::t[1][2], C::t[1][1], C::t[1][0]);
+    C::q = {C::q, C::a[1]}; C::d = {C::a[0], C::a[1]};
+    $display("T|q %0d %0d%0d%0d", C::q.size(), C::q[1][2], C::q[1][1], C::q[1][0]);
+    $display("T|d %0d %0d%0d%0d", C::d.size(), C::d[1][2], C::d[1][1], C::d[1][0]);
+    x = C::m[2]; $display("T|x %0d %b%b", by_index(x), C::m[2] == C::a[1], C::a[1] != C::m[1]);
+    l.push_back(C::a[0]); l[0] = C::a[1]; x = l[0]; $display("T|local %0d %b", by_index(x), l[0] == C::a[1]);
+    x = pk::P::m[7]; $display("T|package %0d", by_index(x));
+    C::a[0] = pk::P::m[7]; C::m[4] = c ? pk::P::a[1] : pk::P::a[0];
+    $display("T|package %0d %0d%0d%0d", by_index(C::a[0]), C::m[4][2], C::m[4][1], C::m[4][0]);
+  endfunction
+endclass
+module top;
+  down_t row;
+  initial begin
+    row = '{0, 0, 0}; C::q.push_back(row);
+    for (int i = 0; i < 3; i++) begin
+      C::a[0][i] = 9; C::a[1][i] = 3 - i; pk::P::a[0][i] = 8; pk::P::a[1][i] = 6 - i; pk::P::m[7][i] = 7 - i;
+    end
+    C::copies(1);
+  end
+endmodule
+"#,
+        &[
+            "m 123 123",
+            "m 123 123",
+            "q 2 123",
+            "d 2 123",
+            "x 123 10",
+            "local 123 1",
+            "package 567",
+            "package 567 456",
+        ],
+    );
+}
+
+/// §8.13, §8.25: in a module's function, `E::m[i]` of a class that inherits
+/// from a specialization is the element that the methods of that one use.
+#[test]
+fn inherited_collection_in_a_module_function() {
+    check(
+        r#"class C #(int W = 8);
+  static int m [int][0:2];
+  static function void set(int k); m[k][0] = k; m[k][1] = k + 1; m[k][2] = k + 2; endfunction
+  static function int get(int k); return m[k][0] * 100 + m[k][1] * 10 + m[k][2]; endfunction
+endclass
+class E extends C#(5); endclass
+module top;
+  function automatic int read(int k); return E::m[k][0] * 100 + E::m[k][1] * 10 + E::m[k][2]; endfunction
+  function automatic void write(int k); E::m[k][0] = k; E::m[k][1] = k + 1; E::m[k][2] = k + 2; endfunction
+  initial begin
+    E::set(1); $display("T|read %0d %0d", read(1), E::m.num());
+    write(4); $display("T|write %0d %0d %0d", E::get(4), C#(5)::get(4), C#(5)::m.num());
+    C#(8)::set(6); $display("T|other %0d %0d %0d", read(6), E::m.num(), C#(8)::m.num());
+  end
+endmodule
+"#,
+        &["read 123 1", "write 456 456 2", "other 0 2 1"],
+    );
+}
+
+/// §8.9, §8.25: in an object's method, the elements of a static collection of
+/// struct rows are in the class's store, as the whole rows are. §23.9: a
+/// struct that the method declares hides the collection.
+#[test]
+fn struct_rows_in_an_objects_method() {
+    check(
+        r#"typedef struct {int a; bit [7:0] b;} s_t; typedef s_t row_t [0:2];
+class C #(int W = 8);
+  static s_t q [$][0:2]; static s_t d [][0:2]; static s_t m [int][0:2]; static s_t p [$];
+  function void set(int k);
+    s_t v; v = '{k + 2, 8'(k + 3)};
+    q[k][0] = '{k, 8'(k + 1)}; q[k][1] = v; d[k][0] = '{k, 8'(k + 1)}; d[k][1] = v; m[k][0] = '{k, 8'(k + 1)}; m[k][1] = v;
+  endfunction
+  function void hidden(int k, s_t q); s_t p; p.a = k; p.b = 9; q.a = k + 1; $display(" %0d:%0d %0d:%0d", p.a, p.b, q.a, q.b); endfunction
+  function void row(int k); row_t x; x = q[k]; show(x); x = d[k]; show(x); x = m[k]; show(x); $write("\n"); endfunction
+  static function void srow(int k); row_t x; x = q[k]; show(x); x = d[k]; show(x); x = m[k]; show(x); $write("\n"); endfunction
+  function void elem(int k); $display(" %0d:%0d %0d:%0d %0d:%0d", q[k][0].a, q[k][1].b, d[k][0].a, d[k][1].b, m[k][0].a, m[k][1].b); endfunction
+  static function void show(row_t x); $write(" %0d:%0d %0d:%0d", x[0].a, x[0].b, x[1].a, x[1].b); endfunction
+endclass
+module top;
+  C#(5) c = new; C#(6) o = new; row_t x; s_t v;
+  initial begin
+    repeat (2) begin C#(5)::q.push_back(x); C#(6)::q.push_back(x); end C#(5)::p.push_back('{0, 0});
+    C#(5)::d = new[2]; C#(6)::d = new[2];
+    c.set(1); o.set(0);
+    $write("T|object"); c.row(1); $write("T|static"); C#(5)::srow(1); $write("T|element"); c.elem(1); $write("T|other"); o.row(0);
+    $display("T|process %0d:%0d %0d:%0d %0d:%0d", C#(5)::q[1][0].a, C#(5)::q[1][1].b, C#(5)::d[1][0].a, C#(5)::d[1][1].b, C#(5)::m[1][0].a, C#(5)::m[1][1].b);
+    x[0] = '{21, 22}; x[1] = '{23, 24}; C#(5)::q[0] = x; C#(5)::d[0] = x; C#(5)::m[0] = x;
+    $write("T|copied"); c.elem(0); $write("T|copied"); c.row(0);
+    v = '{3, 4}; $write("T|local"); c.hidden(7, v);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "object 1:2 3:4 1:2 3:4 1:2 3:4",
+            "static 1:2 3:4 1:2 3:4 1:2 3:4",
+            "element 1:4 1:4 1:4",
+            "other 0:1 2:3 0:1 2:3 0:1 2:3",
+            "process 1:4 1:4 1:4",
+            "copied 21:24 21:24 21:24",
+            "copied 21:22 23:24 21:22 23:24 21:22 23:24",
+            "local 7:9 8:4",
+        ],
+    );
+}
+
+/// §6.24.3, §11.4.11: a cast of a value of as many bits as the row, in the
+/// selected arm of a conditional, keeps the value. With an x condition each
+/// element that both arms agree on stays, and any other is the type's default.
+#[test]
+fn casts_in_the_arms_of_a_conditional() {
+    check(
+        r#"typedef bit [7:0] row_t [2]; typedef logic [7:0] log_t [2];
+class C;
+  static row_t cm [int]; static row_t cq [$];
+  static function void f(bit c, row_t x); cm[1] = c ? row_t'(16'h1234) : x; cq[0] = c ? x : row_t'(16'h5678); endfunction
+  static function void g(bit c, row_t x); C::cm[2] = c ? x : row_t'(16'h5678); endfunction
+endclass
+typedef struct {int z; log_t f;} st_t;
+module top;
+  row_t m [int], q [$], d [], x; log_t l [int], y; bit c; logic u = 1'bx; int calls; st_t st, sa [2];
+  function automatic bit cond(bit b); calls++; return b; endfunction
+  function automatic log_t lf(int v); calls++; lf[0] = v; lf[1] = 8'h34; endfunction
+  initial begin
+    x = '{8'h12, 8'hbb}; y = '{8'h12, 8'hbb}; q.push_back(x); d = new[1]; C::cq.push_back(x); c = 1;
+    m[0] = c ? row_t'(16'h1234) : x; m[1] = !c ? row_t'(16'h1234) : x; $display("T|then %h%h %h%h", m[0][0], m[0][1], m[1][0], m[1][1]);
+    m[2] = c ? x : row_t'(16'h1234); m[3] = !c ? x : row_t'(16'h1234); $display("T|else %h%h %h%h", m[2][0], m[2][1], m[3][0], m[3][1]);
+    m[4] = c ? row_t'(16'h1234) : row_t'(16'h5678); m[5] = !c ? row_t'(16'h1234) : row_t'(16'h5678); $display("T|both %h%h %h%h", m[4][0], m[4][1], m[5][0], m[5][1]);
+    m[6] = c ? (!c ? x : row_t'(16'h1234)) : x; m[7] = (!c ? x : c ? (row_t'(16'h4321)) : x); $display("T|nested %h%h %h%h", m[6][0], m[6][1], m[7][0], m[7][1]);
+    m[8] = row_t'(c ? row_t'(16'h1234) : x); m[9] = cond(1) ? row_t'(16'h1234) : x; $display("T|once %h%h %h%h %0d", m[8][0], m[8][1], m[9][0], m[9][1], calls);
+    q[0] = c ? row_t'(16'h1234) : x; d[0] = c ? row_t'(16'h5678) : x; $display("T|stores %h%h %h%h", q[0][0], q[0][1], d[0][0], d[0][1]);
+    q.push_back(c ? row_t'(16'h1234) : x); q.push_front(row_t'(16'h5678)); $display("T|pushed %0d %h%h %h%h", q.size(), q[2][0], q[2][1], q[0][0], q[0][1]);
+    m = '{3: c ? row_t'(16'h1234) : x}; $display("T|item %0d %h%h", m.num(), m[3][0], m[3][1]);
+    C::f(1, x); C::cq.push_back(x); $display("T|methods %h%h %h%h", C::cm[1][0], C::cm[1][1], C::cq[0][0], C::cq[0][1]);
+    C::f(0, x); $display("T|methods %h%h %h%h", C::cm[1][0], C::cm[1][1], C::cq[0][0], C::cq[0][1]);
+    C::g(1, x); $display("T|scoped %h%h", C::cm[2][0], C::cm[2][1]);
+    C::g(0, x); $display("T|scoped %h%h", C::cm[2][0], C::cm[2][1]);
+    l[0] = u ? log_t'(16'h1234) : y; l[1] = u ? y : log_t'(16'h34bb); l[2] = u ? log_t'(16'h1234) : log_t'(16'h1234); $display("T|x %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1]);
+    l[3] = log_t'(u ? 16'h1234 : 16'h1235); l[4] = c ? (u ? log_t'(16'h1234) : y) : y; l[5] = u ? (c ? log_t'(16'h1234) : y) : y; $display("T|x inside %h%b %h%h %h%h", l[3][0], l[3][1], l[4][0], l[4][1], l[5][0], l[5][1]);
+    calls = 0; l[6] = u ? lf(8'h12) : log_t'(16'h1234); l[7] = u ? '{8'h12, 8'h34} : log_t'(16'h12ff); $display("T|x arms %h%h %h%h %0d", l[6][0], l[6][1], l[7][0], l[7][1], calls);
+    m[4] = u ? row_t'(16'h1234) : x; l[8] = u ? y : l[6]; $display("T|x default %h%h %h%h", m[4][0], m[4][1], l[8][0], l[8][1]);
+    st.f = y; sa[1].f = '{8'h12, 8'h34}; l[9] = u ? st.f : sa[1].f; l[10] = u ? log_t'(16'h34bb) : st.f; l[11] = u ? log_t'(st.f) : (u ? sa[1].f : st.f); $display("T|x members %h%h %h%h %h%h", l[9][0], l[9][1], l[10][0], l[10][1], l[11][0], l[11][1]);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "then 1234 12bb",
+            "else 12bb 1234",
+            "both 1234 5678",
+            "nested 1234 4321",
+            "once 1234 1234 1",
+            "stores 1234 5678",
+            "pushed 3 1234 5678",
+            "item 1 1234",
+            "methods 1234 12bb",
+            "methods 12bb 5678",
+            "scoped 12bb",
+            "scoped 5678",
+            "x 12xx xxbb 1234",
+            "x inside 120011010x 12xx 12xx",
+            "x arms 1234 12xx 1",
+            "x default 1200 12xx",
+            "x members 12xx xxbb 12xx",
+        ],
+    );
+}

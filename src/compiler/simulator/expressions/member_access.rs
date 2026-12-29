@@ -389,6 +389,38 @@ impl Simulator {
         {
             return v;
         }
+        // §6.19/§8.6: an enum literal (or class parameter) selected
+        // through a receiver whose DECLARED class declares it —
+        // `h.self().BUSY`, `(w.p).BUSY`. It is not an object property,
+        // so the property paths below read 0; literals and parameters
+        // are registered as `Class::NAME` parameters. A real property
+        // of the same name wins.
+        if let Some(decl) = self.declared_receiver_class(expr) {
+            let mut cur = Some(decl.as_str());
+            let mut guard = 0;
+            while let Some(cname) = cur {
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+                let Some(cd) = self.module.classes.get(cname) else {
+                    break;
+                };
+                if cd.properties.contains_key(&member.name)
+                    || cd.methods.contains_key(&member.name)
+                {
+                    break;
+                }
+                if let Some(v) = self
+                    .module
+                    .parameters
+                    .get(&format!("{}::{}", cname, member.name))
+                {
+                    return v.clone();
+                }
+                cur = cd.extends.as_deref();
+            }
+        }
         // §8.25 / §10.9: a member of a struct-typed class VALUE PARAMETER or
         // class `localparam` read through class-scope resolution
         // (`C#()::Cfg.Member`, `pkg::C::LP.Member`, bare `Cfg.Member` in a
@@ -472,7 +504,12 @@ impl Simulator {
         // exhaustion.
         if let Some((key, su)) = self.coll_assoc_struct_elem(expr) {
             let cell = format!("{}.{}", key, member.name);
-            if let Some(v) = self.get_signal_value_by_name(&cell) {
+            if !self.member_of_missing_elem(&key)
+                && let Some(v) = self.get_signal_value_by_name(&cell)
+            {
+                return v;
+            }
+            if let Some(v) = self.compound_default_leaf(&key, &member.name) {
                 return v;
             }
             if let Some(w) = self.coll_field_width(&su, &member.name) {
@@ -634,10 +671,9 @@ impl Simulator {
             // LOCAL unpacked-struct array element is only in the latter),
             // so consult both — `sa[1].a` read 0 while `%p` showed 2.
             if let Some(mut v) = hit {
-                // §7.10.1: an unknown leaf may belong to a queue element
-                // past the end.
-                if v.has_xz()
-                    && let Some(d) = self.missing_leaf_default(expr, &member.name, &base_flat)
+                // §7.10.1: even a fully known leaf can be stale after deletion.
+                if base_flat.ends_with(']')
+                    && let Some(d) = self.missing_leaf_default(&member.name, &base_flat)
                 {
                     return d;
                 }
@@ -700,13 +736,9 @@ impl Simulator {
         {
             let base_name = match &expr.kind {
                 ExprKind::Ident(h) => Some(self.resolve_hier_name(h).clone()),
-                ExprKind::Index { expr: base, .. } => {
-                    if let ExprKind::Ident(h) = &base.kind {
-                        Some(self.resolve_hier_name(h).clone())
-                    } else {
-                        None
-                    }
-                }
+                // An indexed receiver (`q[i].size`) selects the element, not
+                // the outer collection; do not fall back to `q.size`.
+                ExprKind::Index { .. } => None,
                 _ => None,
             };
             if let Some(base) = base_name {
@@ -1487,7 +1519,9 @@ impl Simulator {
             // §7.10.2.1 (queue).
             {
                 let mname = member.name.as_str();
-                if mname == "size" || mname == "num" {
+                let receiver_is_indexed = matches!(expr.kind, ExprKind::Index { .. })
+                    || matches!(expr.kind, ExprKind::Ident(ref h) if h.path.iter().any(|s| !s.selects.is_empty()));
+                if (mname == "size" || mname == "num") && !receiver_is_indexed {
                     if let Some(scoped) = self.instance_assoc_member(&name) {
                         // Associative array: count live keys
                         // (`<h>#<name>[<key>` prefix).
@@ -1708,6 +1742,11 @@ impl Simulator {
             // property, so dispatch to a same-named parameterless
             // function if the class declares one (e.g. `if (port.size < 1)`).
             let cls = self.heap[handle].as_ref().map(|i| i.class_name.to_string());
+            if let Some(cn) = cls.as_deref()
+                && let Some(value) = self.class_enum_member(cn, &member.name)
+            {
+                return value;
+            }
             match cls {
                 Some(cn) if self.class_bare_method(&cn, &member.name) => {
                     let res = self.exec_method_call(handle, &member.name, &[]);

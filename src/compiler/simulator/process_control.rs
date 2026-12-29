@@ -189,6 +189,9 @@ impl Simulator {
         let mut to_kill: HashSet<usize> = HashSet::default();
         to_kill.insert(pid);
         to_kill.extend(self.collect_fork_descendants(pid));
+        if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_END_OF_THREAD) != 0 {
+            self.vpi_threads_ended(to_kill.iter().copied());
+        }
         for &p in &to_kill {
             if !self.finished_pids.contains(&p) {
                 self.killed_pids.insert(p);
@@ -211,6 +214,7 @@ impl Simulator {
             self.event_queue.remove_pid(p);
         }
         self.event_waiters.remove_pids(&to_kill);
+        for pid in &to_kill { self.wait_order_remaining.remove(pid); }
         self.instance_event_waiters.remove_pids(to_kill.iter());
         self.condition_waiters.retain(|(p, _)| !to_kill.contains(p));
         self.ready_condition_waiters
@@ -418,8 +422,12 @@ impl Simulator {
                 Some(expiry) => expiry,
                 None => self.time, // event/condition: re-evaluate immediately
             };
-            self.event_queue
-                .schedule(schedule_time, pid, info.continuation);
+            if schedule_time == self.time {
+                self.wake_now(pid, info.continuation);
+            } else {
+                self.event_queue
+                    .schedule(schedule_time, pid, info.continuation);
+            }
         } else if self.is_always_block_pid(pid) {
             self.suspended_pids.remove(&pid);
         }
@@ -438,8 +446,7 @@ impl Simulator {
         for i in to_wake.into_iter().rev() {
             let waiter = self.await_waiters.remove(i);
             if !self.killed_pids.contains(&waiter.waiter_pid) {
-                self.event_queue
-                    .schedule(self.time, waiter.waiter_pid, waiter.continuation);
+                self.wake_now(waiter.waiter_pid, waiter.continuation);
             }
         }
     }
@@ -459,6 +466,10 @@ impl Simulator {
                 }
             }
         }
+        // §18.14.1: dynamic threads draw their seeds at creation, before
+        // sibling scheduling can affect which child receives which seed.
+        let stream = self.process_rng(parent).child_stream();
+        self.proc_rng.insert(child, stream);
         self.parent_children.entry(parent).or_default().push(child);
     }
 
@@ -556,8 +567,7 @@ impl Simulator {
             if !self.local_stack.is_empty() || !self.this_stack.is_empty() {
                 self.trampolined_pids.insert(waiter.parent_pid);
             }
-            self.event_queue
-                .schedule(self.time, waiter.parent_pid, waiter.continuation);
+            self.wake_now(waiter.parent_pid, waiter.continuation);
         }
     }
 
@@ -631,6 +641,7 @@ impl Simulator {
         if !self.process_parents.contains_key(&pid) {
             return;
         }
+        self.proc_rng.remove(&pid);
         // These diagnostics may attribute a queued write after its child
         // ends. Annex D.9: a restart can also revive it; origins are not saved.
         if self.checkpoint_requested
@@ -700,6 +711,7 @@ impl Simulator {
         // scan on exit.
         self.forever_cont_cache.retain(|&(p, _, _, _, _), _| p != pid);
         self.forever_sens_cache.retain(|&(p, _), _| p != pid);
+        self.vif_sens_cache.waits.retain(|&(p, _), _| p != pid);
     }
 
     /// §24.3: program process `pid` has ended. When it was the last of its
@@ -801,6 +813,9 @@ impl Simulator {
     pub(super) fn child_finished(&mut self, child_pid: usize) {
         if is_intra_nba_pid(child_pid) {
             return;
+        }
+        if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_END_OF_THREAD) != 0 {
+            self.vpi_threads_ended([child_pid]);
         }
         self.release_fork_process_metadata(child_pid);
         self.release_resume_markers(child_pid);
@@ -907,8 +922,7 @@ impl Simulator {
             if !self.local_stack.is_empty() || !self.this_stack.is_empty() {
                 self.trampolined_pids.insert(waiter.parent_pid);
             }
-            self.event_queue
-                .schedule(self.time, waiter.parent_pid, waiter.continuation);
+            self.wake_now(waiter.parent_pid, waiter.continuation);
         }
     }
 }

@@ -3026,8 +3026,8 @@ impl Simulator {
         Some((mdt, udims))
     }
 
-    /// The declared type and fixed unpacked dimensions of property `prop` of
-    /// class `cn` or an ancestor; `None` for a queue, dynamic, associative or
+    /// The declared type and (left, right) fixed unpacked dimensions of property
+    /// `prop` of class `cn` or an ancestor; `None` for a queue, dynamic, associative or
     /// parameter-sized property.
     pub(super) fn class_property_decl_type(
         &self,
@@ -3047,6 +3047,8 @@ impl Simulator {
                     || cd.assoc_properties.contains_key(prop)
                     || cd.array_of_coll_properties.contains_key(prop)
                     || cd.param_sized_props.contains_key(prop)
+                    || cd.static_collections.iter().any(|(n, ..)| n == prop)
+                    || cd.prop_coll_shapes.contains_key(prop)
                 {
                     return None;
                 }
@@ -3054,8 +3056,21 @@ impl Simulator {
                     shape.clone()
                 } else if let Some(&(lo, hi, _)) = cd.array_properties.get(prop) {
                     vec![(lo, hi)]
+                } else if let Some((shape, _)) = cd.static_nd_arrays.get(prop) {
+                    // §8.9: static array properties have their own tables.
+                    shape.clone()
+                } else if let Some(&(_, lo, hi, _)) =
+                    cd.static_fixed_arrays.iter().find(|(n, ..)| n == prop)
+                {
+                    vec![(lo, hi)]
                 } else {
                     Vec::new()
+                };
+                // §7.4.2: those tables hold (low, high); a descending
+                // dimension keeps its declared direction here.
+                let udims = match cd.array_prop_decl_dims.get(prop) {
+                    Some(dims) if dims.len() == udims.len() => dims.clone(),
+                    _ => udims,
                 };
                 return Some((cd.property_types.get(prop)?.clone(), udims));
             }

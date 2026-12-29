@@ -98,6 +98,9 @@ impl Simulator {
         {
             return self.vif_operand(&stripped);
         }
+        if let Some(inst) = self.bound_iface_name(e) {
+            return Some(Some(inst.to_string()));
+        }
         if let Some((bound, _)) = self.vif_member_operand(e) {
             return Some(bound);
         }
@@ -393,13 +396,15 @@ impl Simulator {
             return None;
         }
         let scope_hint = self.name_resolve_hint.borrow();
-        let scope = scope_hint.as_deref()?;
-        if self.is_interface_instance(head)
-            || !self
-                .instance_by_path(scope)
-                .is_some_and(|i| i.def_name == head)
-        {
+        let mut scope = scope_hint.as_deref()?;
+        if self.is_interface_instance(head) {
             return None;
+        }
+        // A selected child can already be the active scope during a
+        // write. Resolve the qualifier at the nearest enclosing instance
+        // of that definition (§23.8).
+        while !self.instance_by_path(scope).is_some_and(|i| i.def_name == head) {
+            scope = scope.rsplit_once('.')?.0;
         }
         let mut path = Self::iface_path_segs(scope, e.span);
         path.extend(h.path[1..].iter().cloned());
@@ -1250,20 +1255,71 @@ impl Simulator {
             && self
                 .vif_member_leaves
                 .get_or_init(|| {
-                    self.module.var_decl_types.as_map().iter()
-                        .filter_map(|(name, dt)| {
-                            let (_, leaf) = name.rsplit_once('.')?;
-                            Self::dt_is_virtual_iface(dt, &self.module).then(|| leaf.to_string())
-                        })
-                        .collect()
+                    let mut leaves = HashSet::default();
+                    let types = self.module.var_decl_types.as_map();
+                    for (name, dt) in types.iter() {
+                        if let Some((_, leaf)) = name.rsplit_once('.')
+                            && Self::dt_is_virtual_iface(dt, &self.module)
+                        {
+                            leaves.insert(leaf.to_string());
+                        }
+                        self.collect_vif_member_leaves(dt, &mut leaves);
+                    }
+                    // The members of an element of an array of structures
+                    // have no declaration of their own.
+                    for (_, dt) in self.module.typedef_types.iter() {
+                        self.collect_vif_member_leaves(dt, &mut leaves);
+                    }
+                    leaves
                 })
                 .contains(name)
+    }
+
+    fn collect_vif_member_leaves(&self, dt: &DataType, leaves: &mut HashSet<String>) {
+        let DataType::Struct(su) = dt else {
+            return;
+        };
+        for member in &su.members {
+            if Self::dt_is_virtual_iface(&member.data_type, &self.module) {
+                leaves.extend(member.declarators.iter().map(|d| d.name.name.clone()));
+            }
+            self.collect_vif_member_leaves(&member.data_type, leaves);
+        }
     }
 
     // §25.9, §7.2: unpacked struct members are individual signals. Store
     // the interface token there so a whole-struct copy also copies the handle.
     fn vif_member_store(&self, e: &Expression) -> Option<(String, Option<String>)> {
-        let leaf = match &e.kind {
+        let (name, cell) = self.vif_member_cell(e)?;
+        let types = &self.module.var_decl_types;
+        let dt = (types.get(&cell).or_else(|| types.get(&name)))
+            .or_else(|| self.flat_path_type_ref(&cell))?;
+        if self.has_array_entry(&cell)
+            || self.module.arrays_2d.contains_key(&cell)
+            || self.module.arrays_nd.contains_key(&cell)
+            || self.vif_collection_sized_at_run_time(&cell)
+            || cell != name && self.get_signal_value_by_name(&cell).is_none()
+        {
+            return None;
+        }
+        match self.typedef_chain_scoped(dt) {
+            DataType::Interface { modport, .. } => {
+                Some((cell, modport.as_ref().map(|mp| mp.name.clone())))
+            }
+            _ if self.is_virtual_iface_type(dt) => Some((cell, None)),
+            _ => None,
+        }
+    }
+
+    /// The member of an unpacked structure that `e` names, if a virtual
+    /// interface may be one of that name: its own name, and that of what `e`
+    /// selects (`s.x` and `s[1].x[0]` of `struct {virtual ifc x[2];} s[2]`).
+    fn vif_member_cell(&self, e: &Expression) -> Option<(String, String)> {
+        let mut member = e;
+        while let ExprKind::Index { expr, .. } = &member.kind {
+            member = expr;
+        }
+        let leaf = match &member.kind {
             ExprKind::Ident(h) if h.path.len() > 1 => h.path.last()?.name.name.as_str(),
             ExprKind::MemberAccess(bx_member_access15) => { let member = &bx_member_access15.member; member.name.as_str() },
             _ => return None,
@@ -1271,42 +1327,89 @@ impl Simulator {
         if !self.vif_member_leaf(leaf) {
             return None;
         }
-        let root = Self::member_path_head(e)?;
+        let mut root = member;
+        let root = loop {
+            match &root.kind {
+                ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => root = expr,
+                ExprKind::MemberAccess(m) => root = &m.expr,
+                ExprKind::Ident(h) => break &h.path.first()?.name.name,
+                _ => return None,
+            }
+        };
         if self.frame_get(root).is_some() {
             return None;
         }
-        let flat;
-        let h = match &e.kind {
-            ExprKind::Ident(h) => h,
-            _ => {
-                flat = Self::member_chain_as_flat_ident(e)?;
-                match &flat.kind {
-                    ExprKind::Ident(h) => h,
-                    _ => return None,
-                }
-            }
+        let (mut path, mut cell) = (Vec::new(), String::new());
+        self.vif_member_path(e, &mut path, &mut cell)?;
+        let flat = Self::hier_ident_expr(path, e.span);
+        let ExprKind::Ident(h) = &flat.kind else {
+            return None;
         };
         let name = self.resolve_hier_name(h).into_owned();
-        if self.frame_get(&name).is_some() {
-            return None;
-        }
-        let dt = self.module.var_decl_types.get(&name)?;
-        if self.has_array_entry(&name)
-            || self.module.arrays_2d.contains_key(&name)
-            || self.module.arrays_nd.contains_key(&name)
-            || self.has_dynamic_array(&name)
-            || self.has_queue_var(&name)
-            || self.has_assoc_entry(&name)
-        {
-            return None;
-        }
-        match self.typedef_chain_scoped(dt) {
-            DataType::Interface { modport, .. } => {
-                Some((name, modport.as_ref().map(|mp| mp.name.clone())))
+        let written = h
+            .path
+            .iter()
+            .map(|s| s.name.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        let cell = if cell == written {
+            name.clone()
+        } else if let Some(scope) = name.strip_suffix(written.as_str()) {
+            format!("{scope}{cell}")
+        } else {
+            // A member of an element of an array of structures is known by
+            // its full name only.
+            let flat = Self::flat_name_ident(cell, e.span);
+            let ExprKind::Ident(h) = &flat.kind else {
+                return None;
+            };
+            self.resolve_hier_name(h).into_owned()
+        };
+        self.frame_get(&cell).is_none().then_some((name, cell))
+    }
+
+    /// The members that `e` names, without the indices, and the same with
+    /// each index's value.
+    fn vif_member_path(
+        &self,
+        e: &Expression,
+        path: &mut Vec<crate::ast::expr::HierPathSegment>,
+        cell: &mut String,
+    ) -> Option<()> {
+        use std::fmt::Write;
+        match &e.kind {
+            ExprKind::Paren(inner) => self.vif_member_path(inner, path, cell)?,
+            ExprKind::Ident(h) if h.root.is_none() => {
+                for seg in &h.path {
+                    if !cell.is_empty() {
+                        cell.push('.');
+                    }
+                    cell.push_str(&seg.name.name);
+                    for select in &seg.selects {
+                        write!(cell, "[{}]", self.eval_scalar_self(select)?).ok()?;
+                    }
+                    path.push(crate::ast::expr::HierPathSegment {
+                        selects: Vec::new(),
+                        ..seg.clone()
+                    });
+                }
             }
-            _ if self.is_virtual_iface_type(dt) => Some((name, None)),
-            _ => None,
+            ExprKind::MemberAccess(m) => {
+                self.vif_member_path(&m.expr, path, cell)?;
+                write!(cell, ".{}", m.member.name).ok()?;
+                path.push(crate::ast::expr::HierPathSegment {
+                    name: m.member.clone(),
+                    selects: Vec::new(),
+                    scoped: false,
+                });
+            }
+            ExprKind::Index { expr, index } => {
+                self.vif_member_path(expr, path, cell)?;
+                write!(cell, "[{}]", self.eval_scalar_self(index)?).ok()?;
+            }
+            _ => return None,
         }
+        Some(())
     }
 
     fn vif_member_operand(&self, e: &Expression) -> Option<(Option<String>, Option<String>)> {
@@ -1661,7 +1764,13 @@ impl Simulator {
         // per-element alias `indexed_iface_alias_for` looks up never existed:
         // the bind silently became a value copy and every later
         // `varr[0].data` access read x.
+        // An element of an array of several dimensions (`varr[1][0]`) has the
+        // same store.
         if let ExprKind::Index { expr: base, .. } = &lvalue.kind {
+            let mut base = base;
+            while let ExprKind::Index { expr, .. } = &base.kind {
+                base = expr;
+            }
             if let ExprKind::Ident(h) = &base.kind {
                 if h.path.len() == 1 && h.path[0].selects.is_empty() {
                     let name = h.path[0].name.name.as_str();
@@ -1957,6 +2066,9 @@ impl Simulator {
             self.set_signal_value_by_name(&format!("{}[{}]", collection, index), value);
             return true;
         }
+        // §9.4.3: a `wait (h.vif.a)` reads the handle too, so binding it again
+        // makes the condition due for another look.
+        note_store_write(name_key(slot.1.split('[').next().unwrap_or(&slot.1)));
         // RHS resolution (LRM §25.9):
         //   - `null` clears the binding so `vif == null` reads true again
         //     (a stale binding otherwise kept it non-null after re-assignment).
@@ -2042,6 +2154,9 @@ impl Simulator {
             && let Some(stripped) = self.strip_package_lvalue(rvalue)
         {
             return self.resolve_vif_rhs_name(&stripped);
+        }
+        if let Some(inst) = self.bound_iface_name(rvalue) {
+            return Some(inst.to_string());
         }
         if let Some(local) = self.strip_own_definition_name(rvalue) {
             return self.resolve_vif_rhs_name(&local);
@@ -3018,7 +3133,10 @@ impl Simulator {
                 return Some(aliased);
             }
         }
-        None
+        // §23.6: `top.i.cb` and `$root.top.i.cb` are `i.cb`, whose key does
+        // not carry the top module's name.
+        Self::rooted_clocking_key(&self.module, segs)
+            .filter(|key| self.clocking_meta.contains_key(key))
     }
 
     /// §14.3, §7.2: a dotted path that names a clockvar followed by members
@@ -3194,38 +3312,120 @@ impl Simulator {
         if self.clocking_array_leaves.is_empty() {
             return None;
         }
-        let leaf = match &base.kind {
-            ExprKind::MemberAccess(bx_member_access31) => { let member = &bx_member_access31.member; member.name.as_str() },
+        let mut inner = base;
+        while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &inner.kind {
+            inner = expr;
+        }
+        let leaf = match &inner.kind {
+            ExprKind::MemberAccess(m) => m.member.name.as_str(),
             ExprKind::Ident(h) => h.path.last()?.name.name.as_str(),
             _ => return None,
         };
         if !self.clocking_array_leaves.contains(leaf) {
             return None;
         }
-        let segs = Self::flatten_member_path(base)?;
-        let (leaf, owner) = segs.split_last()?;
-        let owner: Vec<&str> = owner.iter().map(String::as_str).collect();
-        let cb = self.resolve_clocking_key(&owner)?;
-        // Samples are keyed by the clocking-visible name, which for a block
-        // of an instance is the net's path (`bus.ready[0]`).
-        let prefix = format!("{}[", leaf);
-        let is_elem_of = |k: &str| k.rsplit('.').next().is_some_and(|l| l.starts_with(&prefix));
-        if !self
-            .clocking_snapshots
-            .get(&cb)?
-            .keys()
-            .any(|k| is_elem_of(k))
+        let (array, mut indices, exact) = self.clocking_array_chain(base)?;
+        indices.push(index);
+        // `cb.v[1][2]` on a one-dimensional array is a bit of element 1: the
+        // caller takes it from that element's sample.
+        if exact
+            && indices.len() == array.dims + 1
+            && let ExprKind::Index { expr: elem, index: last } = &base.kind
+            && self.module.packed_struct_fields.contains_key(array.net.as_str())
         {
+            // A bit of a packed structure, numbered down to 0 (§7.2.1).
+            let sampled = self.clocking_array_elem_read(elem, last)?;
+            let bit = self.eval_expr(index);
+            return Some(match bit.to_i64().filter(|_| !bit.has_xz()) {
+                Some(i) if (0..i64::from(sampled.width)).contains(&i) => {
+                    sampled.range_select(i as usize, i as usize)
+                }
+                _ => Value::all_x(1),
+            });
+        }
+        if !exact || indices.len() != array.dims {
             return None;
         }
-        let iv = self.eval_expr(index);
-        let i = iv.to_i64().filter(|_| !iv.has_xz())?;
-        let elem = format!("{}{}]", prefix, i);
-        self.clocking_snapshots
-            .get(&cb)?
+        let mut select = String::new();
+        for index in indices {
+            use std::fmt::Write as _;
+            let iv = self.eval_expr(index);
+            let i = iv.to_i64().filter(|_| !iv.has_xz())?;
+            let _ = write!(select, "[{i}]");
+        }
+        if let Some(v) = self
+            .clocking_snapshots
+            .get(&array.cb)
+            .and_then(|snap| snap.get(&format!("{}{select}", array.vis)))
+        {
+            return Some(v.clone());
+        }
+        // Before the first clocking event the element holds its type's
+        // default, as the hidden sample does.
+        let hidden = array.sample() + &select;
+        let &id = self.signal_name_to_id.get(hidden.as_str())?;
+        Some(self.signal_table[id].clone())
+    }
+
+    /// §14.3, §7.2: a member of a packed-structure element of an array
+    /// clocking input (`cb.v[1].x`), taken from the element's sample.
+    pub(super) fn clocking_array_member_read(&mut self, e: &Expression) -> Option<Value> {
+        if self.clocking_array_leaves.is_empty() {
+            return None;
+        }
+        // The path split at the array element: the element, and the member
+        // names after it.
+        let mut members: Vec<&str> = Vec::new();
+        let mut cur = e;
+        while let ExprKind::MemberAccess(m) = &cur.kind {
+            members.push(&m.member.name);
+            cur = &m.expr;
+        }
+        let elem = match &cur.kind {
+            ExprKind::Index { .. } => cur.clone(),
+            ExprKind::Ident(h) if members.is_empty() => {
+                let at = h.path.iter().rposition(|s| !s.selects.is_empty())?;
+                members.extend(h.path[at + 1..].iter().rev().map(|s| s.name.name.as_str()));
+                let mut base = (**h).clone();
+                base.path.truncate(at + 1);
+                let selects = std::mem::take(&mut base.path[at].selects);
+                base.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+                base.cached_resolved_name = crate::ast::cache::NameCache::new();
+                let base = Expression::new(ExprKind::Ident(Box::new(base)), e.span);
+                selects.into_iter().fold(base, |expr, index| {
+                    Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(expr),
+                            index: Box::new(index),
+                        },
+                        e.span,
+                    )
+                })
+            }
+            _ => return None,
+        };
+        if members.is_empty() {
+            return None;
+        }
+        let ExprKind::Index { expr: base, index } = &elem.kind else {
+            return None;
+        };
+        let (array, _, _) = self.clocking_array_chain(base)?;
+        let sampled = self.clocking_array_elem_read(base, index)?;
+        members.reverse();
+        let member = members.join(".");
+        let &(_, off, w) = self
+            .module
+            .packed_struct_fields
+            .get(array.net.as_str())?
             .iter()
-            .find(|(k, _)| k.rsplit('.').next() == Some(elem.as_str()))
-            .map(|(_, v)| v.clone())
+            .find(|(m, _, _)| *m == member)?;
+        if w == 0 || off + w > sampled.width {
+            return None;
+        }
+        let mut v = sampled.range_select((off + w - 1) as usize, off as usize);
+        v.is_signed = self.struct_member_signed(&array.net, &member);
+        Some(v)
     }
 
     pub(super) fn try_clocking_signal_read(&self, segs: &[&str]) -> Option<Value> {
@@ -4240,6 +4440,12 @@ impl Simulator {
                 self.vif_named_target(Some(owner), &member.name, None)
             }
             ExprKind::Index { expr: base, index } => {
+                // §7.2: an element of a structure's member.
+                if self.vif_tokens_stored
+                    && let Some((bound, modport)) = self.vif_member_operand(recv)
+                {
+                    return bound.map(|bound| (bound, modport));
+                }
                 // §8.25 / §25.10: a specialized static collection stores
                 // interface tokens under its per-specialization key.
                 if self.vif_tokens_stored
@@ -5128,6 +5334,10 @@ impl Simulator {
             return None;
         }
         let qualified = format!("{}::{}", pkg, name);
+        // §26.3: P::f cannot enable a local blocking task named f.
+        if self.module.functions.contains_key(&qualified) {
+            return None;
+        }
         self.task_decl_rc(&qualified)
             .or_else(|| self.task_decl_rc(&name))
     }
@@ -5282,7 +5492,8 @@ impl Simulator {
     /// value assignment never records a bogus alias.
     /// Could `lv` be an element of a multi-dimensional vif array — two or
     /// more index selects (nested or on one segment) down to a name some
-    /// class declares as a vif property? A cheap name gate, no evaluation.
+    /// class declares as a vif property, or to a variable that is such an
+    /// array? A cheap name gate, no evaluation.
     pub(super) fn vif_nd_elem_lvalue(&self, lv: &Expression) -> bool {
         if self.module.interfaces.is_empty() {
             return false;
@@ -5298,10 +5509,389 @@ impl Simulator {
                 depth >= 2 && self.vif_prop_name_possible(&member.name)
             }
             ExprKind::Ident(h) => h.path.last().is_some_and(|s| {
-                depth + s.selects.len() >= 2 && self.vif_prop_name_possible(&s.name.name)
+                depth + s.selects.len() >= 2
+                    && (self.vif_prop_name_possible(&s.name.name)
+                        || h.path.len() == 1 && self.vif_array_rank(&s.name.name) == depth)
             }),
             _ => false,
         }
+    }
+
+    /// §10.9.1, §7.6: assign an array of virtual interfaces of several
+    /// dimensions, a row of one, or an array of them in a structure, from an
+    /// assignment pattern or another such array.
+    pub(super) fn bind_vif_array_aggregate(
+        &mut self,
+        lvalue: &Expression,
+        rvalue: &Expression,
+    ) -> bool {
+        let Some(bound) = self.capture_vif_array(lvalue, rvalue, 2) else {
+            return false;
+        };
+        for (elem, inst) in bound {
+            let operand = Self::bound_iface_expr(inst.as_deref(), elem.span);
+            let stmt = Statement::new(
+                StatementKind::BlockingAssign {
+                    lvalue: elem.clone(),
+                    rvalue: operand.clone(),
+                },
+                elem.span,
+            );
+            self.exec_stmt_blocking_assign(&stmt, &elem, &operand);
+        }
+        true
+    }
+
+    /// Each element of the array of virtual interfaces `lvalue` with the
+    /// instance that `rvalue` gives it. Every operand is read before any
+    /// element is bound, since `x = '{x[1], x[0]}` can name what it
+    /// replaces. `None` for anything else, or an array variable of fewer
+    /// than `min_rank` dimensions.
+    pub(super) fn capture_vif_array(
+        &mut self,
+        lvalue: &Expression,
+        rvalue: &Expression,
+        min_rank: usize,
+    ) -> Option<Vec<(Expression, Option<String>)>> {
+        if !self.any_vif_possible()
+            || !matches!(
+                Self::unparen(rvalue).kind,
+                ExprKind::AssignmentPattern(_)
+                    | ExprKind::Ident(_)
+                    | ExprKind::Index { .. }
+                    | ExprKind::MemberAccess(_)
+            )
+        {
+            return None;
+        }
+        let dims = self.vif_row_dims(lvalue, min_rank)?;
+        let mut elems = Vec::new();
+        if !self.collect_vif_elems(lvalue, &dims, rvalue, &mut elems) {
+            return None;
+        }
+        Some(
+            elems
+                .into_iter()
+                .map(|(elem, operand)| (elem, self.vif_named_now(&operand)))
+                .collect(),
+        )
+    }
+
+    /// The dimensions left of `e`, a fixed-size array of virtual interfaces
+    /// or a row of one, as declared: a variable or a class property of at
+    /// least `min_rank` dimensions, or a member of a structure.
+    fn vif_row_dims(&self, e: &Expression, min_rank: usize) -> Option<Vec<(i64, i64)>> {
+        let mut depth = 0;
+        let mut root = e;
+        while let ExprKind::Index { expr, .. } = &root.kind {
+            depth += 1;
+            root = expr;
+        }
+        let (dims, of_structure) = self.vif_array_dims(root)?;
+        let ranked = of_structure || dims.len() >= min_rank;
+        (ranked && depth < dims.len()).then(|| dims[depth..].to_vec())
+    }
+
+    /// The dimensions of the fixed-size array of virtual interfaces `root`,
+    /// a variable, a class property or a member of a structure, and whether
+    /// it is the last.
+    fn vif_array_dims(&self, root: &Expression) -> Option<(Vec<(i64, i64)>, bool)> {
+        let member = match &root.kind {
+            ExprKind::Ident(h) if h.path.last()?.selects.is_empty() => {
+                h.path.last()?.name.name.as_str()
+            }
+            ExprKind::MemberAccess(m) => m.member.name.as_str(),
+            _ => return None,
+        };
+        if let ExprKind::Ident(h) = &root.kind
+            && h.path.len() == 1
+            && self.vif_array_rank(member) > 0
+        {
+            return (!self.vif_collection_sized_at_run_time(member))
+                .then(|| self.fixed_array_dims(member))?
+                .map(|dims| (dims, false));
+        }
+        let owner = match &root.kind {
+            _ if !self.vif_prop_name_possible(member) => None,
+            ExprKind::Ident(h) if h.path.len() == 1 => {
+                let this = self
+                    .this_stack
+                    .last()
+                    .copied()
+                    .flatten()
+                    .filter(|&h| h != 0);
+                this.and_then(|h| Some(self.heap.get(h)?.as_ref()?.class_name.as_str()))
+            }
+            ExprKind::Ident(h) => self
+                .vif_owner_of_path(&h.path[..h.path.len() - 1])
+                .map(|o| o.0),
+            ExprKind::MemberAccess(m) => self.vif_owner_of_expr(&m.expr).map(|o| o.0),
+            _ => None,
+        };
+        if let Some(class) = owner {
+            let (decl, _) = self.class_vif_decl(class, member)?;
+            let cd = self.module.classes.get(decl)?;
+            return (cd.array_prop_decl_dims.get(member))
+                .or_else(|| cd.array_nd_properties.get(member).map(|a| &a.0))
+                .or_else(|| cd.static_nd_arrays.get(member).map(|a| &a.0))
+                .map(|dims| (dims.clone(), false));
+        }
+        let cell = self.vif_member_cell(root)?.1;
+        let (dt, dims) = self.flat_path_dim_bounds(&cell)?;
+        if !self.is_virtual_iface_type(&dt) || self.vif_collection_sized_at_run_time(&cell) {
+            return None;
+        }
+        dims.map(|dims| (dims, true))
+    }
+
+    /// The declared dimensions of the fixed-size unpacked array `name`.
+    fn fixed_array_dims(&self, name: &str) -> Option<Vec<(i64, i64)>> {
+        let m = &self.module;
+        let ranges = match (
+            m.arrays_nd.get(name),
+            m.arrays_2d.get(name),
+            m.arrays.get(name),
+        ) {
+            (Some((dims, _)), ..) => dims.clone(),
+            (_, Some((a, b, _)), _) => vec![*a, *b],
+            (.., Some((lo, hi, _))) if m.descending_arrays.contains(name) => vec![(*hi, *lo)],
+            (.., Some((lo, hi, _))) => vec![(*lo, *hi)],
+            _ => return None,
+        };
+        match m.unpacked_decl_dims.get(name) {
+            Some(dims) if dims.len() == ranges.len() => Some(dims.to_vec()),
+            _ => Some(ranges),
+        }
+    }
+
+    /// The dimension of the array of interface instances that `e` names.
+    fn iface_array_dims(&self, e: &Expression) -> Option<(i64, i64)> {
+        let ExprKind::Ident(h) = &e.kind else {
+            return None;
+        };
+        let [only] = h.path.as_slice() else {
+            return None;
+        };
+        let name = only.name.name.as_str();
+        let count = self.iface_instance_array(name)?.len() as i64;
+        let declared = self
+            .module
+            .unpacked_decl_dims
+            .get(name)
+            .and_then(|d| d.first().copied());
+        let dims = declared.unwrap_or((0, count - 1));
+        self.is_interface_instance(&format!("{name}[{}]", dims.0))
+            .then_some(dims)
+    }
+
+    /// Pair each element of `target`, of dimensions `dims`, with its operand
+    /// in `value`, left to right.
+    fn collect_vif_elems(
+        &self,
+        target: &Expression,
+        dims: &[(i64, i64)],
+        value: &Expression,
+        out: &mut Vec<(Expression, Expression)>,
+    ) -> bool {
+        let Some(((left, right), rest)) = dims.split_first() else {
+            out.push((target.clone(), value.clone()));
+            return true;
+        };
+        let count = left.abs_diff(*right) as usize + 1;
+        let at = |base: &Expression, (left, right): (i64, i64), k: usize| {
+            let index = if left <= right {
+                left + k as i64
+            } else {
+                left - k as i64
+            };
+            Expression::new(
+                ExprKind::Index {
+                    expr: Box::new(base.clone()),
+                    index: Box::new(Self::int_literal_expr(index, base.span)),
+                },
+                base.span,
+            )
+        };
+        let value = Self::unparen(value);
+        let operands: Vec<Expression> = match &value.kind {
+            ExprKind::AssignmentPattern(items)
+                if items.len() == count
+                    && items
+                        .iter()
+                        .all(|i| matches!(i, AssignmentPatternItem::Ordered(_))) =>
+            {
+                items.iter().map(|i| i.expr().clone()).collect()
+            }
+            ExprKind::AssignmentPattern(items) => match items.as_slice() {
+                [AssignmentPatternItem::Default(e)] => {
+                    let each = if rest.is_empty() {
+                        e.clone()
+                    } else {
+                        value.clone()
+                    };
+                    vec![each; count]
+                }
+                _ => return false,
+            },
+            _ => {
+                let from = match self.vif_row_dims(value, 1) {
+                    Some(from) if from.len() == dims.len() => from[0],
+                    None if rest.is_empty() => match self.iface_array_dims(value) {
+                        Some(from) => from,
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+                if from.0.abs_diff(from.1) as usize + 1 != count {
+                    return false;
+                }
+                (0..count).map(|k| at(value, from, k)).collect()
+            }
+        };
+        (operands.iter().enumerate()).all(|(k, operand)| {
+            self.collect_vif_elems(&at(target, (*left, *right), k), rest, operand, out)
+        })
+    }
+
+    /// §25.10: the number of fixed unpacked dimensions of the variable `name`
+    /// when it is an array of virtual interfaces, else 0.
+    fn vif_array_rank(&self, name: &str) -> usize {
+        let m = &self.module;
+        let vif = (m.var_decl_types.get(name)).is_some_and(|dt| self.is_virtual_iface_type(dt));
+        if !vif {
+            0
+        } else if let Some(shape) = m.arrays_nd.get(name) {
+            shape.0.len()
+        } else if m.arrays_2d.contains_key(name) {
+            2
+        } else {
+            usize::from(m.arrays.contains_key(name))
+        }
+    }
+
+    /// The interface instance that `e` names, when it is the name
+    /// `bound_iface_expr` gives one.
+    fn bound_iface_name<'e>(&self, e: &'e Expression) -> Option<&'e str> {
+        let ExprKind::Ident(h) = &e.kind else {
+            return None;
+        };
+        let [only] = h.path.as_slice() else {
+            return None;
+        };
+        (h.root == Some(crate::ast::expr::HierRoot::Root)
+            && self.is_interface_instance(&only.name.name))
+        .then_some(only.name.name.as_str())
+    }
+
+    /// §25.9: an operand that names interface instance `inst`, or null, in
+    /// every scope.
+    pub(super) fn bound_iface_expr(inst: Option<&str>, span: crate::ast::Span) -> Expression {
+        let Some(inst) = inst else {
+            return Expression::new(ExprKind::Null, span);
+        };
+        Self::resolved_iface_expr(
+            vec![crate::ast::expr::HierPathSegment {
+                name: crate::ast::Identifier {
+                    name: inst.to_string(),
+                    span,
+                },
+                selects: Vec::new(),
+                scoped: false,
+            }],
+            span,
+        )
+    }
+
+    /// §25.9: is `lv` one virtual interface: a variable, an element of an
+    /// array of them, a class property or a structure member?
+    fn names_one_vif(&self, lv: &Expression) -> bool {
+        let mut depth = 0;
+        let mut root = lv;
+        while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &root.kind {
+            depth += usize::from(matches!(root.kind, ExprKind::Index { .. }));
+            root = expr;
+        }
+        if let ExprKind::Ident(h) = &root.kind
+            && let [only] = h.path.as_slice()
+            && only.selects.is_empty()
+        {
+            let name = self.vif_variable_name(&only.name.name);
+            if (self.module.var_decl_types.get(name.as_ref()))
+                .is_some_and(|dt| self.is_virtual_iface_type(dt))
+            {
+                return !self.vif_collection_sized_at_run_time(&name)
+                    && self.vif_array_rank(&name) == depth;
+            }
+        }
+        if self.vif_member_store(lv).is_some() {
+            return true;
+        }
+        // A property of an object. A variable of an instance (`u.i`) can have
+        // the name of a property and of an interface instance.
+        let property = match &root.kind {
+            ExprKind::Ident(h) => h.path.last().map(|s| s.name.name.as_str()),
+            ExprKind::MemberAccess(m) => Some(m.member.name.as_str()),
+            _ => None,
+        };
+        property.is_some_and(|p| self.vif_prop_name_possible(p))
+            && !Self::flatten_member_path(root)
+                .is_some_and(|segs| self.signal_name_to_id.contains_key(segs.join(".").as_str()))
+            && (self.vif_operand(lv).is_some()
+                || depth > 1
+                    && self
+                        .vif_array_dims(root)
+                        .is_some_and(|(d, _)| d.len() == depth))
+    }
+
+    fn vif_collection_sized_at_run_time(&self, name: &str) -> bool {
+        self.has_dynamic_array(name) || self.has_queue_var(name) || self.has_assoc_entry(name)
+    }
+
+    /// §10.4.2, §9.4.5: the interface instance that `lhs <= rhs`, or an
+    /// assignment with a timing control of its own, binds to the virtual
+    /// interface `lhs`, taken when the statement runs; `Some(None)` for null.
+    /// `None` when `lhs` is no virtual interface.
+    pub(super) fn capture_vif_rhs(
+        &mut self,
+        lhs: &Expression,
+        rhs: &Expression,
+    ) -> Option<Option<String>> {
+        if !self.any_vif_possible() || !self.names_one_vif(lhs) {
+            return None;
+        }
+        Some(self.vif_named_now(rhs))
+    }
+
+    /// The interface instance that the operand `rhs` names now.
+    pub(super) fn vif_named_now(&mut self, rhs: &Expression) -> Option<String> {
+        let mut rhs = Self::unparen(rhs);
+        while let ExprKind::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } = &rhs.kind
+        {
+            let taken = self.eval_expr(condition).is_true();
+            rhs = Self::unparen(if taken { then_expr } else { else_expr });
+        }
+        match &rhs.kind {
+            ExprKind::Null => None,
+            ExprKind::Call(_) => {
+                self.last_vif_return = None;
+                self.pending_vif_return = None;
+                let value = self.eval_expr(rhs);
+                let pending = self.pending_vif_return.take();
+                self.last_vif_return.take().or(pending).or_else(|| {
+                    let token = value.to_u64()?;
+                    self.iface_by_token(token).map(str::to_string)
+                })
+            }
+            _ => match self.vif_operand_eval(rhs) {
+                Some(bound) => bound,
+                None => self.resolve_vif_rhs_name_strict(rhs),
+            },
+        }
+        .filter(|inst| !inst.is_empty())
     }
 
     /// §25.3: the instance paths of the interface instance ARRAY `base`
@@ -5617,5 +6207,122 @@ impl Simulator {
         self.virtual_iface_bindings
             .get(&(handle, prop.to_string()))
             .map(|(n, _)| n.clone())
+    }
+}
+
+impl Simulator {
+    pub(super) fn vm_vif_read(
+        &mut self,
+        owner: usize,
+        read: &super::bytecode::VifSignalRead,
+    ) -> Option<Value> {
+        use super::bytecode::{VifAccess, VifSource};
+        let owned;
+        if let VifAccess::CopyTo {
+            receiver,
+            property,
+            modport,
+        } = &read.access
+        {
+            let target = self.vm_regs[*receiver as usize].to_u64().unwrap_or(0) as usize;
+            if owner == 0 && self.null_this_property_fault(owner, &read.property) {
+                return Some(Value::zero(1));
+            }
+            note_store_write(name_key(property));
+            let slot = (target, property.clone());
+            match self.virtual_iface_binding_get(owner, &read.property) {
+                Some((path, _)) => {
+                    let binding = (path.clone(), modport.clone());
+                    self.virtual_iface_bindings.insert(slot, binding);
+                }
+                None => {
+                    self.virtual_iface_bindings.remove(&slot);
+                }
+            }
+            return Some(Value::zero(1));
+        }
+        if matches!(read.access, VifAccess::Token) && matches!(read.source, VifSource::Instance) {
+            let token = self
+                .virtual_iface_binding_get(owner, &read.property)
+                .map_or(0, |(path, _)| Self::iface_handle_token(path));
+            return Some(Value::from_u64(token, 32));
+        }
+        let bound = match &read.source {
+            VifSource::Register(reg) => {
+                self.iface_by_token(self.vm_regs[*reg as usize].to_u64()?)?
+            }
+            VifSource::Instance => {
+                let (path, port) = self.virtual_iface_binding_get(owner, &read.property)?;
+                if port.is_some() && matches!(read.access, VifAccess::Store(..)) {
+                    return None;
+                }
+                path.as_str()
+            }
+            VifSource::Static(class) => {
+                owned = self.static_vif_binding_of_scope(class, &read.property, None)?;
+                &owned
+            }
+            VifSource::Element(reg) => {
+                let index = self.vm_regs[*reg as usize].to_index()?;
+                let store = self.handle_collection_name(owner, &read.property)?;
+                let token = self
+                    .get_signal_value_by_name(&format!("{store}[{index}]"))?
+                    .to_u64()?;
+                self.iface_by_token(token)?
+            }
+        };
+        match read.access {
+            VifAccess::Token => return Some(Value::from_u64(Self::iface_handle_token(bound), 32)),
+            VifAccess::Function => {
+                let name = format!("{bound}.{}", read.leaf);
+                return Some(self.call_scoped_subroutine(&name, &[]));
+            }
+            VifAccess::Memory(reg) => {
+                let index = self.vm_regs[reg as usize].to_index()?;
+                return self.lookup_signal_value(&format!("{bound}.{}[{index}]", read.leaf));
+            }
+            _ => {}
+        }
+        let id = if let Some((path, id)) = read.cached.get()
+            && path == bound
+        {
+            *id
+        } else {
+            let name = format!("{bound}.{}", read.leaf);
+            let id = *self.signal_name_to_id.get(name.as_str())?;
+            read.cached.get_or_init(|| (bound.to_string(), id));
+            id
+        };
+        if let VifAccess::Store(src, part) = read.access {
+            if self.forced_signals.contains_key(&id) {
+                return None;
+            }
+            if part.is_some()
+                && self
+                    .module
+                    .packed_full_dims
+                    .get(self.id_to_name.get(id)?.as_ref())
+                    .is_some_and(|dims| dims.len() != 1 || dims[0].1 != 0 || dims[0].0 < 0)
+            {
+                return None;
+            }
+            let src = &self.vm_regs[src as usize];
+            let value = if let Some((hi, lo)) = part {
+                let mut merged = self.signal_table[id].clone();
+                let w = hi - lo + 1;
+                merged.copy_bits_from(lo as usize, &src.resize_for_assign(w), 0, w as usize);
+                merged
+            } else {
+                src.clone()
+            };
+            self.store_named_cell(id, value);
+            return Some(Value::zero(1));
+        }
+        let value = &self.signal_table[id];
+        Some(if let VifAccess::Packed(off, w) = read.access {
+            value.range_select((off + w - 1) as usize, off as usize)
+        } else {
+            value.clone()
+        })
     }
 }

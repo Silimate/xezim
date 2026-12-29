@@ -828,7 +828,7 @@ impl Simulator {
                         mask,
                     } => {
                         let lo = v!(*i);
-                        let p = if x!(*i) != 0 || lo + *w as u64 > *sw as u64 {
+                        let p = if x!(*i) != 0 || lo.saturating_add(*w as u64) > *sw as u64 {
                             (0, *mask)
                         } else {
                             let (v, x) = Self::raw_bits_slice(
@@ -844,6 +844,7 @@ impl Simulator {
                         sig,
                         i,
                         s,
+                        iw,
                         w,
                         sw,
                         mask,
@@ -852,15 +853,29 @@ impl Simulator {
                         sig,
                         i,
                         s,
+                        iw,
                         w,
                         sw,
                         mask,
                     } => {
-                        let lo = v!(*i);
-                        if x!(*i) == 0 && lo + *w as u64 <= *sw as u64 {
-                            let (id, lo, hi) =
-                                (*sig as usize, lo as u32, lo as u32 + *w as u32 - 1);
-                            let (pv, px) = (v!(*s) & mask, x!(*s) & mask);
+                        // §11.5.1: only the bits inside the signal are
+                        // written. This executor can't bail, so it clips.
+                        let base = if *iw == 0 {
+                            i64::try_from(v!(*i)).unwrap_or(i64::MAX)
+                        } else {
+                            let sh = 64 - u32::from(*iw);
+                            ((v!(*i) << sh) as i64) >> sh
+                        };
+                        let end = base.saturating_add(*w as i64).min(*sw as i64);
+                        let lo = base.max(0);
+                        if x!(*i) == 0 && lo < end {
+                            let cut = (lo - base) as u32;
+                            let keep = u64::MAX >> (64 - (end - lo));
+                            let (pv, px) = (
+                                (v!(*s) & mask) >> cut & keep,
+                                (x!(*s) & mask) >> cut & keep,
+                            );
+                            let (id, lo, hi) = (*sig as usize, lo as u32, end as u32 - 1);
                             let nba = matches!(insn, TsInsn::RangeStoreNbaDyn { .. });
                             match (nba, *sw > 64) {
                                 (false, true) => self.ts_wide_range_store(id, lo, hi, pv, px),
@@ -1081,8 +1096,10 @@ impl Simulator {
                     TsInsn::Fallback(..)
                     | TsInsn::QualViolation(..)
                     | TsInsn::QualCheck(..)
+                    | TsInsn::DivS { .. }
                     | TsInsn::WaitEdge { .. }
                     | TsInsn::WaitDelayRaw { .. }
+                    | TsInsn::WaitDelayInt { .. }
                     | TsInsn::WRedOr { .. }
                     | TsInsn::WRedAnd { .. }
                     | TsInsn::WSel { .. }
@@ -1109,8 +1126,25 @@ impl Simulator {
                     | TsInsn::WElemLoad(..)
                     | TsInsn::WElemStore(..)
                     | TsInsn::WElemStoreNba(..)
-                    // Not undoable; the lowering keeps such streams off
-                    // this executor (`tsx_insn_ok`).
+                    // Real blocks stay off this executor (`tsx_insn_ok`).
+                    | TsInsn::FAdd { .. }
+                    | TsInsn::FSub { .. }
+                    | TsInsn::FMul { .. }
+                    | TsInsn::FDiv { .. }
+                    | TsInsn::FAddC { .. }
+                    | TsInsn::FSubC { .. }
+                    | TsInsn::FMulC { .. }
+                    | TsInsn::FCmp { .. }
+                    | TsInsn::FNeg { .. }
+                    | TsInsn::FNz { .. }
+                    | TsInsn::IToF { .. }
+                    | TsInsn::FToI { .. }
+                    | TsInsn::FMath { .. }
+                    | TsInsn::RealTime { .. }
+                    | TsInsn::TimeInt { .. }
+                    | TsInsn::FStore { .. }
+                    | TsInsn::FStoreNba { .. }
+                    | TsInsn::FElemStore(..)
                     | TsInsn::DelayNba(..) => return false,
                 }
             }

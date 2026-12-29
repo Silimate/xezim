@@ -12,9 +12,12 @@ mod class_methods;
 mod collections;
 mod const_eval;
 mod expressions;
+mod vif;
+mod struct_cells;
 mod fallbacks;
 mod inlining;
 mod locals;
+pub(super) use locals::stmt_children;
 mod lookup;
 pub(in crate::compiler) use lookup::package_subroutine_key;
 mod loops;
@@ -104,6 +107,9 @@ pub(crate) const OPEN_WIDTH: u32 = u32::MAX;
 /// Immutable admission facts shared by all method compiles in one design.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MethodAdmission {
+    /// Non-static virtual interface properties and concrete interface paths.
+    pub vif_types: HashMap<String, HashMap<String, String>>,
+    pub vif_instances: HashMap<String, Vec<String>>,
     /// class-perf writeback: non-input (output/inout/ref) formal positions,
     /// keyed by the class that DECLARES the method. Keying by class (not by
     /// bare method name) stops names that un-related classes share (one
@@ -124,6 +130,12 @@ pub(crate) struct MethodAdmission {
     /// the context width of a compiled `recv.field = rhs`. Strings, reals,
     /// handles and parameter-sized fields are absent (stored self-determined).
     pub instance_field_widths: HashMap<String, HashMap<String, u32>>,
+    /// §7.2.1, §7.4.1: how the declared range of each integral instance
+    /// field places a select through a handle, per declared class
+    /// (`class_prop_range`): `Some((left, right))`, or None for a `[W-1:0]`
+    /// range whose width is fixed per specialization. A field missing here
+    /// has a range the compiler does not place.
+    pub instance_field_ranges: HashMap<String, HashMap<String, Option<(i64, i64)>>>,
     /// Declared width of each UNPACKED-STRUCT instance-property member cell
     /// (`p.<member>`) per declared class, for the struct-member fast path
     /// (`p.a` read/write loads a `ClassMemberRef::struct_cell`). Only
@@ -132,6 +144,9 @@ pub(crate) struct MethodAdmission {
     /// property in this map is an unpacked struct; its member leaf names
     /// carry the dotted `<prop>.<member>` cell key. Each cell maps to its
     /// width and signedness.
+    pub package_cells: HashMap<String, String>,
+    pub struct_parameters: HashSet<(String, String)>,
+    pub struct_shapes: HashMap<String, HashMap<String, StructShape>>,
     pub instance_struct_cell_widths: HashMap<String, HashMap<String, (u32, bool)>>,
     /// Precomputed `ClassLayout` slot index per `(declared_class, field_name)`
     /// for O(1) hinted `LoadClassMember` / `StoreClassMember`.
@@ -181,13 +196,15 @@ pub(crate) struct MethodAdmission {
 pub(crate) struct ClassColls {
     /// §7.4.5: selecting these members once still yields an unpacked row.
     pub row_members: HashSet<String>,
+    /// Fixed arrays admit element access but have no queue builtins.
+    pub fixed_elements: HashSet<String>,
     pub members: HashSet<String>,
     /// Queues and dynamic arrays: a `foreach` index is a plain integer.
     pub dense: HashSet<String>,
     /// Collections of integral elements, by the elements' declared sign.
     pub signed_elems: HashSet<String>,
     pub unsigned_elems: HashSet<String>,
-    /// Declared element width of the integral collection members.
+    /// Declared integral element width, or zero for reads requiring the interpreter.
     pub elem_widths: HashMap<String, u32>,
 }
 
@@ -401,10 +418,25 @@ pub(super) struct PreboundCompiledMethod {
     /// relational/arith operands): the interpreter routes those through the
     /// `string_signals` registry, which the compiled block cannot see.
     pub string_formals: std::rc::Rc<HashSet<String>>,
+    /// §7.2, §13.5.2: input formals stored member-wise in the activation
+    /// frame (a type parameter bound to an unpacked struct). The body only
+    /// passes them whole to subroutine calls, whose binder reads them from
+    /// the frame by name (`CallMethodData::frame_args`).
+    #[serde(default)]
+    pub frame_formals: std::rc::Rc<HashSet<String>>,
+    /// §7.2, §13.5.2: the leaves of the frame formals that the body reads
+    /// member by member (`t.a`), as (frame key, kind), in register order
+    /// after the formals. Each is seeded from the frame entry of its key,
+    /// which the binder filled (`frame_leaf_seeds`).
+    #[serde(default)]
+    pub frame_leaves: std::rc::Rc<Vec<(String, LocalKind)>>,
     /// class-perf collection-return: the return type is a queue / unsized
     /// dynamic array — the body returns via the `pending_ret_collection`
     /// side channel; the result cell is a width-0 passthrough.
     pub is_collection_result: bool,
+    /// §13.4.1: the return type is `real` / `realtime`: a width-0 cell the
+    /// compiled `return` converts to real, seeded from the frame.
+    pub is_real_result: bool,
     /// §8.25: the return type is a bare type parameter of the class
     /// (`function T get();`), bound to neither a class nor a string: its
     /// width comes with each call.
@@ -567,6 +599,13 @@ struct LocalArrayBank {
     /// (an enum, packed struct or packed array of `bit` or `int`): a store
     /// drops x and z, and a read at an invalid index gives 0.
     two_state: bool,
+    /// §7.4.2: a two-dimensional local (`real a [0:1][0:2]`) is one bank of
+    /// `len` registers laid out row-major: `(row_len, inner_lo)` gives the
+    /// second dimension, and `lo` / `descending` describe the first. Every
+    /// one-index access to such a bank declines; `a[i][j]` addresses element
+    /// `(i - lo) * row_len + (j - inner_lo)`. The flag: the second range is
+    /// written descending.
+    cols: Option<(usize, i64, bool)>,
 }
 
 /// A formal declared as a packed array of a packed struct
@@ -788,6 +827,11 @@ pub struct BytecodeCompiler<'a> {
     insns: Vec<Insn>,
     next_reg: u32,
     register_overflow: bool,
+    /// §11.5.1, §11.6.1: set when `infer_lhs_width` met a part-select
+    /// target whose bounds it could not fold. The assignment's context width
+    /// is then unknown, so the statement must not compile; the per-statement
+    /// driver and the continuous-assignment entry refuse it.
+    lhs_width_unresolved: std::cell::Cell<bool>,
     signal_name_to_id: &'a NameMap,
     signal_signed: &'a [bool],
     signal_widths: &'a [u32],
@@ -806,6 +850,11 @@ pub struct BytecodeCompiler<'a> {
     array_nd_first_id: Option<&'a HashMap<Arc<str>, (usize, Vec<(i64, i64)>)>>,
     widths: &'a dyn SignalWidthLookup,
     pub bail_reason: Option<&'static str>,
+    /// True when the compiler is lowering the body of an `always_comb` /
+    /// `always_latch` / `always @*` block for the settling path (a comb
+    /// item). A function with effects does not inline there (§13.4): the
+    /// block can run more than once per time step.
+    pub comb_block: bool,
     /// When true, unsupported statements emit `StmtFallback` instead of
     /// failing compilation. Safe for edge blocks where the AST interpreter's
     /// statement path is the same one used by the non-compiled fallback.
@@ -832,6 +881,19 @@ pub struct BytecodeCompiler<'a> {
     pkg_enum_consts_ref: Option<&'a HashMap<String, Value>>,
     /// Enum literals visible in the method's lexical class (before global names).
     pub(crate) method_enum_constants: HashMap<String, Value>,
+    /// §13.5.2: the method's frame formals (`PreboundCompiledMethod::
+    /// frame_formals`), and the register each was bound to. A call actual
+    /// naming one whole becomes a frame argument of the call; any other
+    /// read of it bails.
+    pub(crate) method_frame_formal_names: HashSet<String>,
+    method_frame_formals: HashMap<String, RegId>,
+    /// §7.2, §13.5.2: the leaves of the method's struct frame formals the
+    /// body reads (`PreboundCompiledMethod::frame_leaves`), as (frame key,
+    /// kind). The body names each as a one-segment identifier
+    /// (`struct_formal_leaves::leaf_local_name`); it is a register local
+    /// seeded from the frame entry of its key, laid out right after the
+    /// formals.
+    pub(crate) method_frame_leaves: Vec<(String, LocalKind)>,
     /// `Class::MEMBER` enum literals of every class (method mode).
     pub(crate) class_scoped_enums: Option<std::rc::Rc<HashMap<String, Value>>>,
     /// Process-FSM mode (roadmap 11-12): statement-level `#delay` and
@@ -873,6 +935,9 @@ pub struct BytecodeCompiler<'a> {
     /// `.member` on them lowers to a heap access. Scalar formals/locals are
     /// already in `local_var_regs`; only class-typed ones need this set.
     method_handle_names: std::collections::HashSet<String>,
+    /// The conditional compiled next is an operand beside a handle, so it
+    /// gives one too, whatever its own arms show (§11.4.11).
+    handle_operand: bool,
     /// class-perf P2 (typed handle roots): local/formal name -> declared
     /// class; resolves dispatch chains rooted at handle locals statically.
     method_handle_local_types: HashMap<String, String>,
@@ -995,6 +1060,24 @@ pub struct BytecodeCompiler<'a> {
     /// type-parameter properties for the compiled method's own class, avoiding
     /// cloning the design-wide `handle_member_types` map.
     handle_member_types_override: Option<(&'a str, &'a HashMap<String, String>)>,
+    // §8.14: only bare receivers resolve through the VM's lexical class.
+    pub(crate) lexical_collections: HashSet<String>,
+    pub(crate) lexical_elements: HashSet<String>,
+    pub(crate) value_parameters: HashSet<String>,
+    pub(crate) member_sequences: HashMap<String, u32>,
+    // §7.2, §12.7.3: element projections, resolved against the live specialization.
+    pub(crate) root_helper_decls: Option<&'a xezim_core::decl_types::DeclTypeMap>,
+    pub(crate) bound_shapes: HashMap<String, StructShape>,
+    pub(crate) scalar_fields: HashMap<(String, String), (u32, bool, bool)>,
+    pub(crate) fixed_cells: HashMap<String, (String, usize, u32, bool)>,
+    pub(crate) row_pushes: HashMap<String, bool>,
+    pub(crate) matrix_members: HashMap<String, bool>,
+    pub(crate) loop_indices: Vec<(String, RegId)>,
+    pub(crate) loop_fields: HashMap<String, (String, bool, HashSet<String>)>,
+    pub(crate) indexed_fields: HashMap<String, u32>,
+    pub(crate) class_foreach_bounds: HashMap<String, Vec<(i64, i64)>>,
+    pub(crate) vif_registers: HashMap<String, String>,
+    pub(crate) vif_functions: Option<&'a HashMap<String, FunctionDeclaration>>,
     pub(crate) method_admission: Option<std::rc::Rc<MethodAdmission>>,
     /// Per-specialization instance field widths and signedness for `this` when
     /// the class chain has value parameters (where `MethodAdmission` cannot
@@ -1004,6 +1087,7 @@ pub struct BytecodeCompiler<'a> {
     /// Formal declarations supply the same local select metadata as body locals.
     method_formal_types: Option<&'a [crate::ast::decl::FunctionPort]>,
     /// The implicit result is a local of the declared return type too.
+    pub(crate) method_return_two_state: Option<bool>,
     method_return_type: Option<&'a crate::ast::types::DataType>,
     /// Register holding the (implicit) function result cell, so `return` and
     /// `f = ...` writes land where the method-mode prologue reads the result.
@@ -1024,6 +1108,9 @@ pub struct BytecodeCompiler<'a> {
     /// the result Value (a byte vector) passes through untouched — the Return
     /// handler tolerates an absent width and skips the Resize.
     method_result_is_string: bool,
+    /// §13.4.1: the method returns `real` / `realtime`: the result cell is
+    /// a real local and `return e` converts `e` to real.
+    method_result_is_real: bool,
     /// class-perf collection-return: the method's return type is a queue /
     /// unsized dynamic array. `return '{…}` literals lower to `RetCollection`
     /// (side-channel hand-off); other return expression forms bail.
@@ -1033,6 +1120,11 @@ pub struct BytecodeCompiler<'a> {
     /// variables, statics) are unresolvable storage for the compiled block
     /// — any read of one declines the whole body (see the Ident arm).
     free_function_mode: bool,
+    /// §13.4, §23.6: the instance scope of the module-scope helper being
+    /// compiled in free-function mode (`top.u` for `top.u.note`, `""` for a
+    /// helper of a top-level module or the compilation unit); `None` for a
+    /// package function or a class method.
+    pub module_helper_scope: Option<String>,
     /// Set while a trial lowering runs whose fallbacks may be rolled back
     /// (`compile_incdec_as_assign`): `XEZIM_FALLBACK_SITES` stays quiet.
     fallback_trace_muted: bool,
@@ -1138,6 +1230,14 @@ pub struct BytecodeCompiler<'a> {
     /// are read-only for the compiled statement; writes leave compilation so
     /// the process interpreter can preserve full local-lifetime semantics.
     process_local_names: HashSet<String>,
+    /// §13.4: the expression being compiled runs exactly once, with every
+    /// call in it evaluated once and in source order
+    /// (`calls_evaluated_once`): an `if` condition or the right-hand side of
+    /// a blocking assignment to a variable. There a function that writes
+    /// module state or calls a task may inline (`compile_pure_call`) in a
+    /// block that is not a comb block; its effects then run exactly where
+    /// and as often as the interpreter's call would.
+    impure_inline_ok: bool,
     /// Declared type of each register-backed local that an AST fallback may
     /// carry (see `FbLocal`), keyed by its register. A local bound without an
     /// entry (an unsupported type, a process-frame import) makes any fallback
@@ -1191,6 +1291,10 @@ pub struct BytecodeCompiler<'a> {
     /// A scalarized stand-in for the next `compile_pure_call`'s callee (see
     /// `compile_struct_member_call`); taken at the function-table lookup.
     struct_call_fd: Option<FunctionDeclaration>,
+    /// The next `compile_pure_call` is the inline attempt a delegation
+    /// makes first for a call that runs once (see `impure_inline_ok`);
+    /// taken on entry, so it never reaches a nested call.
+    skip_call_delegation: bool,
     /// §7.2: unpacked-struct variables, by container signal id, with their
     /// member leaves as (member path, leaf signal name); an empty list marks
     /// one whose leaves are not plain signals (see `UnpackedStructLeaves`).
@@ -1241,6 +1345,15 @@ pub struct BytecodeCompiler<'a> {
     local_var_struct_elems: HashMap<String, (RegId, FormalStructElems)>,
     /// Packed geometry follows a local's register through inlined frames.
     local_packed_types: HashMap<RegId, crate::ast::types::DataType>,
+    /// §13.4: the declared type of each register-backed formal and local
+    /// that can hold a member (a named or a struct type), by its register.
+    /// A member select chain rooted in it places its labels by this type
+    /// (`member_chain_dims`), never by a design variable of the same name.
+    local_decl_types: HashMap<RegId, crate::ast::types::DataType>,
+    /// §13.5.1: an input formal copied from a whole design signal of its own
+    /// type, by its register: that signal's id (`note_formal_actual`). For
+    /// the whole call a read of the signal is a read of the formal.
+    formal_actual_signals: HashMap<RegId, usize>,
     /// §6.11.1, §7.2.1: register-backed locals of a 2-state packed type
     /// that `local_kinds` does not type (`bit [3:0][7:0]`, a packed struct
     /// of `bit` members); `emit_local_fit` drops their x and z.
@@ -1478,6 +1591,7 @@ impl<'a> BytecodeCompiler<'a> {
             insns: Vec::with_capacity(64),
             next_reg: 0,
             register_overflow: false,
+            lhs_width_unresolved: std::cell::Cell::new(false),
             signal_name_to_id,
             signal_signed,
             signal_widths,
@@ -1488,6 +1602,7 @@ impl<'a> BytecodeCompiler<'a> {
             array_nd_first_id: None,
             widths,
             bail_reason: None,
+            comb_block: false,
             allow_ast_fallback: false,
             require_read_only_calls: false,
             m_labels: Vec::new(),
@@ -1495,6 +1610,9 @@ impl<'a> BytecodeCompiler<'a> {
             scope_hint: None,
             pkg_enum_consts_ref: None,
             method_enum_constants: HashMap::default(),
+            method_frame_formal_names: HashSet::default(),
+            method_frame_formals: HashMap::default(),
+            method_frame_leaves: Vec::new(),
             class_scoped_enums: None,
             allow_waits: false,
             delegate_calls: false,
@@ -1504,6 +1622,7 @@ impl<'a> BytecodeCompiler<'a> {
             method_mode: false,
             method_this_reg: None,
             method_handle_names: std::collections::HashSet::default(),
+            handle_operand: false,
             method_handle_local_types: HashMap::default(),
             method_static_locals: Vec::new(),
             method_static_inits: HashMap::default(),
@@ -1530,18 +1649,37 @@ impl<'a> BytecodeCompiler<'a> {
             method_class: None,
             handle_member_types: None,
             handle_member_types_override: None,
+            lexical_collections: HashSet::default(),
+            lexical_elements: HashSet::default(),
+            value_parameters: HashSet::default(),
+            member_sequences: HashMap::default(),
+            root_helper_decls: None,
+            bound_shapes: HashMap::default(),
+            scalar_fields: HashMap::default(),
+            fixed_cells: HashMap::default(),
+            row_pushes: HashMap::default(),
+            matrix_members: HashMap::default(),
+            loop_indices: Vec::new(),
+            loop_fields: HashMap::default(),
+            indexed_fields: HashMap::default(),
+            class_foreach_bounds: HashMap::default(),
+            vif_registers: Default::default(),
+            vif_functions: None,
             method_admission: None,
             this_field_widths: HashMap::default(),
             this_field_signed: HashSet::default(),
             method_formal_types: None,
+            method_return_two_state: None,
             method_return_type: None,
             method_result_reg: None,
             method_return_val_reg: None,
             method_result_width: None,
             method_result_is_class: false,
             method_result_is_string: false,
+            method_result_is_real: false,
             method_ret_is_collection: false,
             free_function_mode: false,
+            module_helper_scope: None,
             fallback_trace_muted: false,
             method_pkg: None,
             method_pkg_imports: None,
@@ -1560,6 +1698,7 @@ impl<'a> BytecodeCompiler<'a> {
             method_ret_jumps: Vec::new(),
             decl_local_regs: std::collections::HashSet::default(),
             process_local_names: HashSet::default(),
+            impure_inline_ok: false,
             local_kinds: HashMap::default(),
             inline_foreign: 0,
             reg_var_loop_depth: 0,
@@ -1573,6 +1712,7 @@ impl<'a> BytecodeCompiler<'a> {
             deferred_tasks: None,
             deferred_packages: None,
             struct_call_fd: None,
+            skip_call_delegation: false,
             unpacked_structs: None,
             dpi_import_fds: None,
             inlining_stack: Vec::new(),
@@ -1589,6 +1729,8 @@ impl<'a> BytecodeCompiler<'a> {
             local_var_struct: HashMap::default(),
             local_var_struct_elems: HashMap::default(),
             local_packed_types: HashMap::default(),
+            local_decl_types: HashMap::default(),
+            formal_actual_signals: HashMap::default(),
             two_state_packed_locals: HashSet::default(),
             local_array_types: HashMap::default(),
             cast_widths: None,
@@ -1929,6 +2071,12 @@ impl<'a> BytecodeCompiler<'a> {
         self.allow_ast_fallback = allow;
     }
 
+    /// Mark this compiler as lowering an `always_comb`-family block for the
+    /// settling path (see the `comb_block` field).
+    pub fn set_comb_block(&mut self, v: bool) {
+        self.comb_block = v;
+    }
+
     pub fn require_read_only_calls(&mut self) {
         self.require_read_only_calls = true;
     }
@@ -2060,6 +2208,12 @@ impl<'a> BytecodeCompiler<'a> {
         if !self.local_packed_types.is_empty() {
             self.local_packed_types.remove(&r);
         }
+        if !self.local_decl_types.is_empty() {
+            self.local_decl_types.remove(&r);
+        }
+        if !self.formal_actual_signals.is_empty() {
+            self.formal_actual_signals.remove(&r);
+        }
         if !self.local_array_types.is_empty() {
             self.local_array_types.remove(&r);
         }
@@ -2135,6 +2289,9 @@ impl<'a> BytecodeCompiler<'a> {
         let result = self.compile_expr(expr, 0);
         if self.register_overflow {
             self.bail("bytecode_register_limit");
+            None
+        } else if self.lhs_width_unresolved.get() {
+            self.bail("lhs_range_unresolved");
             None
         } else {
             // OBSERVABLE RESULT MARKER (see `compile_class_method`): the
@@ -2409,6 +2566,31 @@ pub(crate) fn signed_named_packed_elem_depth(
     None
 }
 
+/// §7.4.1: whether `dt`, followed through its typedefs one at a time, is a
+/// packed array of a named type (`s5_t [1:0]`, or a typedef of one) or of an
+/// enum, which is unsigned as a whole whatever its element's sign. Following
+/// the whole typedef chain at once reaches the element and loses the
+/// dimensions a step added.
+pub(crate) fn is_named_packed_array<'t>(
+    dt: &'t crate::ast::types::DataType,
+    mut lookup: impl FnMut(&'t crate::ast::types::DataType) -> Option<&'t crate::ast::types::DataType>,
+) -> bool {
+    use crate::ast::types::DataType as D;
+    let mut cur = dt;
+    for _ in 0..64 {
+        match cur {
+            D::TypeReference { dimensions, .. } if !dimensions.is_empty() => return true,
+            D::Enum(en) => return !en.dimensions.is_empty(),
+            D::TypeReference { .. } => match lookup(cur) {
+                Some(next) => cur = next,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(crate) fn system_function_result(name: &str) -> Option<(u32, bool)> {
     Some(match name {
         "$countones"
@@ -2451,7 +2633,9 @@ pub(crate) fn system_function_result(name: &str) -> Option<(u32, bool)> {
         | "$coverage_get_max"
         | "$coverage_get"
         | "$coverage_merge"
-        | "$coverage_save" => (32, true),
+        | "$coverage_save"
+        | "$set_coverage_db_name"
+        | "$load_coverage_db" => (32, true),
         "$urandom" | "$urandom_range" | "$stime" | "$__xz_stime_at" | "$shortrealtobits" => {
             (32, false)
         }

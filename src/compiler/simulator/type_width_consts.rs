@@ -447,7 +447,7 @@ impl Rewrite<'_> {
     /// Rewrite the queries in a constraint item and the items it holds.
     fn constraint(&mut self, item: &mut ConstraintItem) {
         match item {
-            ConstraintItem::Expr(e) => self.expr(e),
+            ConstraintItem::Expr(e) | ConstraintItem::DisableSoft { expr: e, .. } => self.expr(e),
             ConstraintItem::Inside { expr, range, .. } => {
                 self.expr(expr);
                 for r in range {

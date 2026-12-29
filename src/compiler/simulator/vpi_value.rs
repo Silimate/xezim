@@ -95,10 +95,12 @@ impl Simulator {
         self.vpi_puts = live_queue;
     }
 
+    #[inline]
     pub(super) fn next_vpi_put_time(&self) -> Option<u64> {
         self.vpi_puts.next_time()
     }
 
+    #[inline]
     pub(super) fn vpi_put_due(&self) -> bool {
         self.next_vpi_put_time().is_some_and(|tick| tick <= self.time)
     }
@@ -236,6 +238,7 @@ pub unsafe extern "C" fn vpi_get_value(handle: *mut libc::c_void, value_p: *mut 
             | VpiKind::ModPath
             | VpiKind::Tchk
             | VpiKind::InterModPath
+            | VpiKind::Thread
             | VpiKind::Callback
             | VpiKind::SchedEvent(_)
     ) {
@@ -725,7 +728,11 @@ pub unsafe extern "C" fn vpi_put_value(
         let sig_id = h.signal_id;
         if matches!(
             h.kind,
-            VpiKind::UserSystf | VpiKind::ModPath | VpiKind::Tchk | VpiKind::InterModPath
+            VpiKind::UserSystf
+                | VpiKind::ModPath
+                | VpiKind::Tchk
+                | VpiKind::InterModPath
+                | VpiKind::Thread
         ) {
             vpi_error(
                 vpi::ERROR,
@@ -739,6 +746,9 @@ pub unsafe extern "C" fn vpi_put_value(
             return std::ptr::null_mut();
         }
         if flags == vpi::RELEASE_FLAG {
+            // §4.4.2.2: this may end a loop that the late rounds stopped
+            // (`note_late_overrides`).
+            sim.override_stmts += 1;
             // §38.36.1 cbRelease, once the net has been re-driven.
             if sim.vpi_cb_mask != 0 {
                 sim.vpi_queue_release(vpi_cb::CB_RELEASE, Some(sig_id));
@@ -863,6 +873,8 @@ pub unsafe extern "C" fn vpi_put_value(
             deposit_target(sim, target, value, sticky);
             return std::ptr::null_mut();
         }
+        sim.override_stmts += 1;
+        sim.note_late_override_hit(sig_id);
         // §10.6.2: a force of a select holds those bits only: the value to
         // publish is the signal's, with those bits forced.
         let part = match target.slice {

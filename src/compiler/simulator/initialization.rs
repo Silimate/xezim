@@ -4,6 +4,115 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// The names of a design whose value is a class handle or a virtual interface,
+/// or that scope a class property: what an event expression reads through them
+/// is the state of an object, or of whichever interface the variable
+/// designates now (§25.9), which no net carries.
+struct ObjectNames {
+    /// Class names, with the typedefs of a class.
+    types: HashSet<String>,
+    vars: HashSet<String>,
+}
+
+impl ObjectNames {
+    fn of(module: &elaborate::ElaboratedModule) -> Self {
+        let mut names = ObjectNames { types: HashSet::default(), vars: HashSet::default() };
+        names.types = module.classes.keys().cloned().collect();
+        for nm in module.typedef_types.keys() {
+            let mut cur = nm;
+            for _ in 0..16 {
+                match module.typedef_types.get(cur) {
+                    Some(DataType::TypeReference { name, .. }) if name.name.name != *cur => {
+                        cur = &name.name.name;
+                    }
+                    _ => break,
+                }
+            }
+            if module.classes.contains_key(cur)
+                || matches!(module.typedef_types.get(cur), Some(DataType::Interface { .. }))
+            {
+                names.types.insert(nm.clone());
+            }
+        }
+        names.vars = module
+            .var_decl_types
+            .iter()
+            .filter(|(_, dt)| names.is_object(dt))
+            .map(|(nm, _)| nm.clone())
+            .collect();
+        names
+    }
+
+    fn is_object(&self, dt: &DataType) -> bool {
+        match dt {
+            DataType::Interface { .. } => true,
+            DataType::TypeReference { name, .. } => self.types.contains(&name.name.name),
+            _ => false,
+        }
+    }
+
+    /// Note the variables a declaration of a process body introduces.
+    fn declare(&mut self, dt: &DataType, declarators: &[crate::ast::stmt::VarDeclarator]) {
+        if self.is_object(dt) {
+            self.vars.extend(declarators.iter().map(|d| d.name.name.clone()));
+        }
+    }
+
+    /// Whether `e` reads a property of an object or of a class, or a member of
+    /// a virtual interface.
+    fn read_by(&self, e: &Expression) -> bool {
+        if self.types.is_empty() && self.vars.is_empty() {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.read_by(x),
+            ExprKind::Binary { left, right, .. } => self.read_by(left) || self.read_by(right),
+            ExprKind::Conditional { condition, then_expr, else_expr } => {
+                self.read_by(condition) || self.read_by(then_expr) || self.read_by(else_expr)
+            }
+            ExprKind::Concatenation(parts) => parts.iter().any(|x| self.read_by(x)),
+            ExprKind::Replication(r) => r.exprs.iter().any(|x| self.read_by(x)),
+            ExprKind::Inside(i) => self.read_by(&i.expr) || i.ranges.iter().any(|x| self.read_by(x)),
+            ExprKind::Range(lo, hi) => self.read_by(lo) || self.read_by(hi),
+            ExprKind::SystemCall(call) => call.args.iter().any(|x| self.read_by(x)),
+            ExprKind::Index { expr, index } => self.read_by(expr) || self.read_by(index),
+            ExprKind::RangeSelect(r) => {
+                self.read_by(&r.expr) || self.read_by(&r.left) || self.read_by(&r.right)
+            }
+            ExprKind::MemberAccess(m) => self.member_of_object(&m.expr) || self.read_by(&m.expr),
+            ExprKind::Ident(h) => {
+                self.names_object(h, h.path.len().saturating_sub(1))
+                    || h.path.iter().any(|s| s.selects.iter().any(|x| self.read_by(x)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Is `e`, the receiver of a member select, a handle or a class name?
+    fn member_of_object(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Index { expr: x, .. } => self.member_of_object(x),
+            ExprKind::Ident(h) => self.names_object(h, h.path.len()),
+            _ => false,
+        }
+    }
+
+    /// Is a prefix of `h`, up to its first `n` names, a handle or a class?
+    fn names_object(&self, h: &crate::ast::expr::HierarchicalIdentifier, n: usize) -> bool {
+        let mut path = String::new();
+        for (i, seg) in h.path[..n].iter().enumerate() {
+            if i > 0 {
+                path.push_str(if seg.scoped { "::" } else { "." });
+            }
+            path.push_str(&seg.name.name);
+            if self.vars.contains(&path) || self.types.contains(&path) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// §9.4.2 / §6.8 (#1717): the initial value a synthetic computed-edge net
 /// (`__xz_edge_*`) holds at time 0. `posedge ~clk`, `posedge (a & 1'b1)`,
 /// `negedge (sig ? x : y)` etc. are rewritten onto a hidden 1-bit net driven by
@@ -1130,10 +1239,15 @@ impl Simulator {
                 .flatten()
             })
             .collect();
+        // A scoped store from an instance must bypass its same-named signal.
+        let instance_leaves: HashSet<_> = module.signals.keys()
+            .filter_map(|key| key.rsplit_once('.').map(|(_, leaf)| leaf))
+            .filter(|leaf| owners.contains_key(leaf)).collect();
         let contested: HashSet<String> = owners
             .into_iter()
             .filter(|(base, n)| {
                 *n >= 2
+                    || instance_leaves.contains(*base)
                     || package_arrays.contains(*base)
                     || module.wildcard_shadowed.contains(*base)
                     || module.foreign_displaced.contains(*base)
@@ -2659,9 +2773,16 @@ impl Simulator {
         let checkpoint_requested = startup_tasks.checkpoint;
         // §32.4.4: keep receiver wire identities even in compiled artifacts
         // without source maps, if a runtime SDF annotation can execute.
-        let preserve_sdf_wiring = startup_tasks.sdf;
+        // The delayed nets of negative timing checks get their delays after
+        // the copies are compiled, like those of a runtime `$sdf_annotate`.
+        let preserve_sdf_wiring = startup_tasks.sdf || super::neg_timing::neg_tchk();
         if preserve_sdf_wiring {
             xezim_core::elaborate::stage_delayed_sdf_inputs(&mut module);
+        } else {
+            module
+                .continuous_assigns
+                .iter_mut()
+                .for_each(Self::drop_zero_delay);
         }
         let share_task_frames = !checkpoint_requested;
         // The simulator counts ticks of `module.tick_s` (the finest timescale
@@ -2872,6 +2993,26 @@ impl Simulator {
         // — elaborate_class only saw the class's OWN local typedefs.
         Self::classify_typedef_collection_properties(&mut module);
         Self::alias_hidden_collections(&mut module);
+        // §26.3: a module task shadows a package function's bare
+        // alias. Keep the qualified entry for calls from the package.
+        for (name, task) in &module.tasks {
+            let Some(func) = module.functions.get(name) else {
+                continue;
+            };
+            // Package aliases share their declaration span with a qualified
+            // entry. Two different packages can export the same leaf.
+            let mut package_function = false;
+            let mut package_task = false;
+            for pkg in &module.packages {
+                let qualified = format!("{pkg}::{name}");
+                package_function |= module.functions.get(&qualified).is_some_and(|f| f.span == func.span);
+                package_task |= module.tasks.get(&qualified).is_some_and(|t| t.span == task.span);
+            }
+            if package_function && !package_task {
+                module.functions.remove(name);
+                module.wildcard_shadowed.insert(name.clone());
+            }
+        }
         let contested_pkg_vars = Self::split_contested_package_vars(&mut module);
         Self::register_struct_member_packed_dims(&mut module);
         Self::fold_named_sva_members(&mut module);
@@ -2914,16 +3055,57 @@ impl Simulator {
                 });
                 out
             }
-            // §26.3: module and package subroutine bodies spell `P::m` the
-            // way the process bodies do (see `flatten_pkg_member_refs`).
-            if !module.packages.is_empty() {
-                let pkgs: std::collections::HashSet<String> =
-                    module.packages.iter().cloned().collect();
-                let flat = |items: &[Statement]| -> Vec<Statement> {
+            // §23.8, §26.3: tasks and functions must use the same
+            // hierarchical signal paths as inlined process bodies.
+            if (!module.packages.is_empty() || !module.instances.is_empty())
+                && (!module.tasks.is_empty() || !module.functions.is_empty())
+            {
+                let instances: std::collections::HashSet<_> = module.instances.iter()
+                    .filter(|inst| inst.parent.is_empty())
+                    .map(|inst| inst.path.to_string())
+                    .collect();
+                let flat = |items: &[Statement], ports: &[crate::ast::decl::FunctionPort]| -> Vec<Statement> {
+                    // Only flatten direct signal selects. Other member paths may
+                    // be methods, modports or dynamically bound interfaces.
+                    let mut heads = std::collections::HashSet::new();
+                    for stmt in items {
+                        super::elaborate::for_each_stmt_expr(stmt, &mut |root| {
+                            super::elaborate::for_each_sub_expr(root, &mut |e| {
+                                let base = match &e.kind {
+                                    ExprKind::Index { expr, .. } => expr,
+                                    ExprKind::RangeSelect(sel) => &sel.expr,
+                                    _ => return,
+                                };
+                                let ExprKind::MemberAccess(m) = &base.kind else { return };
+                                let ExprKind::Ident(h) = &m.expr.kind else { return };
+                                if m.scoped || h.root.is_some() || h.path.len() != 1
+                                    || !h.path[0].selects.is_empty() {
+                                    return;
+                                }
+                                let head = &h.path[0].name.name;
+                                if instances.contains(head)
+                                    && module.signals.contains_key(&format!("{head}.{}", m.member.name))
+                                {
+                                    heads.insert(head.clone());
+                                }
+                            });
+                        });
+                    }
+                    for port in ports {
+                        heads.remove(&port.name.name);
+                    }
+                    for stmt in items {
+                        Simulator::for_each_decl_name(stmt, &mut |name, _| {
+                            heads.remove(name);
+                        });
+                    }
+                    heads.extend(module.packages.iter().cloned());
+                    if heads.is_empty() {
+                        return items.to_vec();
+                    }
                     crate::ast::cache::without_scope_caches(|| {
-                        items
-                            .iter()
-                            .map(|s| super::elaborate::flatten_pkg_member_refs(s, &pkgs))
+                        items.iter()
+                            .map(|s| super::elaborate::flatten_scope_member_refs(s, &mut heads))
                             .collect()
                     })
                 };
@@ -2936,7 +3118,7 @@ impl Simulator {
                     let ptr = std::sync::Arc::as_ptr(td.items.as_arc()) as usize;
                     td.items = flat_cache
                         .entry(ptr)
-                        .or_insert_with(|| flat(&td.items).into())
+                        .or_insert_with(|| flat(&td.items, &td.ports).into())
                         .clone();
                 }
                 let fnames: Vec<String> = module.functions.keys().cloned().collect();
@@ -2954,7 +3136,7 @@ impl Simulator {
                     if let Some(mut fd) = module.functions.remove(&n) {
                         fd.items = flat_cache
                             .entry(ptr)
-                            .or_insert_with(|| flat(&fd.items).into())
+                            .or_insert_with(|| flat(&fd.items, &fd.ports).into())
                             .clone();
                         module.functions.insert(n, fd);
                     }
@@ -2980,7 +3162,7 @@ impl Simulator {
                 bodies.extend(module.final_blocks.iter_mut().map(|b| &mut b.stmt));
                 let mut renamed: Vec<(usize, Statement)> = Vec::new();
                 for (k, b) in bodies.iter().enumerate() {
-                    if !Self::shadow_rename_possible(b, &claims) {
+                    if !Self::shadow_rename_possible(std::slice::from_ref(b), &claims) {
                         continue;
                     }
                     let mut st = (**b).clone();
@@ -3132,7 +3314,7 @@ impl Simulator {
                 let mut needs_shadow = |items: &crate::ast::shared_vec::SharedVec<Statement>| -> bool {
                     let ptr = std::sync::Arc::as_ptr(items.as_arc()) as usize;
                     *shadow_cache.entry(ptr).or_insert_with(|| {
-                        items.iter().any(|s| Self::shadow_rename_possible(s, &claims))
+                        Self::shadow_rename_possible(items, &claims)
                     })
                 };
                 let t_shadow_keys: Vec<String> = module
@@ -3320,6 +3502,12 @@ impl Simulator {
                     _ => false,
                 }
             }
+            // The value of an object is no net's to follow (§8.4): an edge
+            // term that reads one (`posedge c.p == 1`) keeps its expression,
+            // and the process waits on the value itself.
+            let objects = std::cell::RefCell::new(ObjectNames::of(&module));
+            let computed_edge_term =
+                |e: &Expression| computed_edge_term(e) && !objects.borrow().read_by(e);
             let mk_ident = |nm: &str, span| {
                 Expression::new(
                     ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
@@ -3353,9 +3541,13 @@ impl Simulator {
                 synth: &mut Vec<(String, Expression)>,
                 mk_ident: &dyn Fn(&str, crate::ast::Span) -> Expression,
                 computed: &dyn Fn(&Expression) -> bool,
+                objects: &std::cell::RefCell<ObjectNames>,
             ) {
                 use crate::ast::stmt::{EventControl as EC, TimingControl as TC};
                 match &mut stmt.kind {
+                    StatementKind::VarDecl { data_type, declarators, .. } => {
+                        objects.borrow_mut().declare(data_type, declarators);
+                    }
                     StatementKind::TimingControl {
                         control,
                         stmt: inner,
@@ -3372,12 +3564,12 @@ impl Simulator {
                                 ee.expr = mk_ident(&nm, span);
                             }
                         }
-                        rewrite_edges(inner, tag, n, synth, mk_ident, computed);
+                        rewrite_edges(inner, tag, n, synth, mk_ident, computed, objects);
                     }
                     StatementKind::SeqBlock { stmts, .. }
                     | StatementKind::ParBlock { stmts, .. } => {
                         for st in stmts.iter_mut() {
-                            rewrite_edges(st, tag, n, synth, mk_ident, computed);
+                            rewrite_edges(st, tag, n, synth, mk_ident, computed, objects);
                         }
                     }
                     StatementKind::If {
@@ -3385,9 +3577,9 @@ impl Simulator {
                         else_stmt,
                         ..
                     } => {
-                        rewrite_edges(then_stmt, tag, n, synth, mk_ident, computed);
+                        rewrite_edges(then_stmt, tag, n, synth, mk_ident, computed, objects);
                         if let Some(e) = else_stmt {
-                            rewrite_edges(e, tag, n, synth, mk_ident, computed);
+                            rewrite_edges(e, tag, n, synth, mk_ident, computed, objects);
                         }
                     }
                     StatementKind::For { body, .. }
@@ -3396,14 +3588,14 @@ impl Simulator {
                     | StatementKind::DoWhile { body, .. }
                     | StatementKind::Repeat { body, .. }
                     | StatementKind::Forever { body, .. } => {
-                        rewrite_edges(body, tag, n, synth, mk_ident, computed);
+                        rewrite_edges(body, tag, n, synth, mk_ident, computed, objects);
                     }
                     StatementKind::Wait { stmt: inner, .. } => {
-                        rewrite_edges(inner, tag, n, synth, mk_ident, computed);
+                        rewrite_edges(inner, tag, n, synth, mk_ident, computed, objects);
                     }
                     StatementKind::Case { items, .. } => {
                         for it in items.iter_mut() {
-                            rewrite_edges(&mut it.stmt, tag, n, synth, mk_ident, computed);
+                            rewrite_edges(&mut it.stmt, tag, n, synth, mk_ident, computed, objects);
                         }
                     }
                     _ => {}
@@ -3419,6 +3611,7 @@ impl Simulator {
                     &mut synth,
                     &mk_ident,
                     &computed_edge_term,
+                    &objects,
                 );
             }
             // The deferred blocks continue the numbering. A lazy block's
@@ -3454,6 +3647,7 @@ impl Simulator {
                     &mut synth,
                     &mk_ident,
                     &computed_edge_term,
+                    &objects,
                 );
             }
             for (bi, ib) in module.initial_blocks.iter_mut().enumerate() {
@@ -3465,6 +3659,7 @@ impl Simulator {
                     &mut synth,
                     &mk_ident,
                     &computed_edge_term,
+                    &objects,
                 );
             }
             for (bi, fb) in module.final_blocks.iter_mut().enumerate() {
@@ -3476,6 +3671,7 @@ impl Simulator {
                     &mut synth,
                     &mk_ident,
                     &computed_edge_term,
+                    &objects,
                 );
             }
             for (nm, rhs) in synth {
@@ -3743,7 +3939,7 @@ impl Simulator {
         // a hash of `pkg_ambiguous_names` for every bare name it resolves.
         let pkg_ambiguous_filter = pkg_ambiguous_names
             .iter()
-            .map(|n| crate::compiler::simulator::write_tracking::name_bits(n))
+            .map(|n| crate::compiler::simulator::write_tracking::shape_bits(n))
             .fold(0u64, |acc, bits| acc | bits);
 
         // §9.7: register built-in `process::state` / `std::process::state`
@@ -3949,29 +4145,36 @@ impl Simulator {
                 if !is_input {
                     continue;
                 }
-                let net = csig
-                    .bound_to
-                    .as_ref()
-                    .and_then(Self::flatten_member_path)
-                    .map(|segs| segs.join("."))
-                    .unwrap_or_else(|| csig.name.name.clone());
-                let width = signal_name_to_id
-                    .get(net.as_str())
-                    .map(|&id| signal_widths_vec[id])
-                    .unwrap_or(1);
-                let hidden = format!("{}{}.{}", CB_SAMPLE_PREFIX, cb_name, csig.name.name);
-                if signal_name_to_id.contains_key(hidden.as_str()) {
-                    continue;
+                let net = Self::clocking_signal_net(csig);
+                // §7.4, §14.3: an unpacked array is sampled per element, so
+                // each element has a mirror of its own.
+                let selects = if signal_name_to_id.contains_key(net.as_str()) {
+                    None
+                } else {
+                    Self::clocking_array_selects(&module, &net)
+                };
+                for select in selects.unwrap_or_else(|| vec![String::new()]) {
+                    let width = signal_name_to_id
+                        .get(format!("{net}{select}").as_str())
+                        .map(|&id| signal_widths_vec[id])
+                        .unwrap_or(1);
+                    let hidden = format!(
+                        "{}{}.{}{}",
+                        CB_SAMPLE_PREFIX, cb_name, csig.name.name, select
+                    );
+                    if signal_name_to_id.contains_key(hidden.as_str()) {
+                        continue;
+                    }
+                    let id = signal_table.len();
+                    let arc_name: Arc<str> = Arc::from(hidden.as_str());
+                    signal_name_to_id.insert(arc_name.clone(), id);
+                    id_to_name.push(arc_name);
+                    signal_table.push(Value::new(width));
+                    signal_default_values.push(None);
+                    signal_widths_vec.push(width);
+                    signal_signed_vec.push(false);
+                    signal_real_vec.push(false);
                 }
-                let id = signal_table.len();
-                let arc_name: Arc<str> = Arc::from(hidden.as_str());
-                signal_name_to_id.insert(arc_name.clone(), id);
-                id_to_name.push(arc_name);
-                signal_table.push(Value::new(width));
-                signal_default_values.push(None);
-                signal_widths_vec.push(width);
-                signal_signed_vec.push(false);
-                signal_real_vec.push(false);
             }
         }
         // Register hidden proxy signals for non-parameterized class static
@@ -5670,13 +5873,21 @@ impl Simulator {
             sva_consts: Vec::new(),
             sva_lv_types: Vec::new(),
             sva_proc_pending: Vec::new(),
+            sva_action_locals: None,
             sva_default_disable: HashMap::default(),
             active_sva_site: None,
             sva_preponed: HashMap::default(),
             sva_preponed_names: HashMap::default(),
+            sva_static_before: HashMap::default(),
+            sva_sample_depth: 0,
             sva_preponed_slot: None,
             sva_preponed_sites: 0,
+            sva_preponed_watched: false,
+            sva_preponed_retake: Vec::new(),
+            sva_preponed_counts: [0; 2],
             sva_edge_counts: [0; 3],
+            sva_scan: SvaScan::default(),
+            sva_sites_gen: 0,
             sva_owed: false,
             sva_clk_mask: u64::MAX,
             sva_mc_clocks: None,
@@ -5694,6 +5905,8 @@ impl Simulator {
             packed_array_copy_values: HashMap::default(),
             clocking_edge: HashMap::default(),
             clocking_mirror_dirty: false,
+            sva_clocked_by_sample: false,
+            sva_tick_samples: false,
             clocking_edge_drive_dirty: false,
             clocking_cycle_pending: HashMap::default(),
             clocking_select_due: Vec::new(),
@@ -5753,6 +5966,44 @@ impl Simulator {
             settle_limit: 1000,
             settle_limit_hits: 0,
             settle_limit_last_time: 0,
+            late_round_time: None,
+            late_rounds: 0,
+            late_seen: Default::default(),
+            late_fanout: false,
+            late_from_fanout: Default::default(),
+            late_written: Vec::new(),
+            late_churn: Vec::new(),
+            late_frozen: Default::default(),
+            late_loop: Default::default(),
+            late_feeders: Default::default(),
+            late_feeder_vals: Vec::new(),
+            late_when: Vec::new(),
+            late_inputs: Default::default(),
+            late_round_no: 0,
+            late_count_round: 0,
+            late_slot: (0, 0),
+            late_slot_inputs: Default::default(),
+            late_fresh: 0,
+            late_slot_redriven: Default::default(),
+            late_dirty: Default::default(),
+            late_noted: Vec::new(),
+            late_stale: Vec::new(),
+            late_caught_up: (u64::MAX, 0),
+            late_caught_nets: HashMap::default(),
+            late_catch: None,
+            late_off: 0,
+            late_quiet: None,
+            override_stmts: 0,
+            late_overrides_seen: 0,
+            late_forced: HashSet::default(),
+            late_override_hits: Vec::new(),
+            late_overridden: HashSet::default(),
+            late_gates: HashMap::default(),
+            late_gate_segs: HashMap::default(),
+            late_gate_ranges: Vec::new(),
+            late_noted_gen: 0,
+            late_passed: HashMap::default(),
+            late_warned: HashSet::default(),
             proc_settle_defer: false,
             deferred_proc_entries: Vec::new(),
             deferred_proc_seen: Vec::new(),
@@ -5778,11 +6029,12 @@ impl Simulator {
             sdf_annotation: None,
             sdf_select: None,
             sdf_delays: Vec::new(),
+            sdf_interconnect_rise: HashMap::default(),
             sdf_interconnect_bits: HashMap::default(),
             preserve_sdf_wiring,
             delayed_updates: super::delayed_queue::DelayedQueue::new(),
             delayed_slice_chains: false,
-            delayed_nba_map: std::collections::BTreeMap::new(),
+            delayed_nba_map: DelayedNbaQueue::default(),
             nba_seq_counter: 0,
             packed_nba: Vec::new(),
             packed_nba_index: HashMap::default(),
@@ -5803,6 +6055,7 @@ impl Simulator {
             module_paths: None,
             timing_pending: Vec::new(),
             timing_timers: Vec::new(),
+            neg_timing: Default::default(),
             module,
             dpi_libraries: Vec::new(),
             dpi_bindings: HashMap::default(),
@@ -5866,6 +6119,7 @@ impl Simulator {
             viface_var_aliases: HashMap::default(),
             last_vif_return: None,
             item_alias: None,
+            initializing_queue: None,
             locator_iter: "item".to_string(),
             with_iter_indices: Vec::new(),
             chained_locator_temps: Vec::new(),
@@ -5918,9 +6172,31 @@ impl Simulator {
             #[cfg(feature = "jit")]
             ts_jit_fns: Vec::new(),
             #[cfg(feature = "jit")]
-            ts_jit_on: std::env::var_os("XEZIM_TS_JIT").is_some(),
+            ts_native_edge: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_native_map: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_native_edge_evals: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_native_edge_work: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_native_queue: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_native_edge_bails: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_native_comb_bails: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_native_ctx: Box::default(),
+            #[cfg(feature = "jit")]
+            prof_ts_native_evals: 0,
+            #[cfg(feature = "jit")]
+            prof_ts_native_bails: 0,
+            #[cfg(feature = "jit")]
+            ts_jit_on: std::env::var("XEZIM_TS_JIT").is_ok_and(|v| !v.is_empty() && v != "0"),
             #[cfg(feature = "jit")]
             ts_jit_evals: Vec::new(),
+            #[cfg(feature = "jit")]
+            ts_jit_hot_scaled: std::env::var_os("XEZIM_TS_JIT_HOT").is_none(),
             #[cfg(feature = "jit")]
             ts_jit_hot: std::env::var("XEZIM_TS_JIT_HOT")
                 .ok()
@@ -5993,6 +6269,13 @@ impl Simulator {
             assert_wrap_label: None,
             code_cov: None,
             code_cov_hits: Vec::new(),
+            coverage_control: Default::default(),
+            port_dumps: Vec::new(),
+            port_dump_scopes: Vec::new(),
+            port_dump_time: None,
+            instance_delay_modes: Default::default(),
+            pla_calls: Default::default(),
+            session_log: None,
             code_cov_toggle_names,
             this_stack: vec![],
             local_stack: vec![],
@@ -6041,6 +6324,10 @@ impl Simulator {
             }),
             timescale_scope_override: None,
             timescale_exp_by_scope: std::cell::RefCell::default(),
+            timescale_block_memo: None,
+            // NaN bits: never equal to a real `tick_s`, so the first call
+            // computes the exponent.
+            tick_exp_cache: std::cell::Cell::new((u64::MAX, 0)),
             timescale_scope_walks: std::cell::Cell::new(0),
             strength_resolve_scratch: Vec::new(),
             pending_ret_collection: None,
@@ -6082,6 +6369,7 @@ impl Simulator {
             cond_read_union: HashSet::default(),
             cond_read_union_dirty: false,
             colliding_static_colls: HashSet::default(),
+            clashing_class_colls: HashSet::default(),
             colliding_static_colls_ready: false,
             rng: SvRng::from_seed(SvRng::DEFAULT_SEED),
             proc_rng: HashMap::default(),
@@ -6117,6 +6405,12 @@ impl Simulator {
             bitsel_edge_sens: HashMap::default(),
             bitsel_sid_bits: Vec::new(),
             edge_triggered_bitmap: Vec::new(),
+            edge_small_pass_cfg: false,
+            lean_resume_cfg: false,
+            lean_ineligible: PidBitSet::default(),
+            lean_shape_ok: PidBitSet::default(),
+            quiet_miss: PidBitSet::default(),
+            quiet_miss_skips: 0,
             edge_triggered_list: Vec::new(),
             edge_fired_snap: Vec::new(),
             edge_fired_wide: Vec::new(),
@@ -6150,6 +6444,8 @@ impl Simulator {
             jit_fns: Vec::new(),
             #[cfg(feature = "jit")]
             comb_jit_fns: Vec::new(),
+            jit_plain_ctx: Box::default(),
+            jit_plain_used: false,
             #[cfg(feature = "jit")]
             comb_tpl_fns: Vec::new(),
             #[cfg(feature = "jit")]
@@ -6163,6 +6459,20 @@ impl Simulator {
             #[cfg(feature = "jit")]
             prof_comb_jit: [0; 2],
             jit_module: None,
+            #[cfg(feature = "jit")]
+            jit_hot_edge: Vec::new(),
+            #[cfg(feature = "jit")]
+            jit_hot_comb: Vec::new(),
+            #[cfg(feature = "jit")]
+            jit_hot_queue: Vec::new(),
+            #[cfg(feature = "jit")]
+            jit_shared: Default::default(),
+            #[cfg(feature = "jit")]
+            jit_mirror_deferred: false,
+            #[cfg(feature = "jit")]
+            jit_hot_real: false,
+            #[cfg(feature = "jit")]
+            jit_hot_stats: [0; 4],
             edge_block_parallel: Vec::new(),
             edge_block_partition: Vec::new(),
             edge_block_partition_count: 0,
@@ -6177,6 +6487,10 @@ impl Simulator {
                 || std::env::var("XEZIM_EDGE_BLOCK_STATS").ok().as_deref() == Some("1"),
             edge_block_scope: Vec::new(),
             edge_block_needs_hint: Vec::new(),
+            edge_block_ts_only: Vec::new(),
+            edge_block_reads_timescale: Vec::new(),
+            edge_block_ts_exp: Vec::new(),
+            edge_parallel_disabled: None,
             edge_block_light: Vec::new(),
             edge_block_insn_len: Vec::new(),
             vm_regs: Default::default(),
@@ -6239,6 +6553,8 @@ impl Simulator {
             fork_block_children: HashMap::default(),
             warned_assoc_index: HashSet::default(),
             warned_delay_spikes: HashSet::default(),
+            warned_unplaced_delays: Default::default(),
+            delayed_target_bits: Default::default(),
             warned_uncovered_patterns: HashSet::default(),
             cg_with_checked: HashSet::default(),
             packed_plan_cache: HashMap::default(),
@@ -6281,6 +6597,7 @@ impl Simulator {
             qref_users: HashMap::default(),
             class_assoc_key_kinds: std::cell::Cell::new((usize::MAX, true, true)),
             tagged_union_presence: std::cell::Cell::new(0),
+            unpacked_struct_presence: std::cell::Cell::new(0),
             cg_type_options: HashMap::default(),
             method_receiver_cache: HashMap::default(),
             hint_key_scratch: std::cell::RefCell::new(String::new()),
@@ -6307,6 +6624,7 @@ impl Simulator {
             local_coll_rows_live: false,
             local_coll_shapes: HashMap::default(),
             dynamic_assoc_dims: HashMap::default(),
+            pending_struct_coll_in: Vec::new(),
             pending_struct_coll_wb: Vec::new(),
             pending_ret_struct: None,
             class_member_names_cell: std::cell::OnceCell::new(),
@@ -6332,6 +6650,7 @@ impl Simulator {
             prop_width_memo: std::cell::RefCell::new(HashMap::default()),
             struct_member_offset_memo: std::cell::RefCell::new(HashMap::default()),
             instance_packed_types: std::cell::RefCell::new((0, HashMap::default())),
+            top_packed_types: std::cell::RefCell::new((0, HashMap::default())),
             packed_struct_member_memo: std::cell::RefCell::new(HashMap::default()),
             formal_parts_pool: Vec::new(),
             queue_save_pool: Vec::new(),
@@ -6339,6 +6658,9 @@ impl Simulator {
             queue_name_pool: Vec::new(),
             spec_buf_pool: Vec::new(),
             method_plans: std::cell::RefCell::new(HashMap::default()),
+            two_state_name_memo: std::cell::RefCell::new(HashMap::default()),
+            class_scope_memo: std::cell::RefCell::new(HashMap::default()),
+            type_name_index: std::cell::RefCell::new(None),
             meta_frames: Vec::new(),
             meta_pending: 0,
             declaration_typedefs: None,
@@ -6403,6 +6725,7 @@ impl Simulator {
             vc_saved: HashMap::default(),
             vc_saved_next: 0,
             event_triggered_time: EventStampStore::default(),
+            wait_order_remaining: HashMap::default(),
             event_waiters: Default::default(),
             // The index is told of a write where the dirty-driven edge scan
             // is, so it needs that scan's write notes.
@@ -6423,6 +6746,8 @@ impl Simulator {
             cg_event_waiters: Vec::new(),
             cg_named_event_waiters: HashMap::default(),
             cg_instance_event_waiters: HashMap::default(),
+            cg_member_waiters: Vec::new(),
+            cg_member_polling: false,
             triggered_conts_buf: Vec::new(),
             sig_wake_rank: HashMap::default(),
             wake_rank_built: false,
@@ -6562,6 +6887,7 @@ impl Simulator {
             ts_exec_aborted: false,
             ts_xread_bail: false,
             ts_save_list: Vec::new(),
+            ts_loop_work: 0,
             ts_dnba: Vec::new(),
             ts_cur_eidx: u32::MAX,
             settle_entries_view: (std::ptr::null(), 0),
@@ -6588,6 +6914,7 @@ impl Simulator {
             comb_dep_entries: Vec::new(),
             comb_dep_edges: Vec::new(),
             bit_sens_pending: Vec::new(),
+            delayed_bit_reads: HashMap::default(),
             bit_sens_on: !matches!(std::env::var("XEZIM_BIT_SENS").as_deref(), Ok("0")),
             sens_check: sens_check::SensCheck::from_env(),
             sig_part_read: Vec::new(),
@@ -6777,6 +7104,7 @@ impl Simulator {
             flat_task_frame_cache: HashMap::default(),
             class_task_frame_cache: HashMap::default(),
             forever_sens_cache: HashMap::default(),
+            vif_sens_cache: Default::default(),
             exec_cache_pids: HashSet::default(),
             constraint_cmp_unsigned: false,
             stall_iters: 0,
@@ -6897,6 +7225,9 @@ impl Simulator {
             sampled_watch_site: HashMap::default(),
             sampled_site_clock: HashMap::default(),
             proc_sampled_blocks: Vec::new(),
+            proc_sampled_args: Vec::new(),
+            proc_sampled: false,
+            proc_sampled_dyn: Vec::new(),
             always_sva_names: HashSet::default(),
             always_sva_clocks: HashSet::default(),
             sva_clock_watch: Vec::new(),

@@ -227,7 +227,13 @@ impl BytecodeCompiler<'_> {
                     ) {
                         return args.iter().skip(1).all(|a| expr_ok(a, bound, me, ext));
                     }
+                    // §20.8.2: a real math function's value depends only on
+                    // its operands, and it compiles to `Insn::RealMath`, which
+                    // reads registers (an inlined body's formals included).
+                    let real_math = super::reals::real_math_bytecode_on()
+                        && super::RealMathOp::from_name(name).is_some_and(|(_, n)| n == args.len());
                     (matches!(name.as_str(), "$sformatf" | "$psprintf" | "$signed" | "$unsigned")
+                        || real_math
                         || (me.allow_waits && stepped_math_function(name)))
                         && args.iter().all(|a| expr_ok(a, bound, me, ext))
                 }
@@ -284,6 +290,38 @@ impl BytecodeCompiler<'_> {
                         } else {
                             args
                         };
+                        // §13.5.2: a scalar `ref` formal whose actual is one of
+                        // this body's own names (a formal, a local or the
+                        // result) writes nothing outside the body, exactly
+                        // like an assignment to that name. Only a pure
+                        // callee qualifies, so it cannot observe the alias.
+                        let local_ref = |p: &crate::ast::decl::FunctionPort, a: &Expression| {
+                            p.direction == PortDirection::Ref
+                                && p.dimensions.is_empty()
+                                && !me.decl_is_real(&p.data_type, Some(key.as_str()))
+                                && !me.decl_is_string(&p.data_type, Some(key.as_str()))
+                                && matches!(
+                                    &a.kind,
+                                    ExprKind::Ident(h)
+                                        if h.root.is_none()
+                                            && h.path.len() == 1
+                                            && h.path[0].selects.is_empty()
+                                            && bound.contains(&h.path[0].name.name)
+                                )
+                        };
+                        let local_refs = fd2.ports.len() == args.len()
+                            && fd2.ports.iter().any(|p| p.direction == PortDirection::Ref)
+                            && fd2.ports.iter().zip(args).all(|(p, a)| {
+                                matches!(p.direction, PortDirection::Input) || local_ref(p, a)
+                            });
+                        if local_refs {
+                            return fd2
+                                .ports
+                                .iter()
+                                .zip(args)
+                                .all(|(p, a)| local_ref(p, a) || expr_ok(a, bound, me, ext))
+                                && me.fn_is_pure_in(fd2, key);
+                        }
                         let input_only = fd2
                             .ports
                             .iter()
@@ -411,7 +449,7 @@ impl BytecodeCompiler<'_> {
             ext: bool,
         ) -> bool {
             match &st.kind {
-                StatementKind::Null => true,
+                StatementKind::Null | StatementKind::Import(_) => true,
                 // §6.21: a `static` local keeps its value from one call to
                 // the next; an inlined copy would start from scratch.
                 StatementKind::VarDecl {

@@ -577,21 +577,40 @@ impl Simulator {
         })
     }
 
-    /// §5.7.1, §11.5.1: the value of a literal select index as
-    /// `drive_select_bits` evaluates it: at the literal's own width and
-    /// signedness, so `2'sb11` is -1 and `2'd6` is 2. None for anything else,
-    /// and for a literal with x or z bits or a value that does not fit an
-    /// `i64`, which stay on the interpreter.
+    /// §5.7.1, §11.5.1: the value of a literal select index, or of a sum
+    /// or difference of them (a generate loop's `i + 1`), as
+    /// `drive_select_bits` evaluates it: self-determined, so `2'sb11` is -1
+    /// and `2'd6` is 2. None for anything else, and for a value with x or z
+    /// bits or that does not fit an `i64`, which stay on the interpreter.
+    /// Operands of different widths or signs stay there too: every operand
+    /// of the sum takes the widest one's width before it is added (§11.6.1),
+    /// so `(2'd3 + 2'd1) + 3'd0` is 4, not the inner sum's 0.
     fn const_select_index(&self, e: &Expression) -> Option<i64> {
+        let v = self.const_select_value(e)?;
+        if v.has_xz() || v.width > 64 {
+            return None;
+        }
+        let i = v.to_i64()?;
+        (v.is_signed || i >= 0).then_some(i)
+    }
+
+    fn const_select_value(&self, e: &Expression) -> Option<Value> {
         match &e.kind {
-            ExprKind::Paren(inner) => self.const_select_index(inner),
+            ExprKind::Paren(inner) => self.const_select_value(inner),
             ExprKind::Number(n) if matches!(**n, NumberLiteral::Integer { .. }) => {
-                let v = self.eval_number(n);
-                if v.has_xz() || v.width > 64 {
+                Some(self.eval_number(n))
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = self.const_select_value(left)?;
+                let r = self.const_select_value(right)?;
+                if l.width != r.width || l.is_signed != r.is_signed {
                     return None;
                 }
-                let i = v.to_i64()?;
-                (v.is_signed || i >= 0).then_some(i)
+                match op {
+                    BinaryOp::Add => Some(l.add(&r)),
+                    BinaryOp::Sub => Some(l.sub(&r)),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -647,7 +666,7 @@ impl Simulator {
             .replace(scope.unwrap_or_default().to_owned());
         let (_, prec_exp) = self.current_timescale_exp();
         self.timescale_scope_override = saved;
-        prec_exp - Self::secs_to_exp(self.tick_s)
+        prec_exp - self.tick_exp()
     }
 
     fn exprs_structurally_eq(a: &Expression, b: &Expression) -> bool {
@@ -1059,6 +1078,7 @@ impl Simulator {
                     delay: 0,
                     delay_target: None,
                     delay_exprs: None,
+                    hdl_delay: false,
                 }
             }
         };
@@ -1156,7 +1176,7 @@ impl Simulator {
         Some(Self::flat_name_ident(name, expr.span))
     }
 
-    fn constant_path_spelling(&self, expr: &Expression) -> Option<(String, bool)> {
+    pub(super) fn constant_path_spelling(&self, expr: &Expression) -> Option<(String, bool)> {
         fn append(
             e: &Expression,
             module: &ElaboratedModule,
@@ -2147,6 +2167,7 @@ impl Simulator {
                 delay,
                 delay_target,
                 delay_exprs,
+                ..
             } = &entry.item
             else {
                 continue;
@@ -2310,6 +2331,80 @@ impl Simulator {
         }
     }
 
+    /// §7.2.1, §7.4, §10.6.2: add to `out` the signals that a continuous
+    /// assign writes through selects below a member (`s.e[1]`, `s.e[1].v`,
+    /// `a[1].f`, or a concatenation of such parts). `collect_lhs_writes` has
+    /// no signal name for them, and a `release` finds no driver to
+    /// re-establish without one. The signal is the longest prefix of the
+    /// target that names one, in the writer's scope first unless the target
+    /// is `$root`-marked (a substituted output-port actual).
+    fn add_select_containers(&self, lhs: &Expression, scope: Option<&str>, out: &mut Vec<usize>) {
+        if let ExprKind::Concatenation(parts) = &lhs.kind {
+            for part in parts {
+                self.add_select_containers(part, scope, out);
+            }
+            return;
+        }
+        // The selects after the root identifier, outermost first.
+        let mut selects = Vec::new();
+        let mut cur = lhs;
+        let root = loop {
+            let inner = match &cur.kind {
+                ExprKind::Ident(h) => break h,
+                ExprKind::Paren(inner) => {
+                    cur = inner;
+                    continue;
+                }
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Index { expr, .. } => expr,
+                ExprKind::RangeSelect(r) => &r.expr,
+                _ => return,
+            };
+            selects.push(cur);
+            cur = inner;
+        };
+        let mut name = Self::flat_ident_name(root, &self.module).into_owned();
+        for select in selects.iter().rev() {
+            match &select.kind {
+                ExprKind::MemberAccess(m) => {
+                    name.push('.');
+                    name.push_str(&m.member.name);
+                }
+                ExprKind::Index { index, .. } => {
+                    let Some(i) = super::elaborate::const_eval_i64_with_params(
+                        index,
+                        Some(&self.module.parameters),
+                    ) else {
+                        break;
+                    };
+                    name = Self::elem_name(&name, &[i]);
+                }
+                _ => break,
+            }
+        }
+        if !name.contains('.') {
+            return;
+        }
+        let find = |key: &str, skip: usize| {
+            std::iter::once(key.len())
+                .chain(key.rmatch_indices(['.', '[']).map(|(end, _)| end))
+                .take_while(|&end| end > skip)
+                .find_map(|end| self.elem_cell(&key[..end], &[]))
+        };
+        let id = scope
+            .filter(|_| root.root.is_none())
+            .and_then(|s| find(&format!("{s}.{name}"), s.len()))
+            .or_else(|| find(&name, 0))
+            .or_else(|| {
+                let top = name.strip_prefix(self.module.name.as_str())?;
+                find(top.strip_prefix('.')?, 0)
+            });
+        // A packed cell has no entry in the per-signal driver tables.
+        if let Some(id) = id.filter(|&id| !is_packed_id(id)) {
+            out.push(id);
+        }
+    }
+
     /// Split a `net$netbit<i>` name into (`net`, `i`).
     fn split_netbit(name: &str) -> Option<(&str, u32)> {
         let marker = "$netbit";
@@ -2332,6 +2427,23 @@ impl Simulator {
             ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  value, ..  } = &**bx_number else { unreachable!() }; value.parse().ok() },
             _ => None,
         }
+    }
+
+    /// §4.7, §10.3.3: without `--late-zero-delays`, an explicit zero delay
+    /// (`#0`, `#(0, 0)`) is no delay: `ca` updates its target at once.
+    pub(super) fn drop_zero_delay(ca: &mut crate::compiler::elaborate::ContinuousAssignment) {
+        let falls = [ca.delay_fall(), ca.delay_off(), ca.gate_delay_fall()];
+        if late_zero_delays()
+            || ca.delay() != 0
+            || ca.delay_exprs().is_some()
+            || falls.iter().all(Option::is_none)
+            || falls.iter().flatten().any(|&d| d != 0)
+        {
+            return;
+        }
+        ca.set_delay_fall(None);
+        ca.set_delay_off(None);
+        ca.set_gate_delay_fall(None);
     }
 
     pub(super) fn build_comb_entries(&mut self) {
@@ -2409,7 +2521,13 @@ impl Simulator {
                     };
                     let mut raw_ca = match raw_ca {
                         Ok(c) => c,
-                        Err(p) => p.materialize(&self.module.parameters),
+                        Err(p) => {
+                            let mut ca = p.materialize(&self.module.parameters);
+                            if !self.preserve_sdf_wiring {
+                                Self::drop_zero_delay(&mut ca);
+                            }
+                            ca
+                        }
                     };
             expanded_parts.clear();
             if let crate::compiler::elaborate::ContinuousAssignment::PlainLink { lhs, .. } = &raw_ca
@@ -2653,6 +2771,7 @@ impl Simulator {
                     }
                 }
             }
+                let mut late_update = false;
                 let (
                     item,
                     wids,
@@ -2700,9 +2819,21 @@ impl Simulator {
                 .as_ref()
                 .and_then(|e| e.origin.as_ref())
                 .map(|(_, s)| Arc::clone(s));
-            if delay_mode() != 0 {
+            // Annex E: the delay mode of a `delay_mode_*` directive applies
+            // in the instance that holds the assignment (a run-time option
+            // overrides it, so the two never both apply).
+            let ca_mode = match origin_scope_preset.as_deref() {
+                Some(scope) => self.directive_delay_mode(scope),
+                None => Self::base_ident_name(&ca.lhs)
+                    .map_or(0, |name| self.directive_delay_mode(&name)),
+            };
+            let ca_mode = if ca_mode != 0 { ca_mode } else { delay_mode() };
+            let apply_delay_mode = |d| {
+                apply_delay_mode(super::delay_mode_directives::mode_delay(ca_mode, d))
+            };
+            if ca_mode != 0 {
                 ca.delay = apply_delay_mode(ca.delay);
-                if delay_mode() == 1 {
+                if ca_mode == 1 {
                     ca.set_delay_fall(None);
                     ca.set_delay_off(None);
                     ca.set_delay_exprs(None);
@@ -2712,6 +2843,28 @@ impl Simulator {
                 }
             }
             let explicit_delay = ca.delay;
+            // §10.3.3, §4.9.1: a delay of zero the source gives (`#0`, a
+            // parameter that is 0, `#(0, 0)`) is not the absence of one:
+            // elaboration keeps it as a zero fall delay beside the zero rise
+            // delay, and its update commits late in the Active region.
+            // `+delay_mode_zero` or its directive (Annex E.7) drops every delay,
+            // this one included, and without `--late-zero-delays` it is no delay
+            // (`drop_zero_delay`).
+            let late = late_zero_delays();
+            let zero_delay = late
+                && ca_mode != 1
+                && explicit_delay == 0
+                && ca.delay_exprs().is_none()
+                && (ca.delay_fall() == Some(0) || ca.gate_delay_fall() == Some(0))
+                && ca.delay_off().is_none_or(|t| t == 0);
+            late_update = zero_delay;
+            let given = |d: Option<u64>| d.is_some_and(|d| late || d > 0);
+            let hdl_delay = ca_mode != 1
+                && (explicit_delay > 0
+                    || ca.delay_exprs().is_some()
+                    || given(ca.delay_fall())
+                    || given(ca.delay_off())
+                    || given(ca.gate_delay_fall()));
             // Captured before `ca.lhs` may be moved into the CombItem below.
             let ca_span = ca.lhs.span;
             // §10.3.2, §4.9.1: an assignment whose evaluation is observable
@@ -2790,6 +2943,7 @@ impl Simulator {
             }
             if !ca.rhs_parent_scoped
                 && explicit_delay == 0
+                && !zero_delay
                 && ca.delay_fall().is_none()
                 && ca.delay_off().is_none()
                 && ca.delay_exprs().is_none()
@@ -2856,6 +3010,27 @@ impl Simulator {
             let mut frame_local_reads = Self::with_frame_local_reads(|| {
                 Self::collect_expr_reads(&ca.rhs, &self.module, &mut reads)
             });
+            // Lower a constant sequence of member selects once, using the
+            // same declared dimensions and bit offsets as procedural writes.
+            let inner = match &ca.lhs.kind {
+                ExprKind::Index { expr, .. } => Some(expr),
+                ExprKind::RangeSelect(r) => Some(&r.expr),
+                _ => None,
+            };
+            if inner.is_some_and(|e| matches!(e.kind, ExprKind::Index { .. } | ExprKind::RangeSelect(_)))
+                && Self::select_indices_all(&ca.lhs, |e| matches!(e.kind, ExprKind::Number(_)))
+                && let Some(Some(bits)) = self.packed_member_select_bits(&ca.lhs)
+                && bits.skip == 0 && bits.width == bits.value_width && bits.width > 0
+            {
+                let span = ca.lhs.span;
+                let base = Self::flat_name_ident(self.name_for_id(bits.id).to_string(), span);
+                ca.lhs = Expression::new(ExprKind::RangeSelect(Box::new(crate::ast::expr::RangeSelectData {
+                    expr: Box::new(base),
+                    kind: crate::ast::expr::RangeKind::Constant,
+                    left: Box::new(Self::int_literal_expr((bits.lo + bits.width - 1) as i64, span)),
+                    right: Box::new(Self::int_literal_expr(bits.lo as i64, span)),
+                })), span);
+            }
             Self::collect_lhs_writes(&ca.lhs, &self.module, &mut writes);
             // Substituted port actuals whose bare name collides with a child
             // declaration arrive ROOT-marked (core rewrite_expr_impl, issue
@@ -2929,7 +3104,7 @@ impl Simulator {
                 Self::collect_rooted_ident_names(&ca.rhs, &mut rooted_reads);
             }
             // Detect identity assigns: assign dst = src (simple signal-to-signal copy)
-            let direct_copy = if let Some((dst_id, src_id)) = ident_copy_ids {
+            let direct_copy = if let Some((dst_id, src_id)) = ident_copy_ids.filter(|_| !zero_delay) {
                 let width = self.signal_widths[dst_id];
                 let delay = self.sdf_delays.get(dst_id).copied().unwrap_or(0);
                 // A raw-bit copy cannot carry a REAL across a type change:
@@ -3025,10 +3200,24 @@ impl Simulator {
                 };
                 let mut flat_drivers = Vec::new();
                 Self::collect_wres_driver_exprs(&ca.rhs, &mut flat_drivers);
-                for &wid in &wids {
-                    let slot = self.net_driver_exprs.entry(wid).or_default();
-                    for d in &flat_drivers {
-                        slot.push((d.clone(), bit_sel));
+                // Each folded net has its own ordered list of origins. Source
+                // offsets alone repeat across instances and source files.
+                let mut origins = std::collections::HashMap::new();
+                if ca.origin().is_none() && writes.len() == 1
+                    && let Some(drivers) = writes.iter().next()
+                        .and_then(|name| self.module.resolved_driver_scopes.get(name.as_str()))
+                {
+                    for (start, end, scope) in drivers.iter().rev() {
+                        origins.entry((*start, *end)).or_insert_with(Vec::new).push(scope);
+                    }
+                }
+                for d in flat_drivers {
+                    let origin = ca.origin().map(|(_, scope)| scope.clone()).or_else(|| {
+                        origins.get_mut(&(d.span.start, d.span.end))?.pop().cloned()
+                    });
+                    for &wid in &wids {
+                        self.net_driver_exprs.entry(wid).or_default()
+                            .push((d.clone(), bit_sel, origin.clone()));
                     }
                 }
             }
@@ -3036,8 +3225,8 @@ impl Simulator {
             // An unpacked array element is its own net. Use its cell
             // name for the delayed write, so it cannot be mistaken for a
             // packed bit-select of the (nonexistent) array-wide net.
-            if (explicit_delay > 0 || ca.delay_fall().is_some() || ca.delay_off().is_some()
-                || ca.delay_exprs().is_some())
+            if (explicit_delay > 0 || zero_delay || ca.delay_fall().is_some()
+                || ca.delay_off().is_some() || ca.delay_exprs().is_some())
                 && let Some((base, indices)) = Self::const_elem_ref(&ca.lhs, &self.module)
             {
                 let cell = scope_hint.as_ref().and_then(|scope| {
@@ -3132,6 +3321,15 @@ impl Simulator {
             } else {
                 wids
             };
+            // Kept apart from `wids` until the item is built: a fall or
+            // turn-off delay recorded there for a container would reach the
+            // other drivers of its bits.
+            let mut containers = Vec::new();
+            if !lhs_is_bare_ident
+                && (wids.is_empty() || matches!(ca.lhs.kind, ExprKind::Concatenation(_)))
+            {
+                self.add_select_containers(&ca.lhs, scope_hint.as_deref(), &mut containers);
+            }
             // §28.16: primitive fall delays have already had the structural
             // delay-mode override applied. Keep that value when recording the
             // assignment's per-driver transition delays below.
@@ -3169,7 +3367,7 @@ impl Simulator {
             );
             let select_fall = ca.delay_fall().or_else(|| {
                 ca.gate_delay_fall()
-                    .filter(|_| select_target && delay_mode() != 1)
+                    .filter(|_| select_target && ca_mode != 1)
                     .map(apply_delay_mode)
             });
             let has_transition_delay = explicit_delay > 0
@@ -3219,7 +3417,7 @@ impl Simulator {
             } else {
                 None
             };
-            let fused = if !has_transition_delay && cov_counter.is_none() {
+            let fused = if !has_transition_delay && !zero_delay && cov_counter.is_none() {
                 self.try_build_fused_gate(&ca.lhs, &ca.rhs, scope_hint.as_deref())
             } else {
                 None
@@ -3259,6 +3457,8 @@ impl Simulator {
             // pending update when the input pulse ends before it matures.
             // Runtime SDF can independently delay each bit of an input
             // port. Its port connection must retain the delay-aware evaluator.
+            // §32.4: `delay_compiled_store` handles a NETDELAY that arrives after
+            // compilation on another net.
             let annotatable_vector_input = wids.iter().any(|&id| self.is_annotatable_vector_port(id));
             let annotatable_path = self.preserve_sdf_wiring
                 && self.module_paths.as_ref().is_some_and(|paths| {
@@ -3298,12 +3498,12 @@ impl Simulator {
             let simple_delayed = (if ca.delay_exprs().is_some() {
                 runtime_rise.is_some() && !self.preserve_sdf_wiring
             } else {
-                explicit_delay > 0
+                explicit_delay > 0 || zero_delay
             })
                 && delayed_ca_bytecode
                 && !primitive_fall
-                && ca.delay_fall().is_none()
-                && ca.delay_off().is_none()
+                && (zero_delay || ca.delay_fall().is_none())
+                && (zero_delay || ca.delay_off().is_none())
                 && !select_target
                 && whole_net_target
                 && !annotatable_path
@@ -3322,14 +3522,15 @@ impl Simulator {
             // `schedule_delayed_cont_lhs` does: with one delay value every
             // transition takes it, so the select's fall and turn-off rules
             // never apply.
-            let delayed_slice = if runtime_rise.is_some()
+            let delayed_slice = if (runtime_rise.is_some() || zero_delay)
                 && delayed_ca_bytecode
                 && !self.preserve_sdf_wiring
                 && select_target
                 && !primitive_fall
-                && ca.delay_fall().is_none()
-                && ca.delay_off().is_none()
-                && delay_target.is_some_and(|t| t.select_delays == Some((None, None)))
+                && (zero_delay
+                    || ca.delay_fall().is_none()
+                        && ca.delay_off().is_none()
+                        && delay_target.is_some_and(|t| t.select_delays == Some((None, None))))
                 && !annotatable_path
                 && !annotatable_vector_input
                 && !packed_array_copy
@@ -3412,7 +3613,7 @@ impl Simulator {
                 let mut compiler = new_compiler();
                 let comp_delay = explicit_delay as u64;
                 let compiled = match (runtime_rise, runtime_precision_diff, delayed_slice) {
-                    (Some(rise), Some(precision_diff), Some((lo, sel_width))) => {
+                    (rise, Some(precision_diff), Some((lo, sel_width))) => {
                         compiler.compile_cont_assign_delay_slice_reg(
                             &ca.lhs,
                             &ca.rhs,
@@ -3431,7 +3632,13 @@ impl Simulator {
                         rise,
                         precision_diff,
                     ),
-                    _ => compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, comp_delay),
+                    _ => compiler.compile_cont_assign(
+                        &ca.lhs,
+                        &ca.rhs,
+                        dst_id,
+                        width,
+                        Some(comp_delay),
+                    ),
                 };
                 if compiled {
                     CombItem::CompiledContAssign {
@@ -3445,9 +3652,15 @@ impl Simulator {
                         delay: explicit_delay,
                         delay_target: delay_target.map(Box::new),
                         delay_exprs: cont_delay_exprs,
+                        hdl_delay,
                     }
                 }
-            } else if has_transition_delay || packed_array_copy || annotatable_path || annotatable_vector_input {
+            } else if has_transition_delay
+                || zero_delay
+                || packed_array_copy
+                || annotatable_path
+                || annotatable_vector_input
+            {
                 let cont_delay_exprs = ca.take_delay_exprs();
                 CombItem::ContAssign {
                     lhs: Box::new(ca.lhs),
@@ -3455,6 +3668,7 @@ impl Simulator {
                     delay: explicit_delay,
                     delay_target: delay_target.map(Box::new),
                     delay_exprs: cont_delay_exprs,
+                    hdl_delay,
                 }
             } else if let Some(op) = fused {
                 CombItem::FusedGate { op }
@@ -3475,7 +3689,7 @@ impl Simulator {
                 let dst_id = wids[0];
                 let width = self.signal_widths[dst_id];
                 let mut compiler = new_compiler();
-                if compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, 0) {
+                if compiler.compile_cont_assign(&ca.lhs, &ca.rhs, dst_id, width, None) {
                     let mut compiled = compiler.finish();
                     // §6.6.7: one member of a field-separable resolver (see
                     // `try_coalesce_struct_call_run`): keep only the
@@ -3528,8 +3742,25 @@ impl Simulator {
                             delay: 0,
                             delay_target: None,
                             delay_exprs: None,
+                            hdl_delay: false,
                         }
                     }
+                }
+            } else if (!lhs_is_bare_ident || struct_member_base_id.is_some())
+                && wids
+                    .iter()
+                    .any(|&id| self.sdf_delays.get(id).copied().unwrap_or(0) > 0)
+            {
+                // §30.4: a driver of some bits of a path-delayed output. The
+                // compiled store commits at once; the interpreter schedules
+                // the bits with the delay of their net.
+                CombItem::ContAssign {
+                    lhs: Box::new(ca.lhs),
+                    rhs: Box::new(ca.rhs),
+                    delay: 0,
+                    delay_target: None,
+                    delay_exprs: None,
+                    hdl_delay: false,
                 }
             } else if !lhs_is_bare_ident || struct_member_base_id.is_some() {
                 // Sub-range LHS: try bytecode compile so bit/range writes run
@@ -3583,7 +3814,13 @@ impl Simulator {
                     compiler.emit_cov_hit(c);
                 }
                 let lhs_w = compiler.infer_lhs_width_pub(&ca.lhs);
-                if lhs_w > 0 && compiler.compile_cont_assign_lhs(&ca.lhs, &ca.rhs, lhs_w) {
+                // §11.5.1: a target select whose bounds did not fold leaves
+                // the assignment's width unknown (`infer_lhs_width_pub` gives
+                // 0, or the compile met one further down).
+                if lhs_w > 0
+                    && compiler.compile_cont_assign_lhs(&ca.lhs, &ca.rhs, lhs_w)
+                    && !compiler.lhs_width_unresolved()
+                {
                     CombItem::CompiledContAssign {
                         compiled: compiler.finish(),
                     }
@@ -3622,6 +3859,7 @@ impl Simulator {
                             delay: 0,
                             delay_target: None,
                             delay_exprs: None,
+                            hdl_delay: false,
                         }
                     }
                 }
@@ -3632,9 +3870,16 @@ impl Simulator {
                     delay: 0,
                     delay_target: None,
                     delay_exprs: None,
+                    hdl_delay: false,
                 }
             };
 
+                    let mut wids = wids;
+                    for id in containers {
+                        if !wids.contains(&id) {
+                            wids.push(id);
+                        }
+                    }
                     (
                         item,
                         wids,
@@ -3775,24 +4020,28 @@ impl Simulator {
                         }
                     }
                 }
-                // #1284, §10.3.2: an element read of an array stored without
-                // element names (`u.mem[5]`, one of the reads a dynamic index
-                // `u.mem[idx]` stands for) changes at run time, but no
-                // dependency edge can name its cell: the entry re-evaluates
-                // at every settle, as an always block reading one does and
-                // as a top-level read already did. The member-strip fallback
-                // below took it for a member of the instance `u` and
-                // depended on `u`, which no write dirties, so the
-                // assignment kept its first value.
-                if !found
-                    && self.read_names_unnamed_cell(
-                        r,
-                        scope_hint.as_deref(),
-                        ca_lhs_scope.unwrap_or_default(),
-                    )
-                {
-                    unresolved_count += 1;
-                    continue;
+                // Large arrays omit individual names. Resolve literal
+                // indices arithmetically so a same-delta write wakes its reader.
+                if !found && r.ends_with(']') {
+                    let resolve = |name: &str| {
+                        super::signal_map::resolve_array_elem_id(name, &self.array_first_id)
+                            .or_else(|| super::signal_map::resolve_nd_array_elem_id(name, &self.array_nd_first_id))
+                    };
+                    // Late #0 loops must track the selected input, not
+                    // every forced write to another bit of the same cell.
+                    if !late_update && let Some(id) = resolve(r).or_else(|| scopes.iter().flatten()
+                        .find_map(|scope| resolve(&format!("{scope}.{r}")))) {
+                        if is_packed_id(id) {
+                            read_packed_segs.push(packed_mem::packed_seg_idx(id));
+                        } else {
+                            rids.push(id);
+                        }
+                        continue;
+                    }
+                    if self.read_names_unnamed_cell(r, scope_hint.as_deref(), ca_lhs_scope.unwrap_or_default()) {
+                        unresolved_count += 1;
+                        continue;
+                    }
                 }
                 // Top-prefix strip fallback: `<top>.<rest>` → `<rest>`. Fixes
                 // E902 cross-hierarchical refs that prefix-rewriting in
@@ -4160,12 +4409,17 @@ impl Simulator {
                 // then the field write commit two different values per eval), which
                 // churns to the settle limit. Strip a read whose '.'-base prefix is
                 // in the write set — and a bare base that is read only through
-                // members this block writes (`self_written_read`).
+                // members this block writes (`self_written_read`), also when
+                // it reads a compilation-unit variable it writes as `x`
+                // through `$unit::x` (`self_written_unit_read`).
                 // Packed regions are excluded before resolving backing ids
                 // by the same origin collector as struct member reads (#844).
                 let sens_reads: HashSet<String> = reads
                     .iter()
-                    .filter(|r| !Self::self_written_read(r, &reads, &writes, &whole))
+                    .filter(|r| {
+                        !Self::self_written_read(r, &reads, &writes, &whole)
+                            && !self.self_written_unit_read(r, &ab.scope, &reads, &writes, &whole)
+                    })
                     .cloned()
                     .collect();
                 // A bare read may resolve BOTH to a top-level signal and to
@@ -4225,7 +4479,34 @@ impl Simulator {
                             record_rid(id, q.as_str(), &mut rids);
                         }
                     }
-                    let before = rids.len();
+                    // Whether the read resolved: the fallbacks below are for
+                    // a read that resolved nowhere. They asked only whether
+                    // `rids` grew, and it does not when the signal is listed
+                    // already: a struct for a member read after its whole
+                    // read (`s.m` after `s`), an array's cells for its whole
+                    // read after an element read, or an array that adds no
+                    // id at all (a range or a packed-arena segment). Such a
+                    // read went on to the upward reference below, which took
+                    // the whole dotted name as one segment and came back
+                    // with its first segment, the placeholder of a top-level
+                    // instance (`u` of `u.s.m`). With the flag a read listed
+                    // second resolves as the same read did when it came
+                    // first, so the result no longer depends on the order of
+                    // the reads. The placeholder was a dependency of every
+                    // such block of the instance, and a settle that defers a
+                    // process write re-dirties the reads of the entries it
+                    // skips: it woke all of those blocks at each such write
+                    // (§9.2.2.2).
+                    //
+                    // §23.6: an instance's or a generate block's placeholder
+                    // names a scope and nothing writes it, so no path below
+                    // lists it, and a match on it alone (`u.C.a`, a static
+                    // property of a class declared in `u`) is no resolution:
+                    // the read goes on to the fallbacks. Neither is a match
+                    // on an unpacked struct that holds the member read
+                    // (`a[0].q.size` on `a[0]`), whose members are signals of
+                    // their own.
+                    let mut hit = false;
                     // #1108, §9.2.2.2: a dotted whole unpacked-array read
                     // (`lane[0].payload` of an instance-array element,
                     // `u.mem`, `top.a`) stands for the array's element
@@ -4246,10 +4527,38 @@ impl Simulator {
                             &mut read_packed_segs,
                             &mut read_sig_ranges,
                         );
+                        hit = true;
                     }
                     if let Some((id, key)) = self.resolve_read_name_and_key(r.as_str(), &top_prefix)
+                        && !self.is_scope_placeholder(id, key)
                     {
-                        record_rid(id, key, &mut rids);
+                        let exact =
+                            key == r.as_str() || r.strip_prefix(top_prefix.as_str()) == Some(key);
+                        if exact || self.may_have_members(key) {
+                            record_rid(id, key, &mut rids);
+                            hit = exact || !self.is_unpacked_struct_holder(key);
+                        }
+                    }
+                    // §3.12.1: `$unit::x` names the compilation-unit
+                    // variable, which is stored under `x` unless a variable
+                    // of the top module takes the name. No lookup above
+                    // strips the prefix, so such a read had no dependency.
+                    if !hit && let Some(rest) = self.unit_read_name(r.as_str()) {
+                        if let Some(war) = self.resolve_whole_array_read(rest, &[], "") {
+                            Self::record_whole_array_read(
+                                war,
+                                &mut rids,
+                                &mut read_packed_segs,
+                                &mut read_sig_ranges,
+                            );
+                            hit = true;
+                        }
+                        if let Some((id, key)) = self.resolve_read_name_and_key(rest, "")
+                            && (key == rest || self.may_have_members(key))
+                        {
+                            record_rid(id, key, &mut rids);
+                            hit = hit || key == rest || !self.is_unpacked_struct_holder(key);
+                        }
                     }
                     // §23.8 / §23.10.1: a dotted read that resolved nowhere
                     // may be an UPWARD reference (a bound module reading its
@@ -4258,7 +4567,7 @@ impl Simulator {
                     // the full hierarchical resolution anchored at the
                     // block's own scope, or the entry gets no dependency
                     // edge at all and never re-fires after time 0.
-                    if rids.len() == before && r.contains('.') {
+                    if !hit && r.contains('.') {
                         let span = crate::ast::Span::dummy();
                         let ident = crate::ast::expr::HierarchicalIdentifier {
                             root: None,
@@ -4280,13 +4589,24 @@ impl Simulator {
                         *self.name_resolve_hint.borrow_mut() = (!ab.scope.is_empty()).then(|| ab.scope.clone());
                         let resolved = self.resolve_hier_name(&ident);
                         *self.name_resolve_hint.borrow_mut() = saved;
-                        if resolved != *r {
-                            if let Some(&id) = self.signal_name_to_id.get(resolved.as_ref()) {
-                                record_rid(id, resolved.as_ref(), &mut rids);
-                            }
+                        // A result that stops short of the read's last name
+                        // (`u` of `u.C.a`) is a member read of it only if it
+                        // can have members.
+                        let last = |n: &str| {
+                            let seg = n.rsplit('.').next().unwrap_or(n);
+                            seg.split('[').next().unwrap_or(seg).to_string()
+                        };
+                        if resolved != *r
+                            && let Some(&id) = self.signal_name_to_id.get(resolved.as_ref())
+                            && !self.is_scope_placeholder(id, resolved.as_ref())
+                            && (last(resolved.as_ref()) == last(r.as_str())
+                                || self.may_have_members(resolved.as_ref()))
+                        {
+                            record_rid(id, resolved.as_ref(), &mut rids);
+                            hit = true;
                         }
                     }
-                    if rids.len() == before && r.contains('.') {
+                    if !hit && r.contains('.') {
                         let own = (!ab.scope.is_empty()).then_some(ab.scope.as_str());
                         if let Some((skey, w, s)) = self.resolve_static_read_proxy_key(
                             r.as_str(),
@@ -4297,6 +4617,7 @@ impl Simulator {
                                 if !rids.contains(&id) {
                                     rids.push(id);
                                 }
+                                hit = true;
                             } else {
                                 pending_static_proxies.push((entries.len(), skey, w, s));
                             }
@@ -4310,27 +4631,32 @@ impl Simulator {
                     // enable computed from req.vld/req.id missed every
                     // request; state updates silently froze). Reads whose
                     // base the block writes were already stripped above.
-                    if rids.len() == before && r.contains('.') {
+                    if !hit && r.contains('.') {
                         let mut base: &str = r.as_str();
                         while let Some(pos) = base.rfind('.') {
                             base = &base[..pos];
                             let mut found = false;
                             if let Some(scope) = &scope_hint {
                                 let q = format!("{}.{}", scope, base);
-                                if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
+                                if let Some(&id) = self.signal_name_to_id.get(q.as_str())
+                                    && !self.is_scope_placeholder(id, q.as_str())
+                                {
                                     record_rid(id, q.as_str(), &mut rids);
                                     found = true;
                                 }
                             }
                             if !ab.scope.is_empty() && Some(&ab.scope) != scope_hint.as_ref() {
                                 let q = format!("{}.{}", ab.scope, base);
-                                if let Some(&id) = self.signal_name_to_id.get(q.as_str()) {
+                                if let Some(&id) = self.signal_name_to_id.get(q.as_str())
+                                    && !self.is_scope_placeholder(id, q.as_str())
+                                {
                                     record_rid(id, q.as_str(), &mut rids);
                                     found = true;
                                 }
                             }
                             if let Some((id, key)) =
                                 self.resolve_read_name_and_key(base, &top_prefix)
+                                && !self.is_scope_placeholder(id, key)
                             {
                                 record_rid(id, key, &mut rids);
                                 found = true;
@@ -4448,6 +4774,7 @@ impl Simulator {
                     // whole block. Simple parts still benefit from bytecode
                     // signal-ID pre-resolution.
                     compiler.set_ast_fallback(true);
+                    compiler.set_comb_block(true);
                     if compiler.compile_stmt(&ab.stmt) {
                         CombItem::CompiledAlwaysBlock {
                             compiled: compiler.finish(),
@@ -4502,7 +4829,7 @@ impl Simulator {
                 entries.push(CombEntry {
                     item,
                     cold: Box::new(CombEntryCold {
-                        rhs_time_scope: None,
+                        rhs_time_scope: Some(Arc::from(ab.scope.as_str())),
                         scope_hint,
                         read_signal_ids: rids.into_iter().map(signal_id_u32).collect(),
                         write_signal_ids: wids.into_iter().map(signal_id_u32).collect(),
@@ -4950,6 +5277,7 @@ impl Simulator {
                                 | I::TimeRead(..)
                                 | I::RealMath(..)
                                 | I::NbaAssignDelayedReg(..)
+                                | I::FormatWrite(..)
                                 | I::LoadDynElem(..)
                                 | I::QueuePop(..)
                                 | I::StoreDynElem(..)
@@ -6734,6 +7062,7 @@ impl Simulator {
                             | RIns::TimeRead(..)
                             | RIns::RealMath(..)
                             | RIns::NbaAssignDelayedReg(..)
+                            | RIns::FormatWrite(..)
                             | RIns::LoadDynElem(..)
                             | RIns::QueuePop(..)
                             | RIns::StoreDynElem(..)
@@ -7595,6 +7924,7 @@ impl Simulator {
         if !dynamic_static_proxy_added {
             self.write_prepared_comb_cache();
         }
+        self.apply_negative_timing();
         // Drop AST storage for items we've consumed into comb_entries.
         // continuous_assigns live on in CombItem::ContAssign (fallback) or
         // as DirectCopy / FusedGate / CompiledContAssign; the source Vec in

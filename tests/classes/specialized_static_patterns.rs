@@ -1380,3 +1380,304 @@ endmodule
         check(&format!("{names}{design}"), expected);
     }
 }
+
+/// §13.4.1: a method assigns the array it returns to its own name: whole or by
+/// element, in part (the rest have their default values), next to `return x;`,
+/// from itself, and through each kind of method and return type. Strings, reals
+/// and structs too. Verilator gives a `logic` element 0 for its x (§6.8).
+#[test]
+fn arrays_that_a_method_assigns_to_its_name() {
+    check(
+        r#"package pk;
+  typedef int row_t [3];
+  class P;
+    static function row_t twice(row_t x); foreach (x[i]) twice[i] = 2 * x[i]; endfunction
+  endclass
+endpackage
+import pk::*;
+class B; typedef int base_t [3]; endclass
+class C #(int W = 8) extends B;
+  typedef int own_t [3]; typedef int down_t [2:0]; typedef int off_t [5:7]; typedef int two_t [2][3];
+  static int md [int][3]; static int q [$][3]; static int d [][3]; static int m2 [int][2][3];
+  static function row_t twice(row_t x); foreach (x[i]) twice[i] = 2 * x[i]; endfunction
+  static function own_t own(row_t x); own = x; endfunction
+  static function base_t base(row_t x); base = '{x[2], x[1], x[0]}; endfunction
+  extern function row_t outside(row_t x);
+  virtual function row_t over(row_t x); over = x; over[0] = W; endfunction
+  static function down_t down(row_t x); foreach (x[i]) down[i] = x[i]; endfunction
+  static function off_t off(row_t x); foreach (x[i]) off[i + 5] = x[i]; endfunction
+  static function two_t two(row_t x); foreach (two[i, j]) two[i][j] = 10 * i + x[j]; endfunction
+  static function row_t some(row_t x); some[1] = x[1]; endfunction
+  static function row_t mixed(row_t x, int n); mixed = x; mixed[0] = 5; if (n == 1) return x; mixed[2] = 6; if (n == 2) return mixed; mixed[1] = 7; endfunction
+  static function automatic row_t rec(row_t x, int n); row_t y; if (n == 0) rec = x; else begin y = rec(x, n - 1); foreach (y[i]) rec[i] = y[i] + n; end endfunction
+  static function int sum(row_t x); return 100 * x[0] + 10 * x[1] + x[2]; endfunction
+  static function int at(int k); return 100 * md[k][0] + 10 * md[k][1] + md[k][2]; endfunction
+  static function int qat(int k); return 100 * q[k][0] + 10 * q[k][1] + q[k][2]; endfunction
+  static function void run(row_t r);
+    automatic row_t y; automatic two_t t; automatic C #(W) c = new;
+    y = twice(r); md.delete(); q.delete(); d = new[2]; q.push_back(twice(r)); md[4] = twice(r); d[1] = twice(r);
+    $display("T|own %0d %0d %0d %0d", sum(y), q.size(), qat(0), 100 * d[1][0] + 10 * d[1][1] + d[1][2]);
+    foreach (md[k, i]) $display("T|key %0d %0d %0d", k, i, md[k][i]);
+    $display("T|arg %0d %0d %0d", sum(twice(r)), sum(twice(twice(r))), md.num());
+    md[7] = own(r); md[8] = base(r); md[9] = c.outside(r); md[10] = c.over(r); md[11] = P::twice(r); md[12] = down(r); md[13] = off(r);
+    $display("T|forms %0d %0d %0d %0d %0d %0d %0d", at(7), at(8), at(9), at(10), at(11), at(12), at(13));
+    y = '{7, 8, 9}; y = some(r); md[7] = some(r); $display("T|some %0d %0d %0d %0d %0d", y[0], y[1], y[2], at(7), sum(some(twice(r))));
+    $display("T|mixed %0d %0d %0d", sum(mixed(r, 1)), sum(mixed(r, 2)), sum(mixed(r, 3)));
+    for (int i = 0; i < 40; i++) begin y = own(r); if (sum(y) != 123) $display("T|call %0d gives %0d", i, sum(y)); end
+    y = rec(r, 2); $display("T|rec %0d %0d", sum(y), sum(rec(twice(r), 1)));
+    t = two(r); m2[3] = two(r); $display("T|two %0d %0d %0d %0d %0d", t[0][0], t[1][2], m2.num(), m2[3][0][1], m2[3][1][0]);
+    md = '{1: twice(r), 2: some(r), 3: r}; q = '{twice(r), r}; $display("T|items %0d %0d %0d %0d %0d %0d %0d", md.num(), at(1), at(2), at(3), q.size(), qat(0), qat(1));
+  endfunction
+endclass
+function row_t C::outside(row_t x); foreach (x[i]) outside[i] = x[i] + 1; endfunction
+module top;
+  row_t r, y; C #(5) c; int md [int][3];
+  initial begin
+    r = '{1, 2, 3}; C #(5)::run(r); c = new;
+    y = C #(5)::twice(r); md[4] = C #(5)::twice(r); md[6] = c.outside(r); md[7] = c.over(r); md[8] = P::twice(r);
+    $display("T|module %0d %0d %0d %0d %0d %0d", y[2], md.num(), md[4][1], md[6][1], md[7][0], md[8][2]);
+  end
+endmodule
+"#,
+        &[
+            "own 246 1 246 246",
+            "key 4 0 2",
+            "key 4 1 4",
+            "key 4 2 6",
+            "arg 246 492 1",
+            "forms 123 321 234 523 246 321 123",
+            "some 0 2 0 20 40",
+            "mixed 123 526 576",
+            "rec 456 357",
+            "two 1 13 1 2 11",
+            "items 3 246 20 123 2 246 123",
+            "module 6 4 4 3 5 6",
+        ],
+    );
+    check(
+        r#"typedef struct { int a; string b; } st_t;
+typedef string s_t [3]; typedef real r_t [2:4]; typedef st_t u_t [3]; typedef logic [7:0] l_t [3];
+class C;
+  static string ms [int][3]; static real mr [int][2:4]; static st_t mu [int][3]; static logic [7:0] ml [int][3];
+  static string qs [$][3]; static real qr [$][2:4]; static st_t qu [$][3];
+  static function s_t fs(string p); foreach (fs[i]) fs[i] = $sformatf("%s_of_the_row_%0d", p, i); endfunction
+  static function r_t fr(real p); foreach (fr[i]) fr[i] = p + i; endfunction
+  static function u_t fu(int p); foreach (fu[i]) begin fu[i].a = p + i; fu[i].b = $sformatf("u%0d", p + i); end endfunction
+  static function l_t fl(int p); fl[1] = p; endfunction
+  static function s_t gs(s_t x); foreach (x[i]) gs[i] = {x[i], "!"}; endfunction
+  static function r_t gr(r_t x); foreach (x[i]) gr[i] = 2 * x[i]; endfunction
+  static function void run();
+    automatic s_t s; automatic r_t r; automatic u_t u; automatic l_t l;
+    s = fs("a"); r = fr(1.5); u = fu(4); l = fl(6);
+    $display("T|own %s %s %g %g %0d %s %0d %s", s[0], s[2], r[2], r[4], u[0].a, u[2].b, l[1], l[0] === 'x ? "x" : "?");
+    ms[1] = fs("b"); mr[1] = fr(2.5); mu[1] = fu(5); ml[1] = fl(7);
+    $display("T|key %0d %s %s %0d %g %g", ms.num(), ms[1][0], ms[1][2], mr.num(), mr[1][2], mr[1][4]);
+    $display("T|key %0d %0d %s %0d %0d %s", mu.num(), mu[1][0].a, mu[1][2].b, ml.num(), ml[1][1], ml[1][2] === 'x ? "x" : "?");
+    qr.push_back(fr(3.5)); r = gr(gr(fr(1))); $display("T|push %0d %g %g %g %g", qr.size(), qr[0][2], qr[0][4], r[2], r[4]);
+    s = fs("c"); s = gs(s); s = gs(s); $display("T|nest %s %s", s[0], s[2]);
+  endfunction
+endclass
+module top; initial C::run(); endmodule
+"#,
+        &[
+            "own a_of_the_row_0 a_of_the_row_2 3.5 5.5 4 u6 6 x",
+            "key 1 b_of_the_row_0 b_of_the_row_2 1 4.5 6.5",
+            "key 1 5 u7 1 7 x",
+            "push 1 5.5 7.5 12 20",
+            "nest c_of_the_row_0!! c_of_the_row_2!!",
+        ],
+    );
+}
+
+/// §6.24.1, §7.6, §7.8.7, §11.4.11: an array from a cast, a conditional, a call,
+/// or a member of an object, as an element of a collection.
+#[test]
+fn rows_from_casts_conditionals_and_calls() {
+    check(
+        r#"typedef int row_t [3];
+class Ob; row_t r; endclass
+function automatic row_t mine(row_t x); foreach (x[i]) mine[i] = 3 * x[i]; endfunction
+class C #(int W = 8);
+  static int md [int][3]; static int q [$][3]; static int d [][3]; int p [int][3]; static int n;
+  static function bit up(bit x); n++; return x; endfunction
+  static function row_t f(row_t x); automatic row_t y; y = x; y[0] = 0; return y; endfunction
+  static function void show(string s);
+    $write("T|%s %0d:", s, md.num()); foreach (md[k]) $write(" %0d=%0d,%0d,%0d", k, md[k][0], md[k][1], md[k][2]); $write("\n");
+  endfunction
+  static function void run();
+    automatic row_t r = '{1, 2, 3}, o = '{7, 8, 9}; automatic Ob h = new; automatic bit b = 1; automatic row_t mq [$]; 
+    h.r = r; mq.push_back(o);
+    md = '{4: (r)}; show("paren"); md = '{4: row_t'(r), 7: o}; show("cast"); md = '{4: b ? r : o}; show("cond");
+    md = '{4: f(r)}; show("call"); md = '{4: mine(r)}; show("mine"); md = '{5: h.r, 6: mq[0]}; show("part");
+    md = '{4: b ? row_t'(f(r)) : o}; show("both");
+    md.delete(); md[4] = row_t'(r); show("cast="); md[5] = !b ? r : row_t'(o); show("cond="); md[6] = h.r; show("part=");
+    md.delete(); md[7] = o; md[4] = mine(r); show("call=");
+    q.delete(); q.push_back(row_t'(r)); q[1] = row_t'(o); q[9] = b ? o : r; $display("T|queue %0d %0d %0d %0d", q.size(), q[0][0], q[0][2], q[1][1]);
+    d = '{o, row_t'(r)}; $display("T|dynamic %0d %0d %0d", d.size(), d[0][0], d[1][2]); d[0] = row_t'(r); $display("T|dynamic %0d %0d", d[0][0], d[0][2]);
+    q = '{up(b) ? r : o}; md[6] = up(b) ? md[7] : o; md[7] = md[7]; q[0] = up(!b) ? o : q[0]; $display("T|once %0d %0d %0d", n, q.size(), q[0][1]); show("self");
+  endfunction
+  function void prop(); automatic row_t r = '{1, 2, 3}; p = '{4: row_t'(r), 5: mine(r)}; $display("T|object %0d %0d %0d %0d", p.num(), p[4][0], p[4][2], p[5][2]); endfunction
+endclass
+module top; C #(5) c; initial begin C #(5)::run(); c = new; c.prop(); end endmodule
+"#,
+        &[
+            "paren 1: 4=1,2,3",
+            "cast 2: 4=1,2,3 7=7,8,9",
+            "cond 1: 4=1,2,3",
+            "call 1: 4=0,2,3",
+            "mine 1: 4=3,6,9",
+            "part 2: 5=1,2,3 6=7,8,9",
+            "both 1: 4=0,2,3",
+            "cast= 1: 4=1,2,3",
+            "cond= 2: 4=1,2,3 5=7,8,9",
+            "part= 3: 4=1,2,3 5=7,8,9 6=1,2,3",
+            "call= 2: 4=3,6,9 7=7,8,9",
+            "queue 2 1 3 8",
+            "dynamic 2 7 3",
+            "dynamic 1 3",
+            "once 3 1 2",
+            "self 3: 4=3,6,9 6=7,8,9 7=7,8,9",
+            "object 2 1 3 9",
+        ],
+    );
+}
+
+/// §9.2.2.2.1, §10.3.2, §26.3: reads through `pkg::c_t::d` rerun after a write,
+/// and all reads of an associative array after its first assignment.
+#[test]
+fn readers_of_package_statics_and_of_empty_arrays() {
+    check(
+        r#"package pk;
+  class C #(int W = 8); static int q [$]; static int a [int]; static int f [4]; static int r [int][3]; static int s; endclass
+  typedef C #(5) c_t; typedef C d_t;
+endpackage
+module top;
+  int o [12]; wire [31:0] w;
+  always_comb o[0] = pk::c_t::q[0];
+  always_comb o[1] = pk::c_t::a[1];
+  always_comb o[2] = pk::c_t::f[1];
+  always_comb o[3] = pk::C #(5)::f[2];
+  always_comb o[4] = pk::c_t::r[1][1];
+  always_comb o[5] = pk::c_t::s;
+  always_comb o[6] = pk::c_t::a.num();
+  assign w = pk::c_t::q[1];
+  initial begin
+    #1; pk::c_t::q.push_back(1); pk::c_t::q.push_back(2);
+    #1 pk::c_t::q[0] = 42; pk::c_t::q[1] = 43; pk::c_t::a[1] = 44; pk::c_t::f[1] = 45; pk::C #(5)::f[2] = 46; pk::c_t::r[1][1] = 47; pk::c_t::s = 48;
+    #1 $display("T|package %0d %0d %0d %0d %0d %0d %0d %0d", o[0], w, o[1], o[2], o[3], o[4], o[5], o[6]);
+  end
+endmodule
+"#,
+        &["package 42 43 44 45 46 47 48 1"],
+    );
+    check(
+        r#"class C #(int W = 8); static int a [int]; static int b [int]; static int e [int]; static int g [int]; endclass
+class D; static int a [int]; endclass
+typedef C #(5) c_t;
+module top;
+  int m [int], src [int], cp [int]; int o [8]; wire [31:0] w;
+  always_comb o[0] = c_t::a[1];
+  always_comb o[1] = c_t::b.num();
+  always_comb o[2] = c_t::e[1];
+  always_comb o[3] = D::a[1];
+  always_comb o[4] = m[1];
+  always_comb o[5] = cp[1];
+  always_comb o[6] = c_t::g.exists(3);
+  assign w = c_t::a[2];
+  initial begin
+    src[1] = 45;
+    #1 c_t::a = '{1: 42, 2: 43}; c_t::b = '{1: 1, 5: 2}; c_t::e = src; D::a = '{1: 44}; m = '{1: 46}; cp = src; c_t::g = '{1: 1, 2: 2, 3: 3};
+    #1 $display("T|first %0d %0d %0d %0d %0d %0d %0d %0d", o[0], w, o[1], o[2], o[3], o[4], o[5], o[6]);
+    c_t::a = '{1: 52}; m = '{1: 56}; #1 $display("T|again %0d %0d %0d", o[0], w, o[4]);
+  end
+endmodule
+"#,
+        &["first 42 43 2 45 44 46 45 1", "again 52 0 56"],
+    );
+}
+
+/// §8.23, §8.25, §26.3: rows written in another class or a module through a class,
+/// a specialization, a typedef or a package. Rows of a descending range keep the
+/// index of each element (§7.6, §7.10.2).
+#[test]
+fn rows_written_through_a_scope() {
+    check(
+        r#"package pk; class K #(int W = 8); static int md [int][3]; endclass typedef K #(4) k_t; endpackage
+typedef int row_t [3];
+class C #(int W = 8);
+  static int md [int][3]; static int q [$][3];
+  static function row_t f(row_t x); foreach (x[i]) f[i] = x[i] + W; endfunction
+  static function void add(int k); automatic row_t r = '{k, 2, 3}; md[k] = r; endfunction
+endclass
+class N; static int md [int][3]; static function void add(int k); automatic row_t r = '{k, 2, 3}; md[k] = r; endfunction endclass
+typedef C #(5) c_t; typedef N n_t;
+class D;
+  static task run(); automatic row_t r = '{7, 8, 9}; automatic bit b = 1;
+    c_t::add(1); c_t::md[2] = r; C #(5)::md[3] = r; c_t::md[4] = c_t::f(r); c_t::md[5] = b ? r : c_t::f(r); c_t::md[6] = row_t'(r); c_t::md[7] = '{4, 5, 6}; c_t::add(8);
+    N::add(1); N::md[2] = r; n_t::md[3] = c_t::f(r); N::md[4] = '{4, 5, 6}; N::add(5); pk::k_t::md[1] = r; pk::K #(4)::md[2] = c_t::f(r);
+    c_t::q.push_back(r); c_t::q.push_back(c_t::f(r)); c_t::q[0] = c_t::f(r);
+  endtask
+endclass
+module top;
+  int n;
+  task automatic run(); row_t r; r = '{3, 2, 1}; c_t::md[9] = r; N::md[9] = c_t::f(r); endtask
+  initial begin
+    D::run(); run();
+    foreach (c_t::md[k]) begin n++; $display("T|c %0d %0d %0d %0d", k, c_t::md[k][0], c_t::md[k][1], c_t::md[k][2]); end
+    foreach (N::md[k]) begin n++; $display("T|n %0d %0d %0d %0d", k, N::md[k][0], N::md[k][1], N::md[k][2]); end
+    $display("T|total %0d %0d %0d %0d", n, pk::k_t::md.num(), pk::k_t::md[1][2], pk::k_t::md[2][0]);
+    $display("T|queue %0d %0d %0d", c_t::q.size(), c_t::q[0][0], c_t::q[1][2]);
+  end
+endmodule
+"#,
+        &[
+            "c 1 1 2 3",
+            "c 2 7 8 9",
+            "c 3 7 8 9",
+            "c 4 12 13 14",
+            "c 5 7 8 9",
+            "c 6 7 8 9",
+            "c 7 4 5 6",
+            "c 8 8 2 3",
+            "c 9 3 2 1",
+            "n 1 1 2 3",
+            "n 2 7 8 9",
+            "n 3 12 13 14",
+            "n 4 4 5 6",
+            "n 5 5 2 3",
+            "n 9 8 7 6",
+            "total 15 2 9 12",
+            "queue 2 12 14",
+        ],
+    );
+    check(
+        r#"`define NUM(row) 100 * row[2] + 10 * row[1] + row[0]
+typedef int down_t [2:0];
+class C #(int W = 8); static int q [$][2:0]; endclass
+class N; static int q [$][2:0]; static int d [][2:0]; endclass
+typedef C #(5) c_t;
+module top;
+  int mq [$][2:0];
+  task automatic run(ref int fq [$][2:0]);
+    automatic int lq [$][2:0];
+    repeat (3) lq.push_back('{0, 0, 0});
+    foreach (lq[i, j]) lq[i][j] = 3 * i + 3 - j;
+    N::q.push_back(lq.pop_back()); N::q.push_back('{0, 0, 0}); N::q[1] = lq[1];
+    N::d = new[2]; N::d[1] = lq[0]; N::d[0] = N::q[1];
+    $display("T|static %0d %0d %0d %0d", `NUM(N::q[0]), `NUM(N::q[1]), `NUM(N::d[0]), `NUM(N::d[1]));
+    c_t::q.push_back(lq.pop_front()); c_t::q.push_back(N::q.pop_front()); C #(5)::q[0] = N::d[0][2] == 4 ? N::q[0] : N::d[1];
+    $display("T|specialization %0d %0d %0d", c_t::q.size(), `NUM(c_t::q[0]), `NUM(c_t::q[1]));
+    fq.push_back(c_t::q.pop_back()); fq.push_back(lq.pop_back()); fq[1] = N::d[1]; lq.push_back('{0, 0, 0}); lq[0] = c_t::q[0];
+    $display("T|formal %0d %0d %0d, local %0d", fq.size(), `NUM(fq[0]), `NUM(fq[1]), `NUM(lq[0]));
+  endtask
+  initial begin run(mq); $display("T|module %0d %0d", `NUM(mq[0]), `NUM(mq[1])); end
+endmodule
+"#,
+        &[
+            "static 789 456 456 123",
+            "specialization 2 456 789",
+            "formal 2 789 123, local 456",
+            "module 789 123",
+        ],
+    );
+}

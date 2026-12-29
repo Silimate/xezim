@@ -387,7 +387,8 @@ thread_local! {}
 // parameters but no specialization of their own compile their own bodies, the arguments of the
 // classes around a nested class are evaluated before its methods compile, and a static method's
 // local typed by a type parameter has the bound type's width (§8.10, §8.25, §13.4.3, §20.6.2).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a253;
+// a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25b;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -970,7 +971,7 @@ macro_rules! write_sig {
 // letter marks downstream's formats.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
 // §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs28";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs30";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1360,6 +1361,10 @@ pub struct Simulator {
     /// copied (`Simulator::decl_param_rows`).
     #[serde(skip)]
     decl_param_rows: std::cell::Cell<u64>,
+    /// Names process loops have asked about as static block variables
+    /// (`Simulator::process_loop_cell_lookups`).
+    #[serde(skip)]
+    process_loop_cell_lookups: std::cell::Cell<u64>,
     #[serde(skip)]
     aggregate_type_generation: std::cell::Cell<u64>,
     /// Immutable class parameter names; values are always read from the object.
@@ -6112,6 +6117,10 @@ pub struct Simulator {
     /// variable is created and initialized once; its block's later
     /// activations (and loop iterations) keep its value.
     static_block_decls: HashMap<(usize, usize), Vec<String>>,
+    /// Derived index: every name in `static_block_decls`, so that a process
+    /// loop asks about one name in constant time (§6.21). Rebuilt from it on
+    /// checkpoint restore.
+    static_block_decl_names: HashSet<String>,
     /// Generations of the frames a `for`/`foreach` loop pushes for its
     /// loop variables when its process has no call frame: a block local
     /// declared under one is still a process-block local (§6.21).

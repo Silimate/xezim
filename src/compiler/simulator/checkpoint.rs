@@ -125,7 +125,7 @@ use serde::ser::{SerializeSeq, Serializer};
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
 // §8.25: ClassInstanceExtra::is_open, ProcessContext::static_open, Simulator::has_open_objects.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xb8";
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xba";
 
 #[derive(Default)]
 struct Session {
@@ -1302,6 +1302,12 @@ impl Simulator {
         self.rebuild_parent_children();
         self.event_queue.rebuild_index();
         self.rebuild_fork_signal_capture_index();
+        self.static_block_decl_names = self
+            .static_block_decls
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         self.reopen_files(file.files)?;
         self.unresolved_force_count = self.active_force_exprs.iter()
             .filter(|entry| entry.has_unresolved_reads).count();

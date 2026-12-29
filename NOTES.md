@@ -11,9 +11,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 **Correctness**
 
 * A blocking store to an element of a two-dimensional array of strings
-  (`s[i][j] = v`) in a process loop or a clocked block keeps the string's own
-  length (§6.16, §7.4.2). Compiled, it padded the value to 1,024 bits, so
-  `%s` printed up to 127 spaces before it. (Silimate/xezim#685)
+  through an index that isn't constant (`s[i][j] = v`), in a process loop, a
+  clocked block or an `always_comb`, keeps the string's own length (§6.16,
+  §7.4.2). Compiled, it padded the value to 1,024 bits, so `%s` printed up to
+  127 spaces before it. A store in a clocked block with constant indices
+  (`s[1][1] = v`, `s[1][1] <= v`) still pads. (Silimate/xezim#685)
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

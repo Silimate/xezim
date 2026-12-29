@@ -8,8 +8,9 @@
 //! reader. A loop whose index calls an impure function or increments a
 //! variable stays on the interpreter, which evaluates each call once, in its
 //! own order. A store to an array of strings (`string`, or a typedef of it)
-//! keeps the loop or the clocked block on the interpreter too: a string
-//! element holds a value of its own length (§6.16). A narrow signed index
+//! through an index that isn't constant keeps the loop or the clocked block
+//! on the interpreter too: a string element holds a value of its own length
+//! (§6.16). A narrow signed index
 //! that goes negative selects no element (§7.4.6), in either dimension.
 //!
 //! Every expected line holds in every mode. Verilator 5.046 differs where its

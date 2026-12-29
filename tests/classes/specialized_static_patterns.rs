@@ -2098,8 +2098,17 @@ class C;
   static function log_t mk(int v); mk[0] = v; mk[1] = v + 1; endfunction
   function void f(bit c, logic [7:0] h); cq[0] = log_t'(c ? h : 16'h0); cm[1] = log_t'(c ? 16'sh0 : b); C::cm[2] = log_t'(c ? b : 16'sh0); endfunction
 endclass
+typedef string str_t [2];
+class G #(type T = int); T v; function T get(); return v; endfunction function G #(T) me(); return this; endfunction endclass
+class D;
+  logic [15:0] w = 16'h1234, aa [int]; logic [7:0] n = 8'h56, nq [$]; static logic [15:0] s = 16'h1234; log_t a, rq [$], oq [$]; logic [7:0] r4 [4] = '{8'h61, 8'h62, 8'h63, 8'h64};
+  function D me(); return this; endfunction
+  function void own(bit c); oq.push_back(log_t'(c ? {w[15:8], n} : 16'h0)); C::cm[7] = log_t'(c ? r4[1:2] : a); endfunction
+endclass
 module top;
-  row_t q [$], m [int], d [], x; log_t l [int], y, lq [$]; bit c; logic u = 1'bx; logic [7:0] h, s [$]; int calls; C o;
+  row_t q [$], m [int], d [], x; log_t l [int], y, lq [$]; bit c; logic u = 1'bx; logic [7:0] h, s [$]; int calls; C o; D e; G #(logic [15:0]) gv; str_t ta, tb, tq [$], td [];
+  function automatic D get(); calls++; return e; endfunction
+  function automatic G #(logic [15:0]) getv(); return gv; endfunction
   function automatic logic cond(logic v); calls++; return v; endfunction
   function automatic void g(bit c, logic [7:0] h); row_t r [$]; r.push_back(row_t'(c ? h : 16'h0)); m[5] = row_t'(c ? 16'h0 : h); $display("T|function %h%h %h%h", r[0][0], r[0][1], m[5][0], m[5][1]); endfunction
   initial begin
@@ -2115,6 +2124,15 @@ module top;
     g(1, 8'h92); g(0, 8'h92);
     l[0] = log_t'(c ? lq[1] : lq[2]); l[1] = log_t'(!c ? l[5] : lq[2]); l[2] = log_t'(c ? C::mk(8'h41) : C::mk(8'h51)); $display("T|rows %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1]);
     l[3] = log_t'(c ? lq.pop_back() : lq.pop_front()); lq.push_back(log_t'(u ? lq[1] : l[3])); $display("T|rows %h%h %0d %h%h", l[3][0], l[3][1], lq.size(), lq[2][0], lq[2][1]);
+    e = new; e.a = '{8'h21, 8'h32}; e.aa[5] = 16'h1234; e.nq = '{8'h57, 8'h58, 8'h59}; e.rq.push_back('{8'h41, 8'h42}); e.rq.push_back('{8'h43, 8'h44}); gv = new; gv.v = 16'h1234;
+    l[0] = log_t'(u ? get().w : 16'h1234); l[1] = log_t'(u ? 16'h1235 : (get().w)); l[2] = log_t'(u ? get().me().w : 16'h1234); l[3] = log_t'(u ? get().s : 16'h1234); l[4] = log_t'(u ? getv().v : getv().me().v); $display("T|members of a call %h%h %h%b %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1], l[3][0], l[3][1], l[4][0], l[4][1]);
+    l[0] = log_t'(c ? h[3:0] : 16'h0); l[1] = log_t'(c ? get().w : 8'h0); l[2] = log_t'(!c ? get().w : 8'hf5); $display("T|widths %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1]);
+    l[0] = log_t'(c ? e.aa[5] : 16'h0); l[1] = log_t'(!c ? 16'h0 : e.aa[5]); l[2] = log_t'(c ? gv.get() : 16'h0); l[3] = log_t'(!c ? gv.get() : 16'h1235); $display("T|elements and type parameters %h%h %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1], l[3][0], l[3][1]);
+    l[0] = log_t'(c ? get().a : y); l[1] = log_t'(u ? get().a : get().me().a); l[2] = log_t'(u ? get().a : y); $display("T|arrays of a call %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1]);
+    calls = 0; l[0] = log_t'(c ? get().rq.pop_front() : y); l[1] = log_t'(!c ? get().rq.pop_front() : y); l[2] = log_t'(!c ? get().nq.pop_front() : 16'h0); $display("T|pops of a call %h%h %h%h %0d %0d", l[0][0], l[0][1], l[1][0], l[1][1], e.rq.size(), e.nq.size());
+    calls = 0; l[1] = log_t'(!c ? get().rq.pop_front() : y); l[2] = log_t'(!c ? get().nq.pop_front() : 16'h0); $display("T|not selected %0d", calls);
+    e.own(1); $display("T|method of an object %h%h %h%h", e.oq[0][0], e.oq[0][1], C::cm[7][0], C::cm[7][1]);
+    ta = '{"ab", "cde"}; tq.push_back(ta); td = new[2]; tq[0] = c ? ta : tb; tq.push_back(tb); tq[1] = str_t'(ta); td[0] = !c ? tb : ta; td[1] = u ? ta : tb; $display("T|strings [%s][%s] [%s][%s] [%s][%s] [%s]", tq[0][0], tq[0][1], tq[1][0], tq[1][1], td[0][0], td[0][1], td[1][0]);
     $finish;
   end
 endmodule
@@ -2132,6 +2150,14 @@ endmodule
             "function 0000 0092",
             "rows 2122 3132 4142",
             "rows 3132 3 xxxx",
+            "members of a call 1234 120011010x 1234 1234 1234",
+            "widths 0001 1234 00f5",
+            "elements and type parameters 1234 1234 1234 1235",
+            "arrays of a call 2132 2132 xxxx",
+            "pops of a call 4142 7788 1 3",
+            "not selected 0",
+            "method of an object 1256 6263",
+            "strings [ab][cde] [ab][cde] [ab][cde] []",
         ],
     );
 }

@@ -94,7 +94,11 @@ impl Simulator {
                 self.run_comb_jit_slot(eidx)
             }
             CombPlan::Jit | CombPlan::Tpl => self.run_comb_jit_slot(eidx),
-            CombPlan::Interp | CombPlan::Unresolved => false,
+            CombPlan::Interp | CombPlan::Unresolved => {
+                #[cfg(feature = "jit")]
+                self.jit_hot_note_comb(eidx);
+                false
+            }
         }
     }
 
@@ -140,6 +144,7 @@ impl Simulator {
         #[cfg(feature = "jit")]
         {
             if let Some(Some(f)) = self.comb_jit_fns.get(eidx).copied() {
+                self.jit_plain_refresh();
                 let sp: *mut u8 = self as *mut Self as *mut u8;
                 match unsafe { f(sp) } {
                     0 => {
@@ -169,6 +174,10 @@ impl Simulator {
                         self.downgrade_comb_plan(eidx);
                     }
                 }
+            } else {
+                // A two-state plan's guard bailed and no native code exists
+                // yet: one evaluation of the entry's budget.
+                self.jit_hot_note_comb(eidx);
             }
         }
         false
@@ -184,6 +193,42 @@ impl Simulator {
             Some(CombPlan::Jit) | Some(CombPlan::Tpl)
         ) {
             self.comb_plan[eidx] = CombPlan::Interp;
+        }
+    }
+
+    /// The instructions of entry `eidx` changed: run them on the four-state
+    /// VM, and forget every faster form made from the old ones.
+    pub(super) fn drop_comb_plan(&mut self, eidx: usize) {
+        if let Some(h) = self.ts_hdr.get_mut(eidx) {
+            h.len_kind = 0;
+        }
+        if let Some(slot) = self.ts_comb.get_mut(eidx) {
+            *slot = TsSlot::No;
+        }
+        if eidx >= self.comb_plan.len() {
+            self.comb_plan.resize(eidx + 1, CombPlan::Unresolved);
+        }
+        self.comb_plan[eidx] = CombPlan::Interp;
+        // A sleeping plan would come back when it wakes.
+        for rec in &mut self.ts_sleep_recs {
+            if let Some(r) = rec
+                && r.kind != 2
+                && r.idx as usize == eidx
+            {
+                (r.len_kind, r.plan, r.slot) = (0, None, None);
+            }
+        }
+        #[cfg(feature = "jit")]
+        {
+            if let Some(f) = self.ts_jit_fns.get_mut(eidx) {
+                *f = None;
+            }
+            if let Some(f) = self.comb_tpl_fns.get_mut(eidx) {
+                *f = None;
+            }
+            if let Some(f) = self.comb_jit_fns.get_mut(eidx) {
+                *f = None;
+            }
         }
     }
 
@@ -905,7 +950,7 @@ impl Simulator {
             _ => unreachable!("lowered mux stream"),
         };
         let (selector, sx) =
-            unsafe { self.signal_table.get_unchecked(sel_sig as usize) }.raw_bits();
+            unsafe { self.signal_table.get_unchecked(sel_sig as usize) }.raw_bits_fast();
         if sx != 0 {
             self.ts_ctl_set_state(eidx, dep_edges, 0);
             self.ts_xread_bail = true;
@@ -914,10 +959,11 @@ impl Simulator {
         let read_arm = |sim: &Self, insn: &super::bytecode::TsInsn| -> (u64, u64) {
             match *insn {
                 LoadSig { sig, .. } => {
-                    unsafe { sim.signal_table.get_unchecked(sig as usize) }.raw_bits()
+                    unsafe { sim.signal_table.get_unchecked(sig as usize) }.raw_bits_fast()
                 }
                 SigRange { sig, lo, mask, .. } => {
-                    let (v, x) = unsafe { sim.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                    let (v, x) =
+                        unsafe { sim.signal_table.get_unchecked(sig as usize) }.raw_bits_fast();
                     ((v >> lo) & mask, (x >> lo) & mask)
                 }
                 SigRangeW {
@@ -939,7 +985,7 @@ impl Simulator {
                     sig2, lo, mask, ..
                 } => {
                     let (v, x) =
-                        unsafe { self.signal_table.get_unchecked(*sig2 as usize) }.raw_bits();
+                        unsafe { self.signal_table.get_unchecked(*sig2 as usize) }.raw_bits_fast();
                     ((v >> lo) & mask, (x >> lo) & mask)
                 }
                 _ => read_arm(self, &insns[1]),
@@ -1012,7 +1058,7 @@ impl Simulator {
             unreachable!("wmux sel");
         };
         let (selector, sx) =
-            unsafe { self.signal_table.get_unchecked(sel_sig as usize) }.raw_bits();
+            unsafe { self.signal_table.get_unchecked(sel_sig as usize) }.raw_bits_fast();
         if sx != 0 {
             self.ts_ctl_set_state(eidx, dep_edges, 0);
             self.ts_xread_bail = true;
@@ -1151,7 +1197,7 @@ impl Simulator {
             unreachable!("repl_mask en");
         };
         let store = insns.last().unwrap();
-        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits_fast();
         if ex == 0 && (ev & 1) == 0 {
             match *store {
                 Store { sig, mask, .. } => self.ts_store(sig as usize, 0, mask),
@@ -1173,11 +1219,12 @@ impl Simulator {
         }
         let (sv, sx) = match insns[1] {
             SigRangeAnd { sig, lo, mask, .. } | SigRange { sig, lo, mask, .. } => {
-                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                let (v, x) =
+                    unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits_fast();
                 ((v >> lo) & mask, (x >> lo) & mask)
             }
             LoadSig { sig, .. } => {
-                unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits()
+                unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits_fast()
             }
             SigRangeW {
                 sig, lo, w, mask, ..
@@ -1277,7 +1324,7 @@ impl Simulator {
             (src, LoadSig { sig, .. }, WRepl { count, .. }) => (*sig, *count as u32, src),
             _ => unreachable!("wrepl_mask shape"),
         };
-        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits_fast();
         if ex == 0 && (ev & 1) == 0 {
             let zeros = [0u64; 8];
             match insns[4] {
@@ -1397,10 +1444,11 @@ impl Simulator {
         use super::bytecode::TsInsn::*;
         let (v1, x1) = match insns[0] {
             LoadSig { sig, .. } => {
-                unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits()
+                unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits_fast()
             }
             SigRange { sig, lo, mask, .. } => {
-                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                let (v, x) =
+                    unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits_fast();
                 ((v >> lo) & mask, (x >> lo) & mask)
             }
             SigRangeW {
@@ -1438,7 +1486,7 @@ impl Simulator {
         else {
             unreachable!("and_redor rhs");
         };
-        let (b, bx) = unsafe { self.signal_table.get_unchecked(s2 as usize) }.raw_bits();
+        let (b, bx) = unsafe { self.signal_table.get_unchecked(s2 as usize) }.raw_bits_fast();
         let (v2, x2) = ((b >> lo2) & m2, (bx >> lo2) & m2);
         if x2 == 0 && v2 == 0 {
             store_bit(self, 0);
@@ -1465,9 +1513,12 @@ impl Simulator {
     fn exec_slice_transfer(&mut self, insns: &[super::bytecode::TsInsn]) -> bool {
         use super::bytecode::TsInsn::*;
         let (value, unknown) = match insns[0] {
-            LoadSig { sig, .. } => unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits(),
+            LoadSig { sig, .. } => {
+                unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits_fast()
+            }
             SigRange { sig, lo, mask, .. } => {
-                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                let (v, x) =
+                    unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits_fast();
                 ((v >> lo) & mask, (x >> lo) & mask)
             }
             SigRangeW { sig, lo, w, mask, .. } => {
@@ -1639,7 +1690,7 @@ impl Simulator {
             ) => (*sig, *dst, *dm),
             _ => unreachable!("and_eq stream"),
         };
-        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits_fast();
         if ex == 0 && ev == 0 {
             self.ts_store(dst_sig as usize, 0, dst_mask);
             if self.forced_signals.is_empty() {
@@ -1668,8 +1719,10 @@ impl Simulator {
                 },
                 _,
             ] => {
-                let (a, ax) = unsafe { self.signal_table.get_unchecked(*s1 as usize) }.raw_bits();
-                let (b, bx) = unsafe { self.signal_table.get_unchecked(*s2 as usize) }.raw_bits();
+                let (a, ax) =
+                    unsafe { self.signal_table.get_unchecked(*s1 as usize) }.raw_bits_fast();
+                let (b, bx) =
+                    unsafe { self.signal_table.get_unchecked(*s2 as usize) }.raw_bits_fast();
                 (
                     (a >> lo1) & m1,
                     (ax >> lo1) & m1,
@@ -1699,7 +1752,8 @@ impl Simulator {
                     *lo1,
                     *w1,
                 );
-                let (b, bx) = unsafe { self.signal_table.get_unchecked(*s2 as usize) }.raw_bits();
+                let (b, bx) =
+                    unsafe { self.signal_table.get_unchecked(*s2 as usize) }.raw_bits_fast();
                 (a & m1, ax & m1, (b >> lo2) & m2, (bx >> lo2) & m2)
             }
             [
@@ -1719,7 +1773,8 @@ impl Simulator {
                 _,
                 _,
             ] => {
-                let (a, ax) = unsafe { self.signal_table.get_unchecked(*s1 as usize) }.raw_bits();
+                let (a, ax) =
+                    unsafe { self.signal_table.get_unchecked(*s1 as usize) }.raw_bits_fast();
                 let (b, bx) = Self::raw_bits_slice(
                     unsafe { self.signal_table.get_unchecked(*s2 as usize) },
                     *lo2,
@@ -1821,7 +1876,7 @@ impl Simulator {
             ) => (*sig, *dst, *dm),
             _ => unreachable!("and_bit stream"),
         };
-        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        let (ev, ex) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits_fast();
         if ex == 0 && ev == 0 {
             self.ts_store(dst_sig as usize, 0, dst_mask);
             if self.forced_signals.is_empty() {
@@ -1835,12 +1890,9 @@ impl Simulator {
             return false;
         }
         let (bv, bx) = match insns {
-            [
-                LoadSigSigRange { sig2, lo, mask, .. },
-                Bit { bit, .. },
-                _,
-            ] => {
-                let (v, x) = unsafe { self.signal_table.get_unchecked(*sig2 as usize) }.raw_bits();
+            [LoadSigSigRange { sig2, lo, mask, .. }, Bit { bit, .. }, _] => {
+                let (v, x) =
+                    unsafe { self.signal_table.get_unchecked(*sig2 as usize) }.raw_bits_fast();
                 let rv = (v >> lo) & mask;
                 let rx = (x >> lo) & mask;
                 ((rv >> bit) & 1, (rx >> bit) & 1)
@@ -1863,7 +1915,8 @@ impl Simulator {
                 ((rv >> bit) & 1, (rx >> bit) & 1)
             }
             [_, SigBit { sig, bit, .. }, _] => {
-                let (v, x) = unsafe { self.signal_table.get_unchecked(*sig as usize) }.raw_bits();
+                let (v, x) =
+                    unsafe { self.signal_table.get_unchecked(*sig as usize) }.raw_bits_fast();
                 ((v >> bit) & 1, (x >> bit) & 1)
             }
             [_, SigBitW { sig, bit, .. }, _] => Self::raw_bits_slice(
@@ -1914,7 +1967,7 @@ impl Simulator {
         } else {
             (*sig1, *sig2)
         };
-        let (v1, x1) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        let (v1, x1) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits_fast();
         if x1 == 0 && v1 == 0 {
             self.ts_store(*dst as usize, 0, *mask);
             if self.forced_signals.is_empty() {
@@ -1927,7 +1980,8 @@ impl Simulator {
             self.ts_xread_bail = true;
             return false;
         }
-        let (v2, x2) = unsafe { self.signal_table.get_unchecked(data_sig as usize) }.raw_bits();
+        let (v2, x2) =
+            unsafe { self.signal_table.get_unchecked(data_sig as usize) }.raw_bits_fast();
         if x2 == 0 && v2 == 0 {
             self.ts_store(*dst as usize, 0, *mask);
             return true;
@@ -1973,7 +2027,7 @@ impl Simulator {
         } else {
             (*sig1, *sig2)
         };
-        let (v1, x1) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits();
+        let (v1, x1) = unsafe { self.signal_table.get_unchecked(en_sig as usize) }.raw_bits_fast();
         if (v1 & !x1) != 0 {
             self.ts_store(*dst as usize, 1 & *mask, *mask);
             if self.forced_signals.is_empty() {
@@ -1986,7 +2040,8 @@ impl Simulator {
             self.ts_xread_bail = true;
             return false;
         }
-        let (v2, x2) = unsafe { self.signal_table.get_unchecked(data_sig as usize) }.raw_bits();
+        let (v2, x2) =
+            unsafe { self.signal_table.get_unchecked(data_sig as usize) }.raw_bits_fast();
         if (v2 & !x2) != 0 {
             self.ts_store(*dst as usize, 1 & *mask, *mask);
             return true;
@@ -2019,7 +2074,8 @@ impl Simulator {
         use super::bytecode::TsInsn::*;
         let (v1, x1) = match insns[0] {
             SigRange { sig, lo, mask, .. } => {
-                let (v, x) = unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits();
+                let (v, x) =
+                    unsafe { self.signal_table.get_unchecked(sig as usize) }.raw_bits_fast();
                 ((v >> lo) & mask, (x >> lo) & mask)
             }
             SigRangeW {
@@ -2043,7 +2099,7 @@ impl Simulator {
         else {
             unreachable!("eq_store rhs");
         };
-        let (b, bx) = unsafe { self.signal_table.get_unchecked(s2 as usize) }.raw_bits();
+        let (b, bx) = unsafe { self.signal_table.get_unchecked(s2 as usize) }.raw_bits_fast();
         let (v2, x2) = ((b >> lo2) & m2, (bx >> lo2) & m2);
         if (x1 | x2) != 0 {
             self.ts_xread_bail = true;
@@ -2408,6 +2464,22 @@ impl Simulator {
     /// queue operation after a delayed NBA, and the schedule reads nothing
     /// else a later instruction can change.
     #[inline(never)]
+    /// Whether a delayed NBA's delay rounds to zero ticks in the executing
+    /// scope (`exec_compiled_delayed_nba` would queue it in this time step).
+    pub(super) fn ts_dnba_delay_is_zero(
+        &mut self,
+        d: &super::bytecode::NbaAssignDelayedRegData,
+        delay: &Value,
+    ) -> bool {
+        let saved = self.ts_fallback_enter();
+        let (_, prec_exp) = self.current_timescale_exp();
+        let precision_diff = prec_exp - Self::secs_to_exp(self.tick_s);
+        let span = crate::ast::Span::new(d.delay_span.0, d.delay_span.1);
+        let ticks = self.delay_value_to_ticks_at(delay, span, precision_diff);
+        self.ts_fallback_exit(saved);
+        ticks == 0
+    }
+
     pub(super) fn ts_finish_dnba(&mut self, ok: bool) {
         let pending = std::mem::take(&mut self.ts_dnba);
         if ok {
@@ -2458,11 +2530,11 @@ impl Simulator {
                 if mirror {
                     match self.signal_inline_bits.get(__s) {
                         Some(sl) => (sl[0], sl[1]),
-                        None => self.signal_table[__s].raw_bits(),
+                        None => self.signal_table[__s].raw_bits_fast(),
                     }
                 } else {
                     debug_assert!(__s < self.signal_table.len());
-                    unsafe { self.signal_table.get_unchecked(__s) }.raw_bits()
+                    unsafe { self.signal_table.get_unchecked(__s) }.raw_bits_fast()
                 }
             }};
         }
@@ -2928,6 +3000,12 @@ impl Simulator {
                 TsInsn::RedXor { d, s } => {
                     regs[*d as usize] = (regs[*s as usize].count_ones() & 1) as u64;
                 }
+                TsInsn::DivS { d, a, b, sa, sb, rem, mask } => {
+                    match super::bytecode::ts_divs(regs[*a as usize], regs[*b as usize], *sa, *sb, *rem, *mask) {
+                        Some(v) => regs[*d as usize] = v,
+                        None => bail!(),
+                    }
+                }
                 TsInsn::Mod { d, a, b, mask } => {
                     let rhs = regs[*b as usize];
                     if rhs == 0 {
@@ -2985,9 +3063,20 @@ impl Simulator {
                     };
                 }
                 TsInsn::CovHit(c) => self.ts_cov_hit(*c),
-                TsInsn::WaitEdge { .. } | TsInsn::WaitDelayRaw { .. } => {
+                TsInsn::WaitEdge { .. }
+                | TsInsn::WaitDelayRaw { .. }
+                | TsInsn::WaitDelayInt { .. } => {
                     // FSM streams run on the control executor only.
                     bail!();
+                }
+                // §10.6.1, §10.6.2: as in four-state compiled code. Only in an
+                // edge block, whose fallback sets no scope.
+                TsInsn::Fallback(st)
+                    if self.ts_cur_eidx == u32::MAX && self.skip_idle_release(st) =>
+                {
+                    if self.finished {
+                        return true;
+                    }
                 }
                 TsInsn::Fallback(st) => {
                     let st = st.clone();
@@ -3009,7 +3098,7 @@ impl Simulator {
                     }
                 }
                 TsInsn::SaveSig { sig } => {
-                    let (v, x) = self.signal_table[*sig as usize].raw_bits();
+                    let (v, x) = self.signal_table[*sig as usize].raw_bits_fast();
                     self.ts_save_list.push((*sig, v, x));
                 }
                 TsInsn::WRedOr { d, s } => {
@@ -3050,6 +3139,9 @@ impl Simulator {
                 | TsInsn::RangeFillXW { .. }
                 | TsInsn::RangeFillNbaXW { .. }
                 | TsInsn::ConstStoreNbaX(..)
+                | TsInsn::RealTime { .. }
+                | TsInsn::TimeInt { .. }
+                | TsInsn::FStoreNba { .. }
                 | TsInsn::DelayNba(..)
                 | TsInsn::LoopPoll) => match unsafe { self.ts_exec_dyn(insn, regs.as_mut_ptr()) } {
                     0 => {}
@@ -3162,7 +3254,7 @@ impl Simulator {
                 }
                 TsInsn::BrSigFalse { sig, bit, t } => {
                     let cond = if *bit == u32::MAX {
-                        let (v, x) = self.signal_table[*sig as usize].raw_bits();
+                        let (v, x) = self.signal_table[*sig as usize].raw_bits_fast();
                         if x != 0 {
                             xbail!();
                         }
@@ -3200,6 +3292,9 @@ impl Simulator {
                     if loop_stop_requested() {
                         return false;
                     }
+                    self.ts_loop_work = self
+                        .ts_loop_work
+                        .wrapping_add((pc + 1).saturating_sub(*t as usize) as u64);
                     pc = *t as usize;
                     continue;
                 }
@@ -3232,7 +3327,7 @@ impl Simulator {
                         let (v, x, _) = self.packed.raw(eid);
                         (v, x)
                     } else {
-                        self.signal_table[eid].raw_bits()
+                        self.signal_table[eid].raw_bits_fast()
                     };
                     if x != 0 {
                         bail!();
@@ -3277,7 +3372,7 @@ impl Simulator {
                     // Data straight from the source signal's planes; x/z bits
                     // are queued as a 4-state value (see the variant's doc).
                     let op = &f.op;
-                    let (sv, sx) = self.signal_table[f.sig as usize].raw_bits();
+                    let (sv, sx) = self.signal_table[f.sig as usize].raw_bits_fast();
                     regs[f.dl as usize] = sv;
                     let i = regs[op.idx as usize] as i64;
                     if i >= op.lo && i <= op.hi {
@@ -3305,12 +3400,15 @@ impl Simulator {
                     let i = regs[op.idx as usize] as i64;
                     if i >= op.lo && i <= op.hi {
                         let eid = op.first + (i - op.lo) as usize;
+                        if op.journal {
+                            self.ts_journal_save(eid);
+                        }
                         let v = regs[op.s as usize] & op.mask;
                         self.ts_store(eid, v, op.mask);
                     }
                 }
                 TsInsn::NbaFromElem(op) => {
-                    let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
+                    let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits_fast();
                     if ix != 0 {
                         // §7.4.5 / §11.5.1: an x/z index reads 0 for 2-state
                         // elements and all-x for 4-state elements. Queue it as
@@ -3338,7 +3436,7 @@ impl Simulator {
                         let (v, x, _) = self.packed.raw(eid);
                         (v, x)
                     } else {
-                        self.signal_table[eid].raw_bits()
+                        self.signal_table[eid].raw_bits_fast()
                     };
                     let m = if op.w >= 64 {
                         u64::MAX
@@ -3367,6 +3465,32 @@ impl Simulator {
                     let v = regs[*s as usize] & mask;
                     self.ts_store(*sig as usize, v, *mask);
                 }
+                TsInsn::FStore { sig, s } => {
+                    self.ts_store_real(*sig as usize, regs[*s as usize]);
+                }
+                TsInsn::FElemStore(op) => {
+                    let i = regs[op.idx as usize] as i64;
+                    if i >= op.lo && i <= op.hi {
+                        let eid = op.first + (i - op.lo) as usize;
+                        if op.journal {
+                            self.ts_journal_save(eid);
+                        }
+                        self.ts_store_real(eid, regs[op.s as usize]);
+                    }
+                }
+                insn @ (TsInsn::FAdd { .. }
+                | TsInsn::FSub { .. }
+                | TsInsn::FMul { .. }
+                | TsInsn::FDiv { .. }
+                | TsInsn::FAddC { .. }
+                | TsInsn::FSubC { .. }
+                | TsInsn::FMulC { .. }
+                | TsInsn::FCmp { .. }
+                | TsInsn::FNeg { .. }
+                | TsInsn::FNz { .. }
+                | TsInsn::IToF { .. }
+                | TsInsn::FToI { .. }
+                | TsInsn::FMath { .. }) => unsafe { ts_exec_real(insn, regs.as_mut_ptr()) },
                 TsInsn::RangeStore {
                     sig,
                     hi,
@@ -3404,7 +3528,7 @@ impl Simulator {
                     let (src_v, src_x) = (regs[*s as usize] & mask, 0u64);
                     if let Some(i) = self.nba_slot(id) {
                         let target = &mut self.nba_fast[i].value;
-                        let (base_v, base_x) = target.raw_bits();
+                        let (base_v, base_x) = target.raw_bits_fast();
                         let (new_v, new_x) =
                             Self::compose_inline_range_bits(base_v, base_x, src_v, src_x, *lo, *hi);
                         target.set_inline_bits(new_v, new_x);
@@ -3413,7 +3537,7 @@ impl Simulator {
                             &mut self.nba_fast[i], self.signal_widths[id], *lo as i64, *hi as i64,
                         );
                     } else {
-                        let (base_v, base_x) = self.signal_table[id].raw_bits();
+                        let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                         let (new_v, new_x) =
                             Self::compose_inline_range_bits(base_v, base_x, src_v, src_x, *lo, *hi);
                         // §10.4.2: the NBA is the LAST assignment in the time
@@ -3629,11 +3753,11 @@ impl Simulator {
                 if MIRROR {
                     match self.signal_inline_bits.get(__s) {
                         Some(sl) => (sl[0], sl[1]),
-                        None => self.signal_table[__s].raw_bits(),
+                        None => self.signal_table[__s].raw_bits_fast(),
                     }
                 } else {
                     debug_assert!(__s < self.signal_table.len());
-                    self.signal_table.get_unchecked(__s).raw_bits()
+                    self.signal_table.get_unchecked(__s).raw_bits_fast()
                 }
             }};
         }
@@ -4053,6 +4177,12 @@ impl Simulator {
                     TsInsn::RedXor { d, s } => {
                         r!(*d) = (r!(*s).count_ones() & 1) as u64;
                     }
+                    TsInsn::DivS { d, a, b, sa, sb, rem, mask } => {
+                        match super::bytecode::ts_divs(r!(*a), r!(*b), *sa, *sb, *rem, *mask) {
+                            Some(v) => r!(*d) = v,
+                            None => return false,
+                        }
+                    }
                     TsInsn::Mod { d, a, b, mask } => {
                         let rhs = r!(*b);
                         if rhs == 0 {
@@ -4101,9 +4231,20 @@ impl Simulator {
                         };
                     }
                     TsInsn::CovHit(c) => self.ts_cov_hit(*c),
-                    TsInsn::WaitEdge { .. } | TsInsn::WaitDelayRaw { .. } => {
+                    TsInsn::WaitEdge { .. }
+                    | TsInsn::WaitDelayRaw { .. }
+                    | TsInsn::WaitDelayInt { .. } => {
                         // FSM streams run on the control executor only.
                         return false;
+                    }
+                    // §10.6.1, §10.6.2: as in four-state compiled code. Only in an
+                    // edge block, whose fallback sets no scope.
+                    TsInsn::Fallback(st)
+                        if self.ts_cur_eidx == u32::MAX && self.skip_idle_release(st) =>
+                    {
+                        if self.finished {
+                            return true;
+                        }
                     }
                     TsInsn::Fallback(st) => {
                         let st = st.clone();
@@ -4125,7 +4266,7 @@ impl Simulator {
                         }
                     }
                     TsInsn::SaveSig { sig } => {
-                        let (v, x) = self.signal_table[*sig as usize].raw_bits();
+                        let (v, x) = self.signal_table[*sig as usize].raw_bits_fast();
                         self.ts_save_list.push((*sig, v, x));
                     }
                     TsInsn::WRedOr { .. } | TsInsn::WRedAnd { .. } => {
@@ -4156,6 +4297,9 @@ impl Simulator {
                     | TsInsn::RangeFillXW { .. }
                     | TsInsn::RangeFillNbaXW { .. }
                     | TsInsn::ConstStoreNbaX(..)
+                    | TsInsn::RealTime { .. }
+                    | TsInsn::TimeInt { .. }
+                    | TsInsn::FStoreNba { .. }
                     | TsInsn::DelayNba(..)
                     | TsInsn::LoopPoll => match self.ts_exec_dyn(insn, rp) {
                         0 => {}
@@ -4253,7 +4397,7 @@ impl Simulator {
                             let (v, x, _) = self.packed.raw(eid);
                             (v, x)
                         } else {
-                            self.signal_table[eid].raw_bits()
+                            self.signal_table[eid].raw_bits_fast()
                         };
                         if x != 0 {
                             return false;
@@ -4265,7 +4409,7 @@ impl Simulator {
                         // Data straight from the source signal's planes; x/z bits
                         // are queued as a 4-state value (see the variant's doc).
                         let op = &f.op;
-                        let (sv, sx) = self.signal_table[f.sig as usize].raw_bits();
+                        let (sv, sx) = self.signal_table[f.sig as usize].raw_bits_fast();
                         r!(f.dl) = sv;
                         let i = r!(op.idx) as i64;
                         if i >= op.lo && i <= op.hi {
@@ -4293,12 +4437,15 @@ impl Simulator {
                         let i = r!(op.idx) as i64;
                         if i >= op.lo && i <= op.hi {
                             let eid = op.first + (i - op.lo) as usize;
+                            if op.journal {
+                                self.ts_journal_save(eid);
+                            }
                             let v = r!(op.s) & op.mask;
                             self.ts_store(eid, v, op.mask);
                         }
                     }
                     TsInsn::NbaFromElem(op) => {
-                        let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
+                        let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits_fast();
                         if ix != 0 {
                             // §7.4.5 / §11.5.1: an x/z index reads 0 for
                             // 2-state elements and all-x for 4-state elements.
@@ -4324,7 +4471,7 @@ impl Simulator {
                             let (v, x, _) = self.packed.raw(eid);
                             (v, x)
                         } else {
-                            self.signal_table[eid].raw_bits()
+                            self.signal_table[eid].raw_bits_fast()
                         };
                         if ex != 0 {
                             return false;
@@ -4340,6 +4487,32 @@ impl Simulator {
                         let v = r!(*s) & mask;
                         self.ts_store(*sig as usize, v, *mask);
                     }
+                    TsInsn::FStore { sig, s } => {
+                        self.ts_store_real(*sig as usize, r!(*s));
+                    }
+                    TsInsn::FElemStore(op) => {
+                        let i = r!(op.idx) as i64;
+                        if i >= op.lo && i <= op.hi {
+                            let eid = op.first + (i - op.lo) as usize;
+                            if op.journal {
+                                self.ts_journal_save(eid);
+                            }
+                            self.ts_store_real(eid, r!(op.s));
+                        }
+                    }
+                    TsInsn::FAdd { .. }
+                    | TsInsn::FSub { .. }
+                    | TsInsn::FMul { .. }
+                    | TsInsn::FDiv { .. }
+                    | TsInsn::FAddC { .. }
+                    | TsInsn::FSubC { .. }
+                    | TsInsn::FMulC { .. }
+                    | TsInsn::FCmp { .. }
+                    | TsInsn::FNeg { .. }
+                    | TsInsn::FNz { .. }
+                    | TsInsn::IToF { .. }
+                    | TsInsn::FToI { .. }
+                    | TsInsn::FMath { .. } => ts_exec_real(insn, rp),
                     TsInsn::RangeStore {
                         sig,
                         hi,
@@ -4377,7 +4550,7 @@ impl Simulator {
                         let (src_v, src_x) = (r!(*s) & mask, 0u64);
                         if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
-                            let (base_v, base_x) = target.raw_bits();
+                            let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, *lo, *hi,
                             );
@@ -4387,7 +4560,7 @@ impl Simulator {
                                 &mut self.nba_fast[i], self.signal_widths[id], *lo as i64, *hi as i64,
                             );
                         } else {
-                            let (base_v, base_x) = self.signal_table[id].raw_bits();
+                            let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, *lo, *hi,
                             );
@@ -4529,7 +4702,7 @@ impl Simulator {
         debug_assert!(id < self.signal_table.len());
         let (v, x) = self.ts_scrub_two_state(id, v, x);
         let entry: &mut Value = unsafe { self.signal_table.get_unchecked_mut(id) };
-        let (base_v, base_x) = entry.raw_bits();
+        let (base_v, base_x) = entry.raw_bits_fast();
         let (new_v, new_x, mut chg) = if self.ts_range_delta {
             if hi < lo {
                 return;
@@ -4574,7 +4747,7 @@ impl Simulator {
             return;
         }
         let (v, x) = self.ts_scrub_two_state(id, v, x);
-        let (dv, dx) = self.signal_table[id].raw_bits();
+        let (dv, dx) = self.signal_table[id].raw_bits_fast();
         if v == dv && x == dx {
             return;
         }
@@ -4694,6 +4867,15 @@ impl Simulator {
         }
     }
 
+    /// A journaled element store (`TsElemOp::journal`): save the element
+    /// it is about to overwrite, as `TsInsn::SaveSig` would. Out of line,
+    /// so the executor loops keep their register allocation.
+    #[inline(never)]
+    pub(crate) fn ts_journal_save(&mut self, eid: usize) {
+        let (v, x) = self.signal_table[eid].raw_bits();
+        self.ts_save_list.push((eid as u32, v, x));
+    }
+
     pub(super) fn ts_restore_saved(&mut self, base: usize) {
         while self.ts_save_list.len() > base {
             let Some((sig, v, x)) = self.ts_save_list.pop() else {
@@ -4740,7 +4922,7 @@ impl Simulator {
             }
             let id = sig as usize;
             let entry: &mut Value = &mut self.signal_table[id];
-            if entry.raw_bits() == (v, x) {
+            if entry.raw_bits_fast() == (v, x) {
                 continue;
             }
             if !entry.set_inline_bits(v, x) {
@@ -4922,7 +5104,7 @@ impl Simulator {
         }
         debug_assert!(id < self.signal_table.len());
         let entry: &mut Value = unsafe { self.signal_table.get_unchecked_mut(id) };
-        let (dv, dx) = entry.raw_bits();
+        let (dv, dx) = entry.raw_bits_fast();
         if v != (dv & mask) || (dx & mask) != 0 {
             let mut changed = (v ^ dv) | dx;
             let mut chg = changed & mask;
@@ -4948,6 +5130,43 @@ impl Simulator {
         }
     }
 
+    /// Blocking store of a real register (`TsInsn::FStore`): the value
+    /// `fit_value_to_signal` makes of it (§6.12: a shortreal rounds to
+    /// binary32; the table keeps the declared signedness), stored with the
+    /// change detection and bookkeeping of `ts_store`. A real compares
+    /// bitwise, as `Value` equality does, so +0.0 to -0.0 is a change.
+    pub(crate) fn ts_store_real(&mut self, id: usize, bits: u64) {
+        let mut bits = bits;
+        if !self.shortreal_signals.is_empty() && self.shortreal_signals.contains(&id) {
+            bits = ((f64::from_bits(bits) as f32) as f64).to_bits();
+        }
+        let signed = self.signal_signed[id];
+        let entry: &mut Value = &mut self.signal_table[id];
+        if entry.is_real && entry.is_signed == signed && entry.inline_planes().is_some() {
+            if entry.raw_bits() == (bits, 0) {
+                return;
+            }
+            entry.set_inline_bits(bits, 0);
+        } else {
+            let mut val = Value::from_f64(f64::from_bits(bits));
+            val.is_signed = signed;
+            if *entry == val {
+                return;
+            }
+            *entry = val;
+        }
+        self.sync_mirror(id);
+        if self.ts_direct_writes {
+            self.ts_direct_dirty(id, u64::MAX);
+        } else if !self.dirty_signals[id] {
+            self.dirty_signals[id] = true;
+            self.dirty_list.push(id);
+            self.dirty_any = true;
+        }
+        self.table_modified = true;
+        self.after_signal_write_premirrored_masked(id, u64::MAX);
+    }
+
     /// NBA writeback: exact mirror of the `NbaAssign` exec arm — §10.4.2
     /// last-write-wins via nba_fast_index, eval-time elision otherwise.
     #[inline]
@@ -4959,7 +5178,7 @@ impl Simulator {
             if self.packed.is_wide(id) {
                 self.queue_packed_wide_nba(id, val);
             } else {
-                let (v, x) = val.raw_bits();
+                let (v, x) = val.raw_bits_fast();
                 self.queue_packed_nba(id, v, x);
             }
             return;
@@ -4986,13 +5205,13 @@ impl Simulator {
     pub(super) fn ts_bit_store_nba(&mut self, id: usize, idx: u32, bit: u64) {
         if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
-            let (base_v, base_x) = target.raw_bits();
+            let (base_v, base_x) = target.raw_bits_fast();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, bit, 0, idx, idx);
             target.set_inline_bits(new_v, new_x);
             target.is_signed = self.signal_signed[id];
             super::bytecode_runtime::nba_mask_union_bit(&mut self.nba_fast[i], self.signal_widths[id], idx as usize);
         } else {
-            let (base_v, base_x) = self.signal_table[id].raw_bits();
+            let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, bit, 0, idx, idx);
             // §10.4.2: NBA is the last assignment in the time step — always
             // queue (commit-time elision drops a no-op), carrying the bit-mask.
@@ -5160,6 +5379,7 @@ impl Simulator {
                     w,
                     sw,
                     mask,
+                    ..
                 } => {
                     let (lo, v) = (*regs.add(*i as usize), *regs.add(*s as usize) & mask);
                     (!self.ts_range_store_dyn(*sig, lo, v, *w, *sw, false)) as u8
@@ -5171,12 +5391,13 @@ impl Simulator {
                     w,
                     sw,
                     mask,
+                    ..
                 } => {
                     let (lo, v) = (*regs.add(*i as usize), *regs.add(*s as usize) & mask);
                     (!self.ts_range_store_dyn(*sig, lo, v, *w, *sw, true)) as u8
                 }
                 TsInsn::WNbaFromElem(op) => {
-                    let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
+                    let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits_fast();
                     if ix != 0 {
                         // §7.4.5 / §11.5.1: an x/z index reads 0 for 2-state
                         // elements and all-x for 4-state elements.
@@ -5237,6 +5458,29 @@ impl Simulator {
                     self.ts_wide_range_fill_nba_xz(*sig as usize, *lo, *hi, *v);
                     0
                 }
+                // §6.12 reals and time reads: the calls the VM's arms make.
+                // A comb entry's scope (its time unit) is installed only
+                // around its out-of-line calls, as for a `TsInsn::Fallback`;
+                // an edge block's runner installs it for the whole block.
+                TsInsn::RealTime { d } => {
+                    let saved = self.ts_fallback_enter();
+                    *regs.add(*d as usize) = self.time_in_current_unit().to_bits();
+                    self.ts_fallback_exit(saved);
+                    0
+                }
+                TsInsn::TimeInt { d, mask } => {
+                    let saved = self.ts_fallback_enter();
+                    *regs.add(*d as usize) = self.rounded_time_in_current_unit() & mask;
+                    self.ts_fallback_exit(saved);
+                    0
+                }
+                TsInsn::FStoreNba { sig, s } => {
+                    // The VM queues the register's real as it is; the
+                    // commit fits it to the variable (`apply_nba_entry`).
+                    let v = Value::from_f64(f64::from_bits(*regs.add(*s as usize)));
+                    self.ts_store_nba_val(*sig as usize, v);
+                    0
+                }
                 // §9.4.5: the VM's own scheduling call, on the `Value`s its
                 // registers would hold.
                 TsInsn::DelayNba(p) => {
@@ -5251,6 +5495,9 @@ impl Simulator {
                         }
                     };
                     let (val, delay) = (mk(p.val), mk(p.delay));
+                    if p.strict && self.ts_dnba_delay_is_zero(&p.data, &delay) {
+                        return 1;
+                    }
                     self.ts_dnba.push((p.data.clone(), val, delay));
                     0
                 }
@@ -5274,7 +5521,7 @@ impl Simulator {
     /// `sig[lo +: w]` at a run-time offset, for the two-state executors.
     #[inline(never)]
     pub(super) fn ts_sig_range_dyn(&self, sig: u32, lo: u64, w: u16, sw: u32) -> TsDyn {
-        if lo + w as u64 > sw as u64 {
+        if lo.saturating_add(w as u64) > sw as u64 {
             return TsDyn::Oob;
         }
         let (v, x) = Self::raw_bits_slice(&self.signal_table[sig as usize], lo as u16, w);
@@ -5285,8 +5532,8 @@ impl Simulator {
     }
 
     /// `sig[lo +: w] = v` (or `<=` with `nba`) at a run-time offset; false
-    /// when the slice runs past the signal, which the four-state re-run
-    /// handles.
+    /// when the slice runs past either end of the signal, which the
+    /// four-state re-run handles. A negative `lo` is a huge number here.
     #[inline(never)]
     pub(super) fn ts_range_store_dyn(
         &mut self,
@@ -5297,7 +5544,7 @@ impl Simulator {
         sw: u32,
         nba: bool,
     ) -> bool {
-        if lo + w as u64 > sw as u64 {
+        if lo.saturating_add(w as u64) > sw as u64 {
             return false;
         }
         let (id, lo, hi) = (sig as usize, lo as u32, lo as u32 + w as u32 - 1);
@@ -5314,14 +5561,14 @@ impl Simulator {
     pub(crate) fn ts_range_store_nba(&mut self, id: usize, lo: u32, hi: u32, v: u64) {
         if let Some(i) = self.nba_slot(id) {
             let target = &mut self.nba_fast[i].value;
-            let (base_v, base_x) = target.raw_bits();
+            let (base_v, base_x) = target.raw_bits_fast();
             let (new_v, new_x) = Self::compose_inline_range_bits(base_v, base_x, v, 0, lo, hi);
             target.set_inline_bits(new_v, new_x);
             target.is_signed = self.signal_signed[id];
             super::bytecode_runtime::nba_mask_union_range(&mut self.nba_fast[i], self.signal_widths[id], lo as i64, hi as i64);
         } else {
             debug_assert!(id < self.signal_table.len());
-            let (base_v, base_x) = unsafe { self.signal_table.get_unchecked(id) }.raw_bits();
+            let (base_v, base_x) = unsafe { self.signal_table.get_unchecked(id) }.raw_bits_fast();
             if hi >= lo && hi < 64 {
                 let width = hi - lo + 1;
                 let mask = (u64::MAX >> (64 - width)) << lo;
@@ -5441,11 +5688,11 @@ impl Simulator {
                 if MIRROR {
                     match self.signal_inline_bits.get(__s) {
                         Some(sl) => (sl[0], sl[1]),
-                        None => self.signal_table[__s].raw_bits(),
+                        None => self.signal_table[__s].raw_bits_fast(),
                     }
                 } else {
                     debug_assert!(__s < self.signal_table.len());
-                    self.signal_table.get_unchecked(__s).raw_bits()
+                    self.signal_table.get_unchecked(__s).raw_bits_fast()
                 }
             }};
         }
@@ -5927,6 +6174,19 @@ impl Simulator {
                     TsInsn::RedXor { d, s } => {
                         (*rp.add(*d as usize)) = ((*rp.add(*s as usize)).count_ones() & 1) as u64;
                     }
+                    TsInsn::DivS { d, a, b, sa, sb, rem, mask } => {
+                        match super::bytecode::ts_divs(
+                            *rp.add(*a as usize),
+                            *rp.add(*b as usize),
+                            *sa,
+                            *sb,
+                            *rem,
+                            *mask,
+                        ) {
+                            Some(v) => *rp.add(*d as usize) = v,
+                            None => return false,
+                        }
+                    }
                     TsInsn::Mod { d, a, b, mask } => {
                         let rhs = *rp.add(*b as usize);
                         if rhs == 0 {
@@ -5986,6 +6246,23 @@ impl Simulator {
                         self.fsm_suspend = Some((*resume, FsmWait::Delay(t)));
                         return true;
                     }
+                    TsInsn::WaitDelayInt { r, resume } => {
+                        let t = Self::quantize_integral_delay_ticks(
+                            *rp.add(*r as usize),
+                            self.fsm_precision_diff,
+                        );
+                        self.fsm_suspend = Some((*resume, FsmWait::Delay(t)));
+                        return true;
+                    }
+                    // §10.6.1, §10.6.2: as in the other two-state executors. A
+                    // process state machine's fallback sets no scope either.
+                    TsInsn::Fallback(st)
+                        if self.ts_cur_eidx == u32::MAX && self.skip_idle_release(st) =>
+                    {
+                        if self.finished {
+                            return true;
+                        }
+                    }
                     TsInsn::Fallback(st) => {
                         let st = st.clone();
                         self.prof_fallback_insns += 1;
@@ -6006,7 +6283,7 @@ impl Simulator {
                         }
                     }
                     TsInsn::SaveSig { sig } => {
-                        let (v, x) = self.signal_table[*sig as usize].raw_bits();
+                        let (v, x) = self.signal_table[*sig as usize].raw_bits_fast();
                         self.ts_save_list.push((*sig, v, x));
                     }
                     TsInsn::WRedOr { .. } | TsInsn::WRedAnd { .. } => {
@@ -6037,6 +6314,9 @@ impl Simulator {
                     | TsInsn::RangeFillXW { .. }
                     | TsInsn::RangeFillNbaXW { .. }
                     | TsInsn::ConstStoreNbaX(..)
+                    | TsInsn::RealTime { .. }
+                    | TsInsn::TimeInt { .. }
+                    | TsInsn::FStoreNba { .. }
                     | TsInsn::DelayNba(..)
                     | TsInsn::LoopPoll) => match self.ts_exec_dyn(insn, rp) {
                         0 => {}
@@ -6131,7 +6411,7 @@ impl Simulator {
                     TsInsn::BrSigFalse { sig, bit, t } => {
                         let cond = if *bit == u32::MAX {
                             // Whole-value form was lowered only for <=64-bit sigs.
-                            let (v, x) = self.signal_table[*sig as usize].raw_bits();
+                            let (v, x) = self.signal_table[*sig as usize].raw_bits_fast();
                             if x != 0 {
                                 xbail!();
                             }
@@ -6173,6 +6453,9 @@ impl Simulator {
                         if loop_stop_requested() {
                             return false;
                         }
+                        self.ts_loop_work = self
+                            .ts_loop_work
+                            .wrapping_add((pc + 1).saturating_sub(*t as usize) as u64);
                         pc = *t as usize;
                         continue;
                     }
@@ -6205,7 +6488,7 @@ impl Simulator {
                             let (v, x, _) = self.packed.raw(eid);
                             (v, x)
                         } else {
-                            self.signal_table[eid].raw_bits()
+                            self.signal_table[eid].raw_bits_fast()
                         };
                         if x != 0 {
                             return false;
@@ -6217,7 +6500,7 @@ impl Simulator {
                         // Data straight from the source signal's planes; x/z bits
                         // are queued as a 4-state value (see the variant's doc).
                         let op = &f.op;
-                        let (sv, sx) = self.signal_table[f.sig as usize].raw_bits();
+                        let (sv, sx) = self.signal_table[f.sig as usize].raw_bits_fast();
                         (*rp.add(f.dl as usize)) = sv;
                         let i = (*rp.add(op.idx as usize)) as i64;
                         if i >= op.lo && i <= op.hi {
@@ -6245,12 +6528,15 @@ impl Simulator {
                         let i = (*rp.add(op.idx as usize)) as i64;
                         if i >= op.lo && i <= op.hi {
                             let eid = op.first + (i - op.lo) as usize;
+                            if op.journal {
+                                self.ts_journal_save(eid);
+                            }
                             let v = (*rp.add(op.s as usize)) & op.mask;
                             self.ts_store(eid, v, op.mask);
                         }
                     }
                     TsInsn::NbaFromElem(op) => {
-                        let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits();
+                        let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits_fast();
                         if ix != 0 {
                             // §7.4.5 / §11.5.1: an x/z index reads 0 for
                             // 2-state elements and all-x for 4-state elements.
@@ -6277,7 +6563,7 @@ impl Simulator {
                             let (v, x, _) = self.packed.raw(eid);
                             (v, x)
                         } else {
-                            self.signal_table[eid].raw_bits()
+                            self.signal_table[eid].raw_bits_fast()
                         };
                         if ex != 0 {
                             return false;
@@ -6293,6 +6579,63 @@ impl Simulator {
                         let v = (*rp.add(*s as usize)) & mask;
                         self.ts_store(*sig as usize, v, *mask);
                     }
+                    TsInsn::FStore { sig, s } => {
+                        self.ts_store_real(*sig as usize, *rp.add(*s as usize));
+                    }
+                    TsInsn::FElemStore(op) => {
+                        let i = (*rp.add(op.idx as usize)) as i64;
+                        if i >= op.lo && i <= op.hi {
+                            let eid = op.first + (i - op.lo) as usize;
+                            if op.journal {
+                                self.ts_journal_save(eid);
+                            }
+                            self.ts_store_real(eid, *rp.add(op.s as usize));
+                        }
+                    }
+                    // §6.12 real arithmetic, inline: this executor runs the
+                    // event-driven real blocks (they branch).
+                    TsInsn::FAdd { d, a, b } => {
+                        *rp.add(*d as usize) = (f64::from_bits(*rp.add(*a as usize))
+                            + f64::from_bits(*rp.add(*b as usize)))
+                        .to_bits();
+                    }
+                    TsInsn::FSub { d, a, b } => {
+                        *rp.add(*d as usize) = (f64::from_bits(*rp.add(*a as usize))
+                            - f64::from_bits(*rp.add(*b as usize)))
+                        .to_bits();
+                    }
+                    TsInsn::FMul { d, a, b } => {
+                        *rp.add(*d as usize) = (f64::from_bits(*rp.add(*a as usize))
+                            * f64::from_bits(*rp.add(*b as usize)))
+                        .to_bits();
+                    }
+                    TsInsn::FDiv { d, a, b } => {
+                        *rp.add(*d as usize) = (f64::from_bits(*rp.add(*a as usize))
+                            / f64::from_bits(*rp.add(*b as usize)))
+                        .to_bits();
+                    }
+                    TsInsn::FAddC { d, s, k } => {
+                        *rp.add(*d as usize) =
+                            (f64::from_bits(*rp.add(*s as usize)) + f64::from_bits(*k)).to_bits();
+                    }
+                    TsInsn::FSubC { d, s, k } => {
+                        *rp.add(*d as usize) =
+                            (f64::from_bits(*rp.add(*s as usize)) - f64::from_bits(*k)).to_bits();
+                    }
+                    TsInsn::FMulC { d, s, k } => {
+                        *rp.add(*d as usize) =
+                            (f64::from_bits(*rp.add(*s as usize)) * f64::from_bits(*k)).to_bits();
+                    }
+                    TsInsn::FCmp { d, a, b, kind } => {
+                        let x = f64::from_bits(*rp.add(*a as usize));
+                        let y = f64::from_bits(*rp.add(*b as usize));
+                        *rp.add(*d as usize) = ts_fcmp(x, y, *kind);
+                    }
+                    insn @ (TsInsn::FNeg { .. }
+                    | TsInsn::FNz { .. }
+                    | TsInsn::IToF { .. }
+                    | TsInsn::FToI { .. }
+                    | TsInsn::FMath { .. }) => ts_exec_real(insn, rp),
                     TsInsn::RangeStore {
                         sig,
                         hi,
@@ -6330,7 +6673,7 @@ impl Simulator {
                         let (src_v, src_x) = ((*rp.add(*s as usize)) & mask, 0u64);
                         if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
-                            let (base_v, base_x) = target.raw_bits();
+                            let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, *lo, *hi,
                             );
@@ -6340,7 +6683,7 @@ impl Simulator {
                                 &mut self.nba_fast[i], self.signal_widths[id], *lo as i64, *hi as i64,
                             );
                         } else {
-                            let (base_v, base_x) = self.signal_table[id].raw_bits();
+                            let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, *lo, *hi,
                             );
@@ -6710,7 +7053,14 @@ impl Simulator {
                             ..
                         } => (Cow::Borrowed(lhs.as_str()), Cow::Borrowed(rhs.as_str())),
                         crate::compiler::elaborate::ContinuousAssignment::Full(f) => {
-                            if f.delay != 0 {
+                            // §10.3.3, §4.9.1: an explicit zero delay
+                            // (`assign #0 y = x;`, `buf #0`) keeps `y` a net
+                            // of its own, updated late in the Active region.
+                            if f.delay != 0
+                                || f.delay_fall().is_some()
+                                || f.delay_off().is_some()
+                                || f.gate_delay_fall().is_some()
+                            {
                                 return None;
                             }
                             let (ExprKind::Ident(lh), ExprKind::Ident(rh)) =
@@ -7942,12 +8292,20 @@ impl Simulator {
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
         self.jit_fns = vec![None; self.compiled_edge_blocks.len()];
+        // On-demand compilation (`XEZIM_JIT_HOT`): no block compiles here.
+        // Each block gets a wake budget instead, and the gates below run
+        // when it is spent (`jit_compile_hot`).
+        #[cfg(feature = "jit")]
+        let jit_hot = if enable_jit { Self::jit_hot_threshold() } else { None };
+        #[cfg(not(feature = "jit"))]
+        let jit_hot: Option<u32> = None;
+        let eager_jit = enable_jit && jit_hot.is_none();
         // Pre-compute which compiled blocks touch any signal with width
         // > 64. JIT bridges (jit_load_signal / jit_load_array_elem) read
         // signals as u64 and silently truncate wider values; refuse to
         // JIT those blocks so the interpreter (which preserves full
         // Value width) handles them.
-        let mut block_jit_safe: Vec<bool> = if enable_jit {
+        let mut block_jit_safe: Vec<bool> = if eager_jit {
             self.compiled_edge_blocks
                 .iter()
                 .map(|cb_opt| match cb_opt {
@@ -7958,7 +8316,7 @@ impl Simulator {
         } else {
             Vec::new()
         };
-        if enable_jit && std::env::var("XEZIM_JIT_BAIL_TRACE").is_ok() {
+        if eager_jit && std::env::var("XEZIM_JIT_BAIL_TRACE").is_ok() {
             for (idx, cb_opt) in self.compiled_edge_blocks.iter().enumerate() {
                 if let Some(cb) = cb_opt {
                     if !block_jit_safe[idx] {
@@ -7972,7 +8330,7 @@ impl Simulator {
                 }
             }
         }
-        if enable_jit && std::env::var("XEZIM_AOT").as_deref() == Ok("1") {
+        if eager_jit && std::env::var("XEZIM_AOT").as_deref() == Ok("1") {
             self.filter_aot_candidates(&self.compiled_edge_blocks, &mut block_jit_safe, "edge");
         }
         // §6.12: blocks refused above only for their real values may still
@@ -7982,7 +8340,7 @@ impl Simulator {
         // this off for A/B validation.
         let real_jit = enable_jit
             && std::env::var("XEZIM_JIT_REAL").map(|v| v != "0").unwrap_or(true);
-        let block_jit_real_safe: Vec<bool> = if real_jit {
+        let block_jit_real_safe: Vec<bool> = if real_jit && eager_jit {
             self.compiled_edge_blocks
                 .iter()
                 .enumerate()
@@ -8034,6 +8392,7 @@ impl Simulator {
                         if inline_len > 0 {
                             jm.set_inline_bits_storage(inline_ptr, inline_len);
                         }
+                        jm.set_plain_ctx(&*self.jit_plain_ctx as *const _ as u64);
                         // JIT Stage 4 Tier A: hand the JIT module a
                         // snapshot of signal widths so the NbaAssign
                         // codegen can pick between the slow / fast
@@ -8041,6 +8400,11 @@ impl Simulator {
                         jm.set_signal_widths(self.signal_widths.clone());
                         jm.set_signal_signed(self.signal_signed.clone());
                         jm.set_signal_real(self.signal_real.clone());
+                        jm.set_signal_shortreal(
+                            (0..self.signal_real.len())
+                                .map(|id| self.shortreal_signals.contains(&id))
+                                .collect(),
+                        );
                         jm.set_real_typing(real_jit);
                         // JIT Stage 4 Tier C Path C1: hand the JIT
                         // module the side-queue base pointer + length
@@ -8222,7 +8586,42 @@ impl Simulator {
                                 }
                             }
                         }
+                        #[cfg(feature = "jit")]
+                        if let Some(hot) = jit_hot {
+                            self.jit_hot_real = real_jit;
+                            self.jit_hot_edge = self
+                                .compiled_edge_blocks
+                                .iter()
+                                .map(|cb| if cb.is_some() { hot } else { 0 })
+                                .collect();
+                        }
+                        // Same-shaped blocks share one body; the loop below
+                        // compiles the rest one by one.
+                        #[cfg(feature = "jit")]
+                        if jit_hot.is_none() {
+                            let cands: Vec<usize> = (0..self.compiled_edge_blocks.len())
+                                .filter(|&idx| {
+                                    self.compiled_edge_blocks[idx].is_some()
+                                        && block_jit_real_safe[idx]
+                                        && self.jit_fns[idx].is_none()
+                                        && !self.edge_tpl_fns.get(idx).is_some_and(|t| t.is_some())
+                                        && jit_only.as_ref().is_none_or(|o| o.contains(&idx))
+                                        && !jit_skip.contains(&idx)
+                                })
+                                .collect();
+                            super::jit_runtime::jit_share_edge_blocks(
+                                jm,
+                                &self.compiled_edge_blocks,
+                                &cands,
+                                &mut self.jit_shared,
+                                &mut self.edge_tpl_fns,
+                                &mut self.edge_tpl_map_blob,
+                            );
+                        }
                         for (idx, cb_opt) in self.compiled_edge_blocks.iter().enumerate() {
+                            if jit_hot.is_some() {
+                                break;
+                            }
                             if let Some(cb) = cb_opt {
                                 if !block_jit_real_safe[idx] {
                                     continue;
@@ -8272,20 +8671,36 @@ impl Simulator {
                                 }
                             }
                         }
-                        // Comb entries run outside the edge activation
-                        // context the real-typed bridges rely on.
+                        // Comb entries choose their own real typing
+                        // (`jit_compile_comb_entries`).
                         jm.set_real_typing(false);
+                        self.jit_plain_used = jm.plain_native_used();
                         // Diagnostic only. It used to print unconditionally,
                         // which leaked into tests that compare whole-run
                         // output (`dump_merged_sv_top_pruning`) the moment the
                         // JIT was enabled.
-                        if std::env::var("XEZIM_JIT_VERBOSE").is_ok() {
+                        if let (Some(hot), true) =
+                            (jit_hot, std::env::var("XEZIM_JIT_VERBOSE").is_ok())
+                        {
                             eprintln!(
-                                "[JIT] backend=cranelift compiled {}/{} edge blocks in {:.1}s (inline_bits={})",
+                                "[JIT] backend=cranelift on demand: {} edge blocks compile after {} wakes (inline_bits={})",
+                                self.compiled_edge_blocks.iter().filter(|b| b.is_some()).count(),
+                                hot,
+                                if inline_len > 0 { "on" } else { "off" },
+                            );
+                        } else if std::env::var("XEZIM_JIT_VERBOSE").is_ok() {
+                            #[cfg(feature = "jit")]
+                            let shared = self.jit_shared.stats;
+                            #[cfg(not(feature = "jit"))]
+                            let shared = [0u64; 2];
+                            eprintln!(
+                                "[JIT] backend=cranelift compiled {}/{} edge blocks in {:.1}s (inline_bits={}; {} blocks share {} bodies)",
                                 jit_count,
                                 self.compiled_edge_blocks.len(),
                                 jit_compile_start.elapsed().as_secs_f64(),
                                 if inline_len > 0 { "on" } else { "off" },
+                                shared[1],
+                                shared[0],
                             );
                         }
                     } else {
@@ -8302,6 +8717,9 @@ impl Simulator {
         self.edge_block_parallel.clear();
         self.edge_block_scope.clear();
         self.edge_block_needs_hint.clear();
+        self.edge_block_ts_only.clear();
+        self.edge_block_reads_timescale.clear();
+        self.edge_block_ts_exp.clear();
         self.edge_block_light.clear();
         self.edge_block_insn_len.clear();
 
@@ -8339,25 +8757,41 @@ impl Simulator {
         }
 
         for (idx, cb) in self.compiled_edge_blocks.iter().enumerate() {
-            let has_fallback = cb.as_ref().is_some_and(|cb| {
-                cb.instructions.iter().any(|insn| {
-                    matches!(
+            // A time read or a delayed write reads only the executing scope's
+            // timescale (§3.14.2, §20.3): the block needs its scope installed
+            // as `timescale_scope_override`, not the name-resolution set-up
+            // of an AST fallback.
+            let is_timescale_insn = |insn: &super::bytecode::Insn| {
+                matches!(
+                    insn,
+                    super::bytecode::Insn::TimeRead(..)
+                        | super::bytecode::Insn::NbaAssignDelayedReg(..)
+                )
+            };
+            let mut has_timescale_insn = false;
+            let mut has_scope_fallback = false;
+            if let Some(cb) = cb.as_ref() {
+                for insn in &cb.instructions {
+                    if is_timescale_insn(insn) {
+                        has_timescale_insn = true;
+                    } else if matches!(
                         insn,
                         super::bytecode::Insn::StmtFallback(..)
                             | super::bytecode::Insn::CovHit(..)
                             | super::bytecode::Insn::EvalExprFallback(..)
-                            | super::bytecode::Insn::TimeRead(..)
                             | super::bytecode::Insn::RealMath(..)
-                            | super::bytecode::Insn::NbaAssignDelayedReg(..)
                             | super::bytecode::Insn::LoadDynElem(..)
                             | super::bytecode::Insn::QueuePop(..)
                             | super::bytecode::Insn::StoreDynElem(..)
                             | super::bytecode::Insn::AssertImm(..)
                             | super::bytecode::Insn::QualViolation(..)
                             | super::bytecode::Insn::QualCheck(..)
-                    )
-                })
-            });
+                    ) {
+                        has_scope_fallback = true;
+                    }
+                }
+            }
+            let has_fallback = has_timescale_insn || has_scope_fallback;
             // NbaAssignBitDyn and NbaAssignRange read signal_table.clone() in
             // the parallel path and produce a full-register NbaFast entry with
             // only the addressed sub-range modified. When multiple parallel
@@ -8388,6 +8822,7 @@ impl Simulator {
                         | BcInsn::TimeRead(..)
                         | BcInsn::RealMath(..)
                         | BcInsn::NbaAssignDelayedReg(..)
+                        | BcInsn::FormatWrite(..)
                         | BcInsn::LoadStaticLocal(..)
                         | BcInsn::StoreStaticLocal(..)
                         | BcInsn::MethodStaticUnset(..)
@@ -8408,6 +8843,7 @@ impl Simulator {
                         | BcInsn::StoreClassStatic(..)
                         | BcInsn::CallCollMethod(..)
                         | BcInsn::LoadCollElem(..)
+                        | BcInsn::NbaMember(..)
                         | BcInsn::StoreCollElem(..)
                         | BcInsn::InitLocalColl(..)
                         | BcInsn::Cast(..)
@@ -8474,6 +8910,9 @@ impl Simulator {
             // Non-compiled blocks (AST-only) always need hint.
             self.edge_block_needs_hint
                 .push(has_fallback || cb.is_none());
+            self.edge_block_ts_only
+                .push(cb.is_some() && has_timescale_insn && !has_scope_fallback);
+            self.edge_block_reads_timescale.push(has_timescale_insn);
             let has_format = cb.as_ref().is_some_and(|cb| {
                 cb.instructions
                     .iter()
@@ -8533,6 +8972,7 @@ impl Simulator {
                         | Insn::TimeRead(..)
                         | Insn::RealMath(..)
                         | Insn::NbaAssignDelayedReg(..)
+                        | Insn::FormatWrite(..)
                         | Insn::LoadDynElem(..)
                         | Insn::QueuePop(..)
                         | Insn::StoreDynElem(..) => 0,
@@ -8623,6 +9063,7 @@ impl Simulator {
                             | Insn::TimeRead(..)
                             | Insn::RealMath(..)
                             | Insn::NbaAssignDelayedReg(..)
+                            | Insn::FormatWrite(..)
                             | Insn::LoadDynElem(..)
                             | Insn::QueuePop(..)
                             | Insn::StoreDynElem(..)
@@ -9032,5 +9473,64 @@ endmodule
             "expected CaseCtl slots for case/if entries, got {}",
             sim.case_ctl.len()
         );
+    }
+}
+
+/// `Value`'s real compare for `TsInsn::FCmp` `kind` (see there).
+#[inline(always)]
+pub(super) fn ts_fcmp(x: f64, y: f64, kind: u8) -> u64 {
+    (match kind {
+        0 => x < y,
+        1 => x <= y,
+        2 => x > y,
+        3 => x >= y,
+        4 => x == y,
+        _ => !(x == y),
+    }) as u64
+}
+
+/// The register-only real instructions (§6.12), shared by the executors.
+///
+/// SAFETY: `rp` is the executor's register file, sized for every register
+/// the lowered stream names.
+#[inline(always)]
+pub(super) unsafe fn ts_exec_real(insn: &super::bytecode::TsInsn, rp: *mut u64) {
+    use super::bytecode::TsInsn;
+    unsafe {
+        let f = |r: &u16| f64::from_bits(*rp.add(*r as usize));
+        match insn {
+            TsInsn::FAdd { d, a, b } => *rp.add(*d as usize) = (f(a) + f(b)).to_bits(),
+            TsInsn::FSub { d, a, b } => *rp.add(*d as usize) = (f(a) - f(b)).to_bits(),
+            TsInsn::FMul { d, a, b } => *rp.add(*d as usize) = (f(a) * f(b)).to_bits(),
+            TsInsn::FDiv { d, a, b } => *rp.add(*d as usize) = (f(a) / f(b)).to_bits(),
+            TsInsn::FAddC { d, s, k } => {
+                *rp.add(*d as usize) = (f(s) + f64::from_bits(*k)).to_bits()
+            }
+            TsInsn::FSubC { d, s, k } => {
+                *rp.add(*d as usize) = (f(s) - f64::from_bits(*k)).to_bits()
+            }
+            TsInsn::FMulC { d, s, k } => {
+                *rp.add(*d as usize) = (f(s) * f64::from_bits(*k)).to_bits()
+            }
+            TsInsn::FCmp { d, a, b, kind } => *rp.add(*d as usize) = ts_fcmp(f(a), f(b), *kind),
+            TsInsn::FNeg { d, s } => *rp.add(*d as usize) = (-f(s)).to_bits(),
+            TsInsn::FNz { d, s } => *rp.add(*d as usize) = (f(s) != 0.0) as u64,
+            TsInsn::IToF { d, s, sh, signed } => {
+                let v = *rp.add(*s as usize);
+                *rp.add(*d as usize) = if *signed {
+                    (((v << *sh) as i64) >> *sh) as f64
+                } else {
+                    v as f64
+                }
+                .to_bits();
+            }
+            TsInsn::FToI { d, s, mask } => {
+                *rp.add(*d as usize) = super::bytecode::ts_real_to_bits(f(s)) & mask
+            }
+            TsInsn::FMath { d, a, b, op } => {
+                *rp.add(*d as usize) = op.apply_bits(*rp.add(*a as usize), *rp.add(*b as usize))
+            }
+            _ => {}
+        }
     }
 }

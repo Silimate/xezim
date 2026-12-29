@@ -12,6 +12,14 @@ enum FlatPathDims<'a> {
     },
 }
 
+/// The contents a push or insert gives a new row (see `pushed_row_source`).
+pub(super) enum PushedRow {
+    /// Every element of the collection stored under this name.
+    Collection(String),
+    /// These elements, in order.
+    Elements(Vec<Value>),
+}
+
 impl Simulator {
     /// Spread a whole-value pattern over a fixed unpacked array property.
     /// Per-instance array elements live under an instance-scoped storage name,
@@ -412,6 +420,22 @@ impl Simulator {
             self.ensure_bare_class_scope_statics(&cls);
             return self.assign_static_collection_pattern(&cls, &member, &key, items);
         }
+        // §8.9: a method names its class's static collection bare. Structs
+        // are stored member by member (§7.2), which needs the declared type.
+        if let ExprKind::Ident(hi) = &lvalue.kind
+            && let [seg] = hi.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some(Some(class)) = self.class_context_stack.last().cloned()
+            && self.collection_is_static_in(&class, &seg.name.name)
+            && self.dyn_name_lookup_innermost(&seg.name.name).is_none()
+            && !self.frame_scalar_shadows(&seg.name.name)
+            && self
+                .static_member_elem_type(&class, &seg.name.name)
+                .is_some_and(|dt| self.is_member_wise_type(&dt))
+            && let Some(key) = self.class_scoped_static_coll(&class, &seg.name.name)
+        {
+            return self.assign_static_collection_pattern(&class, &seg.name.name, &key, items);
+        }
         // §8.25.1: `pkg::Cls::q = '{...}` — the package-qualified class
         // scope, in flattened Ident or canonical MemberAccess form.
         let pkg_scope = match &lvalue.kind {
@@ -475,8 +499,19 @@ impl Simulator {
                 None => false,
             };
         }
-        if let Some((class, member, key)) = self.bare_static_coll(lvalue) {
+        if let Some((class, member, key)) = self.method_static_coll(lvalue) {
             return self.assign_static_collection_pattern(&class, &member, &key, items);
+        }
+        // §7.4.5, §8.9: a method names its class's static collection of
+        // collections bare (`static int q[$][$]`; `q = '{...}`).
+        if self.has_coll_rows
+            && let ExprKind::Ident(hi) = &lvalue.kind
+            && let [seg] = hi.path.as_slice()
+            && seg.selects.is_empty()
+            && let Some((class, key)) = self.bare_static_coll(&seg.name.name)
+            && self.names_coll_of_rows(&key)
+        {
+            return self.assign_static_collection_pattern(&class, &seg.name.name, &key, items);
         }
         // The lvalue is either `obj.q`/`this.q` (MemberAccess) or a two-
         // segment `c.q` (flattened Ident). Resolve the object handle + member
@@ -618,7 +653,7 @@ impl Simulator {
     /// None for unpacked structs, events, virtual interfaces and the rows of a
     /// queue or dynamic array, which keep the element-wise spread of a declared
     /// variable.
-    fn bare_static_coll(&mut self, lvalue: &Expression) -> Option<(String, String, String)> {
+    fn method_static_coll(&mut self, lvalue: &Expression) -> Option<(String, String, String)> {
         let ExprKind::Ident(hi) = &lvalue.kind else {
             return None;
         };
@@ -680,7 +715,7 @@ impl Simulator {
         let (scope, member) = match &lvalue.kind {
             ExprKind::Ident(h) if h.path.len() == 1 => {
                 return self
-                    .bare_static_coll(lvalue)
+                    .method_static_coll(lvalue)
                     .is_some_and(|(class, member, key)| {
                         self.static_store_evaluates_first(&class, &member, &key)
                     });
@@ -743,6 +778,32 @@ impl Simulator {
         let width = self.array_bounds_opt(key).map(|(_, _, width)| width);
         (elem.is_some() || width.is_some())
             .then(|| self.static_item_value(&elem, width.unwrap_or(0), e))
+    }
+
+    /// §8.9, §7.4: the element type of the static collection or fixed array
+    /// `member`, from its declaration in `class`'s chain. A name that only one
+    /// class declares is stored bare, so its key does not name the class.
+    pub(super) fn static_member_elem_type(&self, class: &str, member: &str) -> Option<DataType> {
+        let mut cur = Some(class);
+        while let Some(cn) = cur {
+            let cd = self.module.classes.get(cn)?;
+            if cd.static_collections.iter().any(|(n, ..)| n == member)
+                || cd.static_fixed_arrays.iter().any(|(n, ..)| n == member)
+            {
+                let dt = self.class_prop_elem_type(cd, member)?;
+                return Some(
+                    self.bind_type_params_in(dt, &|n| self.resolve_type_param_binding(n))
+                        .unwrap_or_else(|| dt.clone()),
+                );
+            }
+            cur = cd.extends.as_deref();
+        }
+        None
+    }
+
+    /// §7.2: whether a value of type `dt` is stored member by member.
+    pub(super) fn is_member_wise_type(&self, dt: &DataType) -> bool {
+        matches!(self.resolve_dt_ref(dt), DataType::Struct(su) if Self::spreads_member_wise(su))
     }
 
     /// §8.9, §10.9: assign the pattern to the STATIC associative array,
@@ -815,7 +876,7 @@ impl Simulator {
             let spec_elem = self.spec_static_elem(key);
             let elem_dt = match &spec_elem {
                 Some((dt, _)) => Some(dt.clone()),
-                None => self.class_member_coll_type(key).cloned(),
+                None => self.static_member_elem_type(class, member),
             };
             let struct_elem = elem_dt.as_ref().filter(|dt| {
                 matches!(
@@ -871,7 +932,8 @@ impl Simulator {
             return true;
         };
         if is_assoc {
-            self.assign_class_assoc_pattern(key, w, items);
+            let elem_dt = self.static_member_elem_type(class, member);
+            self.assign_assoc_pattern_of_type(key, w, items, elem_dt);
             return true;
         }
         let exprs = self.pattern_ordered(items);
@@ -879,12 +941,19 @@ impl Simulator {
         let spec_elem = self.spec_static_elem(key);
         let elem_dt = match &spec_elem {
             Some((dt, _)) => Some(dt.clone()),
-            None => self.class_member_coll_type(key).cloned(),
+            None => self.static_member_elem_type(class, member),
         };
         let struct_elem = elem_dt.and_then(|dt| match self.resolve_dt_ref(&dt) {
             DataType::Struct(su) if Self::spreads_member_wise(su) => Some((su.clone(), dt)),
             _ => None,
         });
+        // The elements of its rows, if it has any, take that type too (§10.7).
+        let row_type = (self.static_row_elem_type(class, member, key))
+            .map(|dt| spec_elem.as_ref().map_or(dt, |(bound, _)| bound.clone()));
+        // §7.5.1: a dynamic array takes a row only below its size.
+        if row_type.is_some() && self.get_queue_size(key) < exprs.len() as u64 {
+            self.set_queue_size(key, exprs.len() as u64);
+        }
         // §10.9: an item can read the collection itself (`s = '{s[1], s[0]}`),
         // so every item is evaluated before the first one is stored.
         let held = format!("@pattern#{}", self.next_dyn_id);
@@ -893,7 +962,13 @@ impl Simulator {
         // into `values`. A row is a collection of its own, assigned in place.
         let mut values = Vec::with_capacity(exprs.len());
         for (i, e) in exprs.iter().enumerate() {
-            if self.assoc_row_item(&format!("{key}[{i}]"), None, e) {
+            let elem = format!("{key}[{i}]");
+            if self.assoc_row_item(&elem, row_type.as_ref(), e) {
+                continue;
+            }
+            if let Some(dt) = &row_type
+                && self.assign_coll_row_item(key, &elem, dt, e)
+            {
                 continue;
             }
             if let Some((_, dt)) = &struct_elem {
@@ -1053,12 +1128,24 @@ impl Simulator {
         val_w: u32,
         items: &[AssignmentPatternItem],
     ) {
+        let elem_dt = self.class_member_coll_type(scoped).cloned();
+        self.assign_assoc_pattern_of_type(scoped, val_w, items, elem_dt);
+    }
+
+    /// `assign_class_assoc_pattern` for elements of the declared type `decl`.
+    pub(super) fn assign_assoc_pattern_of_type(
+        &mut self,
+        scoped: &str,
+        val_w: u32,
+        items: &[AssignmentPatternItem],
+        decl: Option<DataType>,
+    ) {
         // §8.25: the type of the specialization's elements, or the declared one
         // for an object's array, whose store names no class.
         let spec_elem = self.spec_static_elem(scoped);
         let decl_dt = match &spec_elem {
             Some((dt, _)) => Some(dt.clone()),
-            None => self.class_member_coll_type(scoped).cloned(),
+            None => decl,
         };
         let elem_dt = decl_dt
             .clone()
@@ -1073,9 +1160,15 @@ impl Simulator {
         // items are evaluated before its contents go. A row or a struct is
         // assigned in place.
         let mut default = None;
+        let mut compound = None;
         let mut entries = Vec::with_capacity(items.len());
         for item in items {
             if let AssignmentPatternItem::Default(e) = item {
+                // §7.9.11: the default of an unpacked struct is kept by its leaves.
+                if self.capture_compound_default(scoped, e) {
+                    compound = self.assoc_table_or_default(scoped).compound_default.take();
+                    continue;
+                }
                 let packed = elem_dt.as_ref().filter(
                     |dt| matches!(self.resolve_dt_ref(dt), DataType::Struct(su) if su.packed),
                 );
@@ -1138,6 +1231,9 @@ impl Simulator {
             // key in a global metadata table (#1714 E.6).
             self.assoc_table_or_default(scoped).evaluated_default = default;
         }
+        if compound.is_some() {
+            self.assoc_table_or_default(scoped).compound_default = compound;
+        }
         for (key, target, value, e) in entries {
             if let Some(value) = value {
                 self.assoc_set_scalar(scoped, key, value);
@@ -1182,12 +1278,235 @@ impl Simulator {
         v.resize_for_assign(ew)
     }
 
+    /// §7.9.11: capture the leaves once, so subsequent changes to the
+    /// source do not affect absent elements. Pattern capture uses the same
+    /// member conversions and nested layout as an ordinary struct assignment.
+    pub(super) fn capture_compound_default(&mut self, base: &str, expr: &Expression) -> bool {
+        let Some(su) = self.queue_elem_struct(base) else {
+            return false;
+        };
+        let expr = self.unpacked_pattern(Self::unparen(expr));
+        let leaves = if let ExprKind::AssignmentPattern(items) = &expr.kind {
+            let prev = self.pattern_nba_leaves.replace(Vec::new());
+            self.assign_pattern_into_struct("__xz_pat", &su, items);
+            let captured = self.pattern_nba_leaves.take().unwrap_or_default();
+            self.pattern_nba_leaves = prev;
+            captured
+                .into_iter()
+                .filter_map(|(key, value)| Some((key.strip_prefix("__xz_pat")?.to_owned(), value)))
+                .collect()
+        } else if let Some(src) = self.flat_member_name(expr) {
+            self.struct_return_leaf_seeds("", &su)
+                .into_iter()
+                .map(|(suffix, seed)| {
+                    let value = self
+                        .struct_leaf_value(&format!("{src}{suffix}"))
+                        .unwrap_or(seed);
+                    (suffix, value)
+                })
+                .collect()
+        } else {
+            return false;
+        };
+        self.assoc_table_or_default(base).compound_default = Some(Box::new(leaves));
+        true
+    }
+
     /// Whether an aggregate keeps each member in its OWN signal, so an
     /// assignment pattern must be spread across them. A packed struct is one
     /// signal; so is any union — one storage shared by every member (untagged
     /// §7.3, tagged §7.3.2) — and both take single-signal storage instead.
     pub(super) fn spreads_member_wise(su: &crate::ast::types::StructUnionType) -> bool {
         !su.packed && !matches!(su.kind, crate::ast::types::StructUnionKind::Union)
+    }
+
+    /// Whether the unpacked structs `a` and `b` have the same members — names,
+    /// unpacked dimensions and widths in order — as two uses of one type do.
+    pub(super) fn same_struct_shape(
+        &self,
+        a: &crate::ast::types::StructUnionType,
+        b: &crate::ast::types::StructUnionType,
+    ) -> bool {
+        let width = |dt: &DataType| {
+            super::elaborate::resolve_type_width(
+                dt,
+                Some(&self.module.parameters),
+                Some(&self.module.typedefs),
+            )
+        };
+        a.members.len() == b.members.len()
+            && a.members.iter().zip(&b.members).all(|(ma, mb)| {
+                ma.declarators.len() == mb.declarators.len()
+                    && width(&ma.data_type) == width(&mb.data_type)
+                    && ma.declarators.iter().zip(&mb.declarators).all(|(da, db)| {
+                        da.name.name == db.name.name && da.dimensions.len() == db.dimensions.len()
+                    })
+            })
+    }
+
+    /// Whether `e` is a conditional expression, possibly parenthesized.
+    pub(super) fn is_conditional(mut e: &Expression) -> bool {
+        while let ExprKind::Paren(i) = &e.kind {
+            e = i;
+        }
+        matches!(e.kind, ExprKind::Conditional { .. })
+    }
+
+    /// §11.4.11: the operand a conditional expression of unpacked-struct or
+    /// unpacked-array type selects (through nested conditionals and
+    /// parentheses), its conditions evaluated once. Neither has a single
+    /// packed value (a struct's dynamic members, an array's elements), so a
+    /// consumer treats the selected operand as the source itself. `None` when
+    /// `e` is no conditional, its operands are neither, or the first
+    /// condition is x/z (the caller's general path then evaluates it).
+    pub(super) fn struct_cond_operand<'e>(&mut self, e: &'e Expression) -> Option<&'e Expression> {
+        if !xezim_core::vhdl::enabled() {
+            return None;
+        }
+        let mut leaf = e;
+        loop {
+            match &leaf.kind {
+                ExprKind::Paren(i) => leaf = i,
+                ExprKind::Conditional { then_expr, .. } => leaf = then_expr,
+                _ => break,
+            }
+        }
+        if std::ptr::eq(leaf, e)
+            || !(self.expr_is_unpacked_struct(leaf) || self.expr_is_unpacked_coll(leaf))
+        {
+            return None;
+        }
+        let mut cur = e;
+        let mut selected = false;
+        loop {
+            match &cur.kind {
+                ExprKind::Paren(i) => cur = i,
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => {
+                    let c = self.eval_expr(condition);
+                    if c.has_unknown() {
+                        return selected.then_some(cur);
+                    }
+                    cur = if c.is_true() { then_expr } else { else_expr };
+                    selected = true;
+                }
+                _ => return selected.then_some(cur),
+            }
+        }
+    }
+
+    /// Whether `e` is a whole unpacked array or collection by its
+    /// declaration: a call of a function returning one, or array storage
+    /// named by an identifier. Evaluates nothing.
+    pub(super) fn expr_is_unpacked_coll(&mut self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call(call) => {
+                let func = &call.func;
+                let ExprKind::Ident(h) = &func.kind else {
+                    return false;
+                };
+                h.path.len() == 1
+                    && self
+                        .module
+                        .functions
+                        .get(&h.path[0].name.name)
+                        .map(|fd| fd.return_type.clone())
+                        .is_some_and(|dt| self.type_is_unpacked_collection(&dt))
+            }
+            ExprKind::Ident(h) => {
+                let name = self.resolve_hier_name(h);
+                self.is_unpacked_array_storage(&name)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is an unpacked struct by its declaration: a call of a
+    /// function returning one, or struct storage (a variable, formal, local,
+    /// element or member). Evaluates nothing.
+    pub(super) fn expr_is_unpacked_struct(&mut self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call(call) => {
+                let func = &call.func;
+                let ExprKind::Ident(h) = &func.kind else {
+                    return false;
+                };
+                h.path.len() == 1
+                    && self
+                        .module
+                        .functions
+                        .get(&h.path[0].name.name)
+                        .map(|fd| fd.return_type.clone())
+                        .is_some_and(|dt| self.unpacked_struct_of(&dt).is_some())
+            }
+            ExprKind::Ident(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. } => {
+                self.root_may_hold_struct(e) && self.struct_storage_of(e).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// §7.2/§10.9.2: assign the struct-valued expression `e` — a struct
+    /// variable, formal, local, element or member, or a call returning one —
+    /// to the unpacked struct `target` of type `su`, member by member
+    /// (dynamic members included). `false`, writing nothing, when `e` is not
+    /// a struct of that type.
+    pub(super) fn assign_struct_value_to(
+        &mut self,
+        target: &str,
+        su: &crate::ast::types::StructUnionType,
+        e: &Expression,
+    ) -> bool {
+        let mut inner = self.struct_cond_operand(e).unwrap_or(e);
+        while let ExprKind::Paren(i) = &inner.kind {
+            inner = i;
+        }
+        if let ExprKind::Call(call) = &inner.kind {
+            let func = &call.func;
+            let ExprKind::Ident(h) = &func.kind else {
+                return false;
+            };
+            let ret = h
+                .path
+                .last()
+                .and_then(|seg| self.module.functions.get(&seg.name.name))
+                .map(|fd| fd.return_type.clone());
+            let Some(rsu) = ret.and_then(|dt| self.unpacked_struct_of(&dt)) else {
+                return false;
+            };
+            if !self.same_struct_shape(&rsu, su) {
+                return false;
+            }
+            self.pending_ret_struct = None;
+            let v = self.eval_expr(inner);
+            if !self.spread_into_unpacked_struct(target, su, &v) {
+                return false;
+            }
+            if self.pending_ret_struct.is_some() {
+                self.copy_ret_struct_colls(target, su);
+            }
+            return true;
+        }
+        if !matches!(
+            inner.kind,
+            ExprKind::Ident(_) | ExprKind::MemberAccess { .. } | ExprKind::Index { .. }
+        ) {
+            return false;
+        }
+        let Some((src, ssu)) = self.struct_storage_of(inner) else {
+            return false;
+        };
+        if src == target
+            || !self.same_struct_shape(&ssu, su)
+            || !self.struct_storage_exists(&src, su)
+        {
+            return false;
+        }
+        self.copy_unpacked_struct(target, &src, su);
+        true
     }
 
     /// Assign `e` to the flattened target `target` of declared type `dt`. When
@@ -1255,11 +1574,18 @@ impl Simulator {
             // member values survived an assignment that should overwrite
             // everything. Re-enter the spread with a synthetic default item.
             if Self::spreads_member_wise(&su) {
+                if xezim_core::vhdl::enabled() && capture.is_none() && self.assign_struct_value_to(target, &su, e) {
+                    return;
+                }
                 self.pattern_nba_leaves = capture;
                 // §7.2, §10.9.2: a whole struct of this type (a variable, an
                 // element of an array of them) is the element's value: its
                 // members are copied one by one, read now. Spread as a
                 // default, each member received the whole struct.
+                // §7.10.1, §11.4.2: a select that is not a plain read
+                // (`q[$]`, `q[q.size() - 1]`) names its element once first.
+                let folded = self.rewrite_lvalue_index_side_effects(e);
+                let e = folded.as_ref().unwrap_or(e);
                 if self.assign_whole_struct_item(target, &su, e) {
                     return;
                 }
@@ -1496,7 +1822,7 @@ impl Simulator {
         }
     }
 
-    fn expr_is_struct_pattern_item(
+    pub(super) fn expr_is_struct_pattern_item(
         &mut self,
         e: &Expression,
         su: &crate::ast::types::StructUnionType,
@@ -1624,6 +1950,14 @@ impl Simulator {
         width: Option<u32>,
         self_dterm: bool,
     ) -> Value {
+        // §25.9, §7.2: a member that is a virtual interface holds the handle
+        // of the instance the item names.
+        if self.any_vif_possible() && Self::dt_is_virtual_iface(dt, &self.module) {
+            let inst = self.vif_named_now(e);
+            self.vif_tokens_stored |= inst.is_some();
+            let token = inst.as_deref().map_or(0, Self::iface_handle_token);
+            return Value::from_u64(token, 32);
+        }
         // A `string` leaf is stored as-is: the width resize below padded the
         // text with NULs to the element's nominal width, so a 2-D string
         // local's `'{'{"a","bb"},…}` read back as a run of blanks before
@@ -1768,6 +2102,9 @@ impl Simulator {
                         .is_some_and(|(shape, depth)| depth + 1 < shape.dims.len());
                     for item in items {
                         if let AssignmentPatternItem::Default(d) = item {
+                            if self.capture_compound_default(name, d) {
+                                continue;
+                            }
                             let v = if elem_w > 0 {
                                 self.eval_expr_ctx(d, elem_w)
                             } else {
@@ -1821,6 +2158,16 @@ impl Simulator {
                         self.bounded_write_len(name, exprs.len()),
                     )
                     .unwrap_or(exprs.len());
+                    // §7.5: writing a row never grows a dynamic array, so one
+                    // whose elements are arrays has its new size first.
+                    if (self.get_queue_size(name) as usize) < write_n
+                        && self.coll_shape_at(name).is_some_and(|(shape, depth)| {
+                            depth + 1 < shape.dims.len()
+                                && matches!(shape.dims[depth], Dim::Dyn)
+                        })
+                    {
+                        self.set_queue_size(name, write_n as u64);
+                    }
                     for (i, x) in exprs.iter().take(write_n).enumerate() {
                         let cell = format!("{}[{}]", name, i);
                         if self.assoc_row_item(&cell, elem_dt, x) {
@@ -1851,6 +2198,22 @@ impl Simulator {
                     return true;
                 }
                 let expand_rows = self.concat_has_non_array_elements(name);
+                // §10.10: in an unpacked array concatenation whose target's
+                // elements are themselves arrays (`q = {r1, row_t'{1, 2}}`
+                // of `row_t q[$]`), an item of the element type is ONE
+                // element: a row. Flattening such items into element values
+                // lost every row. Written as the equivalent pattern.
+                if !expand_rows
+                    && let Some(rows) = self.concat_whole_row_items(exprs)
+                {
+                    let pat = Expression::new(
+                        ExprKind::AssignmentPattern(
+                            rows.into_iter().map(AssignmentPatternItem::Ordered).collect(),
+                        ),
+                        e.span,
+                    );
+                    return self.assign_whole_coll(name, elem_dt, &pat);
+                }
                 let vals = self.unpacked_concat_operand_values(exprs.iter().collect(), expand_rows, None);
                 // §7.10.5: truncate a bounding queue's overflow before
                 // writing, so out-of-bound cells never land in signals (#1875).
@@ -1894,6 +2257,13 @@ impl Simulator {
                         let mut nm = self.resolve_hier_name(h).into_owned();
                         if let Some(sc) = self.instance_assoc_member(&nm) {
                             nm = sc;
+                        } else if h.path.len() > 1
+                            && !self.has_dynamic_array(&nm)
+                            && !self.is_associative_array(&nm)
+                            && let Some(member) = self.expr_assoc_name(e)
+                        {
+                            // `c.n = '{c.y}`: another object's member.
+                            nm = member;
                         }
                         Some(nm)
                     }
@@ -1921,6 +2291,38 @@ impl Simulator {
         }
     }
 
+    /// The items of an unpacked array concatenation into a collection of
+    /// arrays when every one is a whole row (see `assign_whole_coll`): a
+    /// typed assignment pattern, or an array variable whose own elements are
+    /// not arrays; an array of rows contributes each of its rows (§10.10).
+    /// `None` when an item is none of these: nested braces `{1, 2}` are a
+    /// self-determined vector or string, never a row (§10.10.3).
+    pub(super) fn concat_whole_row_items(&mut self, exprs: &[Expression]) -> Option<Vec<Expression>> {
+        if exprs.is_empty() {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(exprs.len());
+        for x in exprs {
+            if self.unpacked_typed_pattern(x).is_some() {
+                rows.push(x.clone());
+                continue;
+            }
+            let n = self.array_operand_name(x)?;
+            if self.concat_has_non_array_elements(&n) {
+                rows.push(x.clone());
+                continue;
+            }
+            // An array of rows (`q = {qa, r}`) contributes each of its rows.
+            let lo = self.array_bounds_opt(&n).map_or(0, |a| a.0);
+            let mut idx: Vec<i64> = (lo..lo + self.get_queue_size(&n) as i64).collect();
+            if self.is_descending_array(&n) {
+                idx.reverse();
+            }
+            rows.extend(idx.into_iter().map(|i| Self::index_expr(x, i)));
+        }
+        (!rows.is_empty()).then_some(rows)
+    }
+
     /// §7.9.9, §10.9.2: an item of a pattern for a collection whose element
     /// `cell` is declared an associative array (`m = '{1: '{2: 3}}` of
     /// `int m[int][int]`, `q = '{'{5: 6}}` of `int q[$][int]`) is that
@@ -1932,10 +2334,13 @@ impl Simulator {
         // on `int q[$][$]`) must be routed through `assign_whole_coll` the same
         // way an associative-of-array row is; it was skipped, so such a row fell
         // to the scalar element fill (#1875).
-        let Some(is_str) = self.coll_row_kind(cell) else {
+        let Some(string_keys) = self.coll_row_kind(cell) else {
             return false;
         };
-        if !self.ensure_row(cell) {
+        // Only a row declared associative is registered as one.
+        if !self.ensure_row(cell)
+            && let Some(is_str) = string_keys
+        {
             class_metadata!(
                 self.module.associative_arrays,
                 insert(cell.to_string(), is_str)
@@ -1946,17 +2351,18 @@ impl Simulator {
     }
 
     /// Whether the collection element `cell` is itself declared a queue,
-    /// dynamic or associative array, and if so whether string keys index it:
-    /// `Some(true)` for string keys, `Some(false)` for any other index, None
-    /// for an element that is a value or a row of a fixed size.
-    fn coll_row_kind(&self, cell: &str) -> Option<bool> {
+    /// dynamic or associative array, and for an associative one whether string
+    /// keys index it: `Some(Some(true))` for string keys, `Some(Some(false))`
+    /// for any other index, `Some(None)` for a queue or dynamic array. None for
+    /// an element that is a value or a row of a fixed size.
+    fn coll_row_kind(&self, cell: &str) -> Option<Option<bool>> {
         if !self.has_coll_rows {
             return None;
         }
         let (shape, depth) = self.coll_shape_at(cell)?;
         match shape.dims.get(depth).filter(|_| depth >= 1)? {
-            Dim::Assoc(k) => Some(*k == KeyKind::String),
-            Dim::Queue | Dim::Dyn => Some(false),
+            Dim::Assoc(k) => Some(Some(*k == KeyKind::String)),
+            Dim::Queue | Dim::Dyn => Some(None),
             _ => None,
         }
     }
@@ -2103,6 +2509,10 @@ impl Simulator {
     }
 
     pub(super) fn copy_assoc_entries(&mut self, dst: &str, src: &str) {
+        if dst == src {
+            return;
+        }
+        self.ensure_compound_default(src);
         let signalled = self.assoc_clear(dst, true);
         // Propagate key/element metadata onto `dst` when `dst` is a snapshot/nested element.
         if !self.has_assoc_entry(dst)
@@ -2137,6 +2547,9 @@ impl Simulator {
                 self.module.assoc_key_type_names,
                 insert(dst.to_string(), kt)
             );
+        }
+        if !dst_extra && self.module.assoc_two_state_keys.contains(src) {
+            class_metadata!(self.module.assoc_two_state_keys, insert(dst.to_string()));
         }
         if !dst_extra && self.module.wildcard_assoc_arrays.contains(src) {
             class_metadata!(self.module.wildcard_assoc_arrays, insert(dst.to_string()));
@@ -2214,6 +2627,7 @@ impl Simulator {
                 super::assoc_store::AssocTable {
                     entries: dst_entries,
                     evaluated_default: src_table.evaluated_default,
+                    compound_default: src_table.compound_default,
                 },
             );
         } else if let Some(ev_def) = self.assoc_default_val(src) {
@@ -2222,6 +2636,7 @@ impl Simulator {
                 super::assoc_store::AssocTable {
                     entries: Default::default(),
                     evaluated_default: Some(ev_def),
+                    compound_default: None,
                 },
             );
         }
@@ -2385,6 +2800,14 @@ impl Simulator {
         {
             return true;
         }
+        // §7.4.5, §10.9.1: `q[1].d[0] = '{...}` writes a whole row of a member
+        // that is a queue or dynamic array of others.
+        if self.has_coll_rows
+            && matches!(self.unpacked_pattern(rvalue).kind, ExprKind::AssignmentPattern(_))
+            && let Some((name, dt)) = self.struct_member_row_lvalue(lvalue)
+        {
+            return self.assign_whole_coll(&name, Some(&dt), rvalue);
+        }
         if let ExprKind::AssignmentPattern(items) = &self.unpacked_pattern(rvalue).kind
             && !items.is_empty()
             && !self.no_class_objects()
@@ -2407,6 +2830,30 @@ impl Simulator {
             return true;
         }
         false
+    }
+
+    /// The storage name and element type of the row `lvalue` selects from a
+    /// nested member of a struct, when that row exists.
+    fn struct_member_row_lvalue(&mut self, lvalue: &Expression) -> Option<(String, DataType)> {
+        let selects = match &lvalue.kind {
+            ExprKind::Index { .. } => true,
+            ExprKind::Ident(h) => {
+                h.path.len() >= 2 && h.path.last().is_some_and(|s| !s.selects.is_empty())
+            }
+            _ => false,
+        };
+        if !selects {
+            return None;
+        }
+        let name = match &lvalue.kind {
+            ExprKind::Ident(h) => {
+                let chain = Self::hier_select_chain(h, lvalue.span);
+                self.flat_member_name(&chain)?
+            }
+            _ => self.flat_member_name(lvalue)?,
+        };
+        let dt = self.struct_member_row_type(&name)?;
+        self.has_dynamic_array(&name).then_some((name, dt))
     }
 
     /// §7.2, §10.9.1 (#1818): when `lvalue` names a fixed unpacked-array
@@ -2849,11 +3296,13 @@ impl Simulator {
                 }
                 // §6.6.7, §7.2.2, §10.9.2: an explicit struct-valued item
                 // (including a resolver driver's nested member) supplies its
-                // own leaves. Only a scalar default broadcasts to every leaf.
+                // own leaves. A struct with dynamic members needs the whole
+                // value copy below, which also carries the collections.
                 if explicit
                     && let ExprKind::Ident(h) = &e.kind
                     && h.path.iter().all(|seg| seg.selects.is_empty())
                     && let Some(inner) = self.unpacked_struct_of(&mdt)
+                    && (!xezim_core::vhdl::enabled() || self.struct_coll_members(&inner).is_empty())
                     && let Some(src) = self.flat_member_name(e)
                     && self.struct_storage_exists(&src, &inner)
                 {
@@ -2878,7 +3327,10 @@ impl Simulator {
             // collection-valued expression (`'{7, 8}`, `{q, 4}`, `other.q`)
             // that REPLACES the old contents. A `default:` value names an
             // element, never a whole collection, so it leaves one alone.
-            if dims.len() == 1 && Self::coll_kind_of(&dims).is_some() {
+            if (dims.len() == 1 && Self::coll_kind_of(&dims).is_some())
+                || (Self::nested_seq_kind(&dims).is_some()
+                    && self.unpacked_struct_of(&mdt).is_none())
+            {
                 if let Some(e) = e
                     && explicit
                     && self.ensure_struct_member_coll(&target)
@@ -3906,6 +4358,7 @@ impl Simulator {
                         .is_some_and(|f| f.contains_key(&leaf))
                     // a member that is itself a dynamic collection has no
                     // scalar leaf — its registration is the storage
+                    || self.is_associative_array(&leaf)
                     || self.has_dynamic_array(&leaf)
                     || self.sig_contains_key(&format!("{}.size", leaf))
             })
@@ -4532,10 +4985,9 @@ impl Simulator {
                     // saw (`pq[0].data`) — register it so `.size()`/push_back
                     // on it hit the collection paths instead of reading 0.
                     // §7.9.9: an ASSOCIATIVE member copies its entries by key.
-                    if dims.len() == 1
-                        && matches!(
-                            dims[0],
-                            crate::ast::types::UnpackedDimension::Associative { .. }
+                    if matches!(
+                            dims.first(),
+                            Some(crate::ast::types::UnpackedDimension::Associative { .. })
                         )
                     {
                         self.ensure_struct_member_coll(&sname);
@@ -4553,6 +5005,24 @@ impl Simulator {
                     }
                     if !self.ensure_struct_member_coll(&d) {
                         class_metadata!(self.module.dynamic_arrays, insert(d.clone()));
+                    }
+                    // §7.4.5, §7.6: rows are copied with their own sizes and
+                    // elements.
+                    if Self::nested_seq_kind(&dims).is_some()
+                        && self.ensure_struct_member_coll(&sname)
+                    {
+                        if d != sname {
+                            self.clear_dyn_row(&d);
+                            self.copy_dyn_tree(&d, &sname);
+                        }
+                        continue;
+                    }
+                    // §7.5: elements that are unpacked structs copy member by
+                    // member, their own dynamic members included.
+                    if xezim_core::vhdl::enabled() && let Some(esu) = self.unpacked_struct_of(&m.data_type) {
+                        self.ensure_struct_member_coll(&sname);
+                        self.copy_struct_elems(&d, &sname, &esu);
+                        continue;
                     }
                     let n = self.get_queue_size(&sname);
                     for j in 0..n {
@@ -5846,6 +6316,10 @@ impl Simulator {
     /// `int q[][$]`, deeper too) with its own size and elements. `dst`'s
     /// rows are registered like the source's and start empty.
     pub(super) fn copy_dyn_tree(&mut self, dst: &str, src: &str) {
+        // `q = q`: clearing the target first would lose the rows.
+        if dst == src {
+            return;
+        }
         let n = self.get_queue_size(src);
         let dst_extra = self.has_extra_class_colls && self.parse_class_extra_coll(dst).is_some();
         if dst_extra {
@@ -5886,6 +6360,14 @@ impl Simulator {
 
     pub(super) fn copy_whole_queue(&mut self, dst: &str, src: &str) {
         let n = self.get_queue_size(src);
+        // §7.6: elements that are queues or dynamic arrays are copied with
+        // their own sizes and elements.
+        if self.has_coll_rows && n > 0 && self.has_dynamic_array(&format!("{src}[0]")) {
+            if dst != src {
+                self.copy_dyn_tree(dst, src);
+            }
+            return;
+        }
         for i in 0..n {
             self.queue_copy_elem(src, i, dst, i);
         }
@@ -5904,9 +6386,65 @@ impl Simulator {
         init: &Expression,
         elem_type: Option<DataType>,
     ) {
+        if let Some(dt) = elem_type.as_ref().filter(|dt| self.is_member_wise_type(dt)) {
+            match &self.unpacked_pattern(init).kind {
+                ExprKind::AssignmentPattern(items) => {
+                    self.store_struct_queue_pattern(scoped_q, dt, items);
+                    return;
+                }
+                ExprKind::Concatenation(parts)
+                    if self.assign_struct_concat(scoped_q, parts.iter().collect()) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
         let width = self.array_bounds_opt(scoped_q).map_or(32, |a| a.2);
         let expand_rows = self.concat_has_non_array_elements(scoped_q);
         self.store_queue_literal(scoped_q, init, elem_type.as_ref(), width, expand_rows);
+    }
+
+    /// §7.2, §10.9.1: initialize a queue or dynamic array of unpacked structs,
+    /// whose elements are read member by member. A replicated item is
+    /// evaluated once and its element copied (§11.4.12.1).
+    fn store_struct_queue_pattern(
+        &mut self,
+        store: &str,
+        dt: &DataType,
+        items: &[AssignmentPatternItem],
+    ) {
+        let mut next = 0usize;
+        let mut copies: Vec<(usize, usize)> = Vec::new();
+        for item in items {
+            let e = item.expr();
+            let (count, exprs) = match &e.kind {
+                ExprKind::Replication(r) => (
+                    self.eval_expr(&r.count).to_u64().unwrap_or(0) as usize,
+                    r.exprs.as_slice(),
+                ),
+                _ => (1, std::slice::from_ref(e)),
+            };
+            if count == 0 {
+                for e in exprs {
+                    self.eval_expr(e);
+                }
+                continue;
+            }
+            for (k, e) in exprs.iter().enumerate() {
+                self.assign_pattern_or_leaf(&format!("{store}[{}]", next + k), dt, e);
+            }
+            let n = exprs.len();
+            copies.extend((n..n * count).map(|k| (next + k, next + k % n)));
+            next += n * count;
+        }
+        self.set_queue_size(store, next as u64);
+        let member = store.rsplit("::").next().unwrap_or(store);
+        let base = super::property_initialization::prop_ident_expr(member);
+        for (to, from) in copies {
+            let from = Self::index_expr(&base, from as i64);
+            self.assign_pattern_or_leaf(&format!("{store}[{to}]"), dt, &from);
+        }
     }
 
     pub(super) fn store_queue_literal(
@@ -5920,6 +6458,24 @@ impl Simulator {
         if let ExprKind::Concatenation(parts) = &Self::unparen(init).kind
             && self.assign_fixed_rows_concat(scoped_q, parts)
         {
+            return;
+        }
+        // §7.4.5, §10.9.1: each item of a collection of arrays is a row.
+        if self.names_coll_of_rows(scoped_q)
+            && let Some(dt) = elem_type
+            && let ExprKind::AssignmentPattern(items) = &self.unpacked_pattern(init).kind
+        {
+            let rows = self.pattern_ordered(items);
+            if self.get_queue_size(scoped_q) < rows.len() as u64 {
+                self.set_queue_size(scoped_q, rows.len() as u64);
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let elem = format!("{scoped_q}[{i}]");
+                if !self.assign_coll_row_item(scoped_q, &elem, dt, row) {
+                    self.assign_pattern_or_leaf(&elem, dt, row);
+                }
+            }
+            self.set_queue_size(scoped_q, rows.len() as u64);
             return;
         }
         // §7.10.1: both the pattern form `'{1,2,3}` and the queue
@@ -6049,9 +6605,11 @@ impl Simulator {
                             out.push((format!("{}.{}", base, sfx), k, dt, sk));
                         }
                     }
-                } else if dims.len() == 1
-                    && let Some(kind) = Self::coll_kind_of(&dims)
-                {
+                } else if let Some(kind) = if dims.len() == 1 {
+                    Self::coll_kind_of(&dims)
+                } else {
+                    Self::nested_seq_kind(&dims).filter(|_| inner.is_none())
+                } {
                     let string_key = self.string_keyed_dim(&dims[0]);
                     out.push((base.to_string(), kind, m.data_type.clone(), string_key));
                 } else if let (Some(inner), Some(tups)) =
@@ -6112,6 +6670,7 @@ impl Simulator {
         )
         .max(1);
         self.register_coll_name(name, kind, w, string_key);
+        self.note_struct_member_shape(name);
     }
 
     /// Empty the collection `name` (§7.5.3/§7.9.3/§7.10.2.7 `delete()`).
@@ -6120,7 +6679,31 @@ impl Simulator {
             StructCollKind::Assoc => {
                 self.eval_builtin_method(name, "delete", &[]);
             }
-            _ => self.set_queue_size(name, 0),
+            _ => {
+                self.drop_seq_rows(name);
+                self.set_queue_size(name, 0);
+            }
+        }
+    }
+
+    /// Unregister the rows of the queue or dynamic array `name` that are
+    /// collections themselves. A staging name is reused for other types, and a
+    /// row left behind made the next one-dimensional member look nested.
+    pub(super) fn drop_seq_rows(&mut self, name: &str) {
+        let n = self.get_queue_size(name);
+        if n == 0 || !self.module.dynamic_arrays.contains(&format!("{name}[0]")) {
+            return;
+        }
+        for i in 0..n {
+            let row = format!("{name}[{i}]");
+            self.drop_seq_rows(&row);
+            self.set_queue_size(&row, 0);
+            self.sig_remove(&Self::name_with_suffix(&row, ".size"));
+            class_metadata!(self.module.dynamic_arrays, remove(&row));
+            class_metadata!(self.module.arrays, remove(&row));
+            class_metadata!(self.module.queue_vars, remove(&row));
+            class_metadata!(self.module.queue_max_sizes, remove(&row));
+            class_metadata!(self.module.assoc_elem_widths, remove(&row));
         }
     }
 
@@ -6133,6 +6716,44 @@ impl Simulator {
             StructCollKind::Assoc => self.copy_assoc_entries(dst, src),
             _ => self.copy_whole_queue(dst, src),
         }
+    }
+
+    /// `copy_coll` for a collection whose element type `elem_dt` is known.
+    /// §7.2/§7.5: an element that is an unpacked struct has no value of its
+    /// own — it is its members, dynamic ones included — so each element is
+    /// copied member by member. Composed storage names (a struct formal's or
+    /// return's staged members) carry no declared type to recover this from.
+    pub(super) fn copy_coll_typed(
+        &mut self,
+        dst: &str,
+        src: &str,
+        kind: StructCollKind,
+        elem_dt: &DataType,
+    ) {
+        if xezim_core::vhdl::enabled() && dst != src
+            && kind != StructCollKind::Assoc
+            && let Some(esu) = self.unpacked_struct_of(elem_dt)
+        {
+            self.copy_struct_elems(dst, src, &esu);
+            return;
+        }
+        self.copy_coll(dst, src, kind);
+    }
+
+    /// Copy the queue / dynamic array of unpacked structs `src` onto `dst`
+    /// element by element, member by member, and set its size.
+    pub(super) fn copy_struct_elems(
+        &mut self,
+        dst: &str,
+        src: &str,
+        esu: &crate::ast::types::StructUnionType,
+    ) {
+        let n = self.get_queue_size(src);
+        for j in 0..n {
+            let (d, s) = (format!("{}[{}]", dst, j), format!("{}[{}]", src, j));
+            self.copy_unpacked_struct(&d, &s, esu);
+        }
+        self.set_queue_size(dst, n);
     }
 
     /// §6.21/§7.2.1: a fresh automatic struct variable `base` of type `su`
@@ -6149,6 +6770,7 @@ impl Simulator {
             let n = format!("{}.{}", base, sfx);
             self.snapshot_queue_local(&n);
             self.register_struct_member_coll_as(&n, kind, &dt, sk);
+            self.note_local_member_shape(base, &sfx, su);
             self.clear_coll(&n, kind);
         }
     }
@@ -6193,10 +6815,51 @@ impl Simulator {
                 || self.has_assoc_entry(&src)
                 || self.ensure_struct_member_coll(&src)
             {
-                self.copy_coll(&dst, &src, kind);
+                self.copy_coll_typed(&dst, &src, kind, &dt);
             }
         }
         self.pending_ret_struct = Some(RET_STRUCT.to_string());
+    }
+
+    /// §10.9.2/§13.4.1: `return '{...}` from a function returning an
+    /// unpacked struct with dynamic members. The packed value of the pattern
+    /// cannot carry those members, so the pattern is assigned to the return
+    /// variable, and that variable is what gets returned (and staged by
+    /// `stage_ret_struct_colls`), exactly as for `f = '{...}; return f;`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn struct_pattern_return_var(&mut self, e: &Expression) -> Option<Expression> {
+        let ExprKind::AssignmentPattern(items) = &e.kind else {
+            return None;
+        };
+        if items.is_empty() || !self.struct_colls_possible() {
+            return None;
+        }
+        let fname = self.func_call_stack.last()?.clone();
+        let rt = self.module.functions.get(&fname)?.return_type.clone();
+        let su = self.unpacked_struct_of(&rt)?;
+        if self.struct_coll_members(&su).is_empty() {
+            return None;
+        }
+        let lvalue = Self::bare_ident_expr(fname, e.span);
+        let assign = crate::ast::stmt::Statement::new(
+            crate::ast::stmt::StatementKind::BlockingAssign {
+                lvalue: lvalue.clone(),
+                rvalue: e.clone(),
+            },
+            e.span,
+        );
+        self.exec_statement(&assign);
+        Some(lvalue)
+    }
+
+    /// The expression naming the variable `name` (a one-segment identifier).
+    pub(super) fn bare_ident_expr(name: String, span: crate::ast::Span) -> Expression {
+        Self::hier_ident_expr(vec![crate::ast::expr::HierPathSegment {
+            name: crate::ast::Identifier { name, span },
+            selects: Vec::new(),
+            scoped: false,
+        }], span)
     }
 
     /// The caller half of `stage_ret_struct_colls`: `dst = f(...)` gets the
@@ -6215,7 +6878,7 @@ impl Simulator {
                 self.register_struct_member_coll_as(&d, kind, &dt, sk);
             }
             self.clear_coll(&d, kind);
-            self.copy_coll(&d, &format!("{}.{}", src, sfx), kind);
+            self.copy_coll_typed(&d, &format!("{}.{}", src, sfx), kind, &dt);
         }
     }
 
@@ -6256,6 +6919,18 @@ impl Simulator {
             let (na, nb) = (self.get_queue_size(a), self.get_queue_size(b));
             if na != nb {
                 return PatCmp::Unequal;
+            }
+            // §7.4.3, §7.6: rows compare by their own sizes and elements.
+            if na > 0 && self.has_dynamic_array(&format!("{a}[0]")) {
+                let mut acc = PatCmp::Equal;
+                for i in 0..na {
+                    acc = acc.and(self.coll_contents_cmp(
+                        &format!("{a}[{i}]"),
+                        &format!("{b}[{i}]"),
+                        mode,
+                    ));
+                }
+                return acc;
             }
             (0..na)
                 .map(|i| {
@@ -6648,7 +7323,7 @@ impl Simulator {
     /// `queue_pop_call`, or a pop of an object's queue property
     /// (`k.q.pop_front()`, `q.pop_back()` in a method of the class), whose
     /// store is `<handle>#q`. Nothing is evaluated but the receiver's handle.
-    fn row_queue_pop_call(&mut self, e: &Expression) -> Option<(String, String)> {
+    pub(super) fn row_queue_pop_call(&mut self, e: &Expression) -> Option<(String, String)> {
         if let Some(found) = self.queue_pop_call(e) {
             return Some(found);
         }
@@ -6739,6 +7414,168 @@ impl Simulator {
         })
     }
 
+    /// §7.10.2: what the array expression `arg` gives a new row `elem` of a
+    /// queue of arrays (`qq.push_back(h.hq[0])`), found before the queue
+    /// changes: a collection to copy, or the elements themselves for a slice
+    /// and for a fixed-size row. The operand can be a variable, a local, a
+    /// class property or a row of any of them. `None` for any other argument.
+    pub(super) fn pushed_row_source(&mut self, elem: &str, arg: &Expression) -> Option<PushedRow> {
+        let arg = Self::unparen(arg);
+        if !matches!(
+            arg.kind,
+            ExprKind::Ident(_)
+                | ExprKind::Index { .. }
+                | ExprKind::MemberAccess(_)
+                | ExprKind::RangeSelect(_)
+                | ExprKind::Conditional { .. }
+        ) || !elem.ends_with(']')
+        {
+            return None;
+        }
+        let (coll_row, fixed_row) = match self.coll_shape_at(elem) {
+            Some((shape, depth)) if depth >= 1 => match shape.dims.get(depth) {
+                Some(Dim::Queue | Dim::Dyn) => (true, false),
+                Some(Dim::Fixed(_)) => (false, depth + 1 == shape.dims.len()),
+                _ => (false, false),
+            },
+            _ => (false, false),
+        };
+        if !coll_row && !fixed_row {
+            return None;
+        }
+        // §11.4.11: a conditional gives its selected operand.
+        if matches!(arg.kind, ExprKind::Conditional { .. }) {
+            let selected = self.selected_aggregate_rhs(None, arg)?;
+            return self.pushed_row_source(elem, &selected);
+        }
+        // §7.10.1, §11.4.2: `$` is the last index of the selected queue, and
+        // an index with a side effect is evaluated once.
+        let frozen = self.rewrite_lvalue_index_side_effects(arg);
+        let mut arg = std::borrow::Cow::Borrowed(frozen.as_ref().unwrap_or(arg));
+        if let ExprKind::Index { expr, index } = &arg.kind
+            && !matches!(index.kind, ExprKind::Number(_))
+            && self
+                .array_operand_name(expr)
+                .is_some_and(|n| !self.is_associative_array(&n))
+        {
+            let index = self.capture_index_literal(index, expr);
+            let kind = ExprKind::Index {
+                expr: expr.clone(),
+                index: Box::new(index),
+            };
+            arg = std::borrow::Cow::Owned(Expression::new(kind, arg.span));
+        }
+        let arg = &*arg;
+        if coll_row && !matches!(arg.kind, ExprKind::RangeSelect(_)) {
+            let src = match &arg.kind {
+                ExprKind::Index { .. } => self.indexed_coll_name_gated(arg).or_else(|| {
+                    self.assoc_subcollection_operand(arg, |d| matches!(d, Dim::Queue | Dim::Dyn))
+                }),
+                _ => self.array_operand_name(arg),
+            }?;
+            return self
+                .has_dynamic_array(&src)
+                .then_some(PushedRow::Collection(src));
+        }
+        if let ExprKind::Index { expr, index } = &arg.kind
+            && let Some(coll) = self.array_operand_name(expr)
+            && let Some((shape, depth)) = self.coll_shape_at(&coll)
+            && depth + 2 == shape.dims.len()
+            && let Dim::Fixed(Some(bounds)) = shape.dims[depth + 1]
+        {
+            let row = self.eval_expr(index).to_index()?;
+            let vals = Self::labels_in_order(bounds)
+                .into_iter()
+                .filter_map(|j| self.get_signal_value_by_name(&format!("{coll}[{row}][{j}]")))
+                .collect();
+            return Some(PushedRow::Elements(vals));
+        }
+        let vals = self.unpacked_concat_operand_values(vec![arg], true, None);
+        (!vals.is_empty()).then_some(PushedRow::Elements(vals))
+    }
+
+    /// The elements of a pattern or concatenation pushed as the innermost
+    /// row `elem`, read before the queue's rows move (§13.5.1). `None` for
+    /// rows of arrays or unpacked structs, which are stored item by item.
+    pub(super) fn pushed_row_literal(&mut self, elem: &str, arg: &Expression) -> Option<PushedRow> {
+        let (shape, depth) = self.coll_shape_at(elem)?;
+        if depth == 0
+            || depth + 1 != shape.dims.len()
+            || !matches!(shape.dims[depth], Dim::Queue | Dim::Dyn)
+            || self.queue_elem_struct(elem).is_some()
+        {
+            return None;
+        }
+        let vals = match &self.unpacked_pattern(arg).kind {
+            ExprKind::AssignmentPattern(items) => self
+                .pattern_ordered(items)
+                .into_iter()
+                .map(|e| self.eval_expr(e))
+                .collect(),
+            ExprKind::Concatenation(parts) => {
+                let expand_rows = self.concat_has_non_array_elements(elem);
+                self.unpacked_concat_operand_values(parts.iter().collect(), expand_rows, None)
+            }
+            _ => return None,
+        };
+        Some(PushedRow::Elements(vals))
+    }
+
+    /// The index labels of a dimension declared `[left:right]`, left first.
+    fn labels_in_order((left, right): (i64, i64)) -> Vec<i64> {
+        if left > right {
+            (right..=left).rev().collect()
+        } else {
+            (left..=right).collect()
+        }
+    }
+
+    /// Record that the new row `elem` of a queue of arrays is a queue or a
+    /// dynamic array, as its declaration says (§7.4.5). Returns the kind of
+    /// the row's dimension.
+    pub(super) fn register_new_row(&mut self, elem: &str) -> Option<Dim> {
+        let (shape, depth) = self.coll_shape_at(elem)?;
+        let dim = shape.dims.get(depth)?.clone();
+        let kind = match dim {
+            Dim::Dyn => StructCollKind::Dynamic,
+            Dim::Queue => StructCollKind::Queue,
+            _ => return Some(dim),
+        };
+        let width = elem
+            .rfind('[')
+            .and_then(|p| self.array_bounds_opt(&elem[..p]))
+            .map_or(32, |(_, _, w)| w);
+        self.register_coll_name(elem, kind, width, false);
+        Some(dim)
+    }
+
+    /// Give the row `elem` the contents found by [`Self::pushed_row_source`].
+    pub(super) fn store_pushed_row(&mut self, elem: &str, row: PushedRow) {
+        let Some(dim) = self.register_new_row(elem) else {
+            return;
+        };
+        match row {
+            PushedRow::Collection(src) => {
+                let n = self.get_queue_size(&src);
+                self.set_queue_size(elem, n);
+                self.copy_whole_queue(elem, &src);
+            }
+            PushedRow::Elements(vals) => {
+                let labels = match dim {
+                    Dim::Fixed(Some(bounds)) => Self::labels_in_order(bounds),
+                    _ => {
+                        self.set_queue_size(elem, vals.len() as u64);
+                        (0..vals.len() as i64).collect()
+                    }
+                };
+                for (j, v) in labels.into_iter().zip(vals) {
+                    let v = self.fit_queue_push_elem(elem, v);
+                    self.set_signal_value_by_name(&format!("{elem}[{j}]"), v);
+                }
+            }
+        }
+    }
+
     /// Store `arg` into queue element `elem`. An UNPACKED-STRUCT element keeps
     /// each member in its own signal, so writing one packed value (what
     /// `push_back` used to do) loses every member.
@@ -6752,6 +7589,12 @@ impl Simulator {
             && let Some(canon) = self.event_handle_capture_key(arg)
         {
             self.set_signal_value_by_name(elem, Value::from_string(&canon));
+            return;
+        }
+        if self.has_coll_rows
+            && let Some(row) = self.pushed_row_source(elem, arg)
+        {
+            self.store_pushed_row(elem, row);
             return;
         }
         // §7.4.5: a queue of FIXED arrays (`int q[$][4]`) stores each row's
@@ -6926,6 +7769,8 @@ impl Simulator {
         }
         if let Some(su) = self.queue_elem_struct(obj_name) {
             if Self::spreads_member_wise(&su) {
+                // §11.4.11: a conditional stores its selected operand.
+                let arg = self.struct_cond_operand(arg).unwrap_or(arg);
                 if let ExprKind::AssignmentPattern(items) = &self.unpacked_pattern(arg).kind {
                     if !items.is_empty() {
                         self.assign_pattern_into_struct(elem, &su, items);
@@ -6996,8 +7841,14 @@ impl Simulator {
                 // queue copies (`q2 = q`) and foreach loops with its string
                 // members intact. Storing only the packed scalar left every
                 // leaf-based consumer reading "".
+                // The result's dynamic members travel through the return
+                // staging, as for `r = make(...)`.
+                if xezim_core::vhdl::enabled() { self.pending_ret_struct = None; }
                 let v = self.queue_eval_arg(obj_name, arg);
                 self.spread_into_unpacked_struct(elem, &su, &v);
+                if xezim_core::vhdl::enabled() && self.pending_ret_struct.is_some() {
+                    self.copy_ret_struct_colls(elem, &su);
+                }
                 // Keep the packed view even when no leaves can be laid out.
                 // The argument has already run; falling through would repeat
                 // its side effects (§13.5.1).
@@ -8371,6 +9222,10 @@ impl Simulator {
             let mut wrote = false;
             for item in items {
                 if let AssignmentPatternItem::Default(e) = item {
+                    if self.capture_compound_default(base, e) {
+                        wrote = true;
+                        continue;
+                    }
                     let v = match self.assoc_elem_width(base) {
                         Some(w) if w > 0 => self.eval_expr_ctx(e, w),
                         _ => self.eval_expr(e),
@@ -10240,6 +11095,7 @@ impl Simulator {
             return None;
         }
         let rows_are_colls = depth + 1 < shape.dims.len();
+        let row_is_seq = matches!(shape.dims.get(depth + 1), Some(Dim::Queue | Dim::Dyn));
         match shape.dims.get(depth)? {
             Dim::Queue | Dim::Dyn if rows_are_colls => {
                 self.p_top_level = false;
@@ -10250,6 +11106,10 @@ impl Simulator {
                 let parts: Vec<String> = (0..n)
                     .map(|i| {
                         let row = format!("{name}[{i}]");
+                        // A row never written has no store yet: it is empty.
+                        if row_is_seq && !self.has_dynamic_array(&row) {
+                            return "'{}".to_string();
+                        }
                         self.render_p_var(&row).unwrap_or_else(|| "'{}".to_string())
                     })
                     .collect();
@@ -10284,6 +11144,16 @@ impl Simulator {
             .then(|| self.class_prop_elem_type(cd, name).cloned())
             .flatten()
         })
+    }
+
+    /// §7.4.5: the element type of a row of a struct member that is a queue
+    /// or dynamic array of others (`<h>#s.d[0]`).
+    fn struct_member_row_type(&self, name: &str) -> Option<DataType> {
+        if !name.ends_with(']') || !name.contains('.') {
+            return None;
+        }
+        let (dt, dims, depth) = self.struct_member_path_decl(name)?;
+        (depth < dims.len() && Self::nested_seq_kind(&dims).is_some()).then_some(dt)
     }
 
     pub(super) fn render_p_var(&mut self, name: &str) -> Option<String> {
@@ -10325,7 +11195,8 @@ impl Simulator {
                 Some(_) => None,
                 None => self
                     .p_elem_type(name)
-                    .or_else(|| self.bare_static_coll_elem_type(name)),
+                    .or_else(|| self.bare_static_coll_elem_type(name))
+                    .or_else(|| self.struct_member_row_type(name)),
             };
             let parts: Vec<String> = match elem_dt {
                 Some(dt) => (0..sz)

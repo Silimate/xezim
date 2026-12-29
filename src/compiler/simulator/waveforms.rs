@@ -772,9 +772,11 @@ impl Simulator {
         if self.signal_real.get(id).copied().unwrap_or(false) {
             return VcdVarKind::Real;
         }
-        // An array element (`mem[0]`) inherits its base's declared type.
-        let base = match name.find('[') {
-            Some(p) => &name[..p],
+        // Strip selects only on the leaf. In lane[1].g the index belongs
+        // to the scope, and g is the iteration's implicit parameter (§27.4).
+        let leaf = name.rsplit('.').next().unwrap_or(name);
+        let base = match leaf.find('[') {
+            Some(p) => &name[..name.len() - leaf.len() + p],
             None => name,
         };
         match self.module.var_decl_types.get(base) {
@@ -1330,7 +1332,22 @@ impl Simulator {
     /// Flush every active dump writer for this time slot, then retire the
     /// shared dirty set. The writers only READ `dump_dirty` (they each need the
     /// same list), so the clear + epoch bump happens exactly once, here.
+    #[inline]
     pub(super) fn dump_write_changes(&mut self) {
+        // Idle: no dump, trace or coverage is open, so the body below does nothing.
+        if (!self.vcd_enabled || self.vcd_writer.is_none() || self.vcd_limit_hit)
+            && self.xtrace_writer.is_none()
+            && self.fst_writer.is_none()
+            && self.code_cov.is_none()
+            && !self.dump_dirty_active
+        {
+            return;
+        }
+        self.dump_write_changes_slow()
+    }
+
+    #[inline(never)]
+    fn dump_write_changes_slow(&mut self) {
         self.vcd_write_changes();
         if self.xtrace_writer.is_some() {
             self.xtrace_write_changes();
@@ -1367,6 +1384,9 @@ impl Simulator {
         };
         if due {
             self.dump_write_changes();
+        }
+        if !self.port_dumps.is_empty() {
+            self.evcd_slot_end();
         }
     }
 

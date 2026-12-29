@@ -253,7 +253,7 @@ impl Simulator {
                     | crate::ast::decl::ClassMethodKind::Extern(fd)
                     | crate::ast::decl::ClassMethodKind::PureVirtual(fd) = &cm.kind
                     {
-                        if Self::is_string_data_type(&fd.return_type) {
+                        if Self::is_string_data_type(self.resolve_dt_ref(&fd.return_type)) {
                             string_methods.insert(name.clone());
                         }
                     }
@@ -727,6 +727,11 @@ impl Simulator {
         }
         let layout = std::rc::Rc::new(self.class_layout(chain, &base_props));
         let t = std::rc::Rc::new(InstTemplate {
+            root_without_initializers: chain.len() == 1
+                && chain[0].extends.is_none()
+                && chain[0].property_inits.is_empty(),
+            has_constructor: chain[0].methods.contains_key("new"),
+            scan_prop_widths: has_value_params || chain.iter().any(|c| !c.typedef_targets.is_empty()),
             chain: chain.to_vec(),
             base_props,
             property_seed_keys,
@@ -1577,22 +1582,26 @@ impl Simulator {
         }
     }
 
-    /// The call plan of `method` (see `MethodCallPlan`).
+    /// The call plan of `method`, which `class` defines (see `MethodCallPlan`).
     pub(super) fn method_call_plan(
         &self,
+        class: &str,
         method: &Arc<crate::ast::decl::ClassMethod>,
     ) -> std::rc::Rc<MethodCallPlan> {
         let key = Arc::as_ptr(method) as usize;
         if let Some(p) = self.method_plans.borrow().get(&key) {
             return p.clone();
         }
-        let plan = std::rc::Rc::new(self.build_method_call_plan(method));
+        let plan = std::rc::Rc::new(self.build_method_call_plan(class, method));
         self.method_plans.borrow_mut().insert(key, plan.clone());
         plan
     }
 
+    /// The call plan of `method`, which class `cname` defines, built anew;
+    /// `method_call_plan` keeps it.
     pub(super) fn build_method_call_plan(
         &self,
+        cname: &str,
         method: &Arc<crate::ast::decl::ClassMethod>,
     ) -> MethodCallPlan {
         use crate::ast::decl::ClassMethodKind;
@@ -1690,8 +1699,12 @@ impl Simulator {
                     // too; a path that falls off the end must yield null, not
                     // x (UVM's `find_wrapper_by_name` does this for an unknown
                     // name).
-                    two_state: super::elaborate::is_type_two_state(rt)
-                        || class.is_some()
+                    // §6.18: a typedef'd 2-state type starts at 0, through the
+                    // typedefs of the class that declares the method.
+                    two_state: class.is_some()
+                        || self
+                            .return_var_two_state(rt, Some(cname), None)
+                            .unwrap_or_else(|| super::elaborate::is_type_two_state(rt))
                         || Self::dt_is_class_handle(rt, &self.module),
                     class,
                     collection: self.fn_returns_collection(rt)
@@ -1722,6 +1735,15 @@ impl Simulator {
         }
         MethodCallPlan {
             _method: method.clone(),
+            calls_super_new: match &method.kind {
+                ClassMethodKind::Function(f) if ret_name == Some("new") => {
+                    Self::stmts_call_super_new(&f.items)
+                }
+                ClassMethodKind::Task(t) if t.name.name.name == "new" => {
+                    Self::stmts_call_super_new(&t.items)
+                }
+                _ => false,
+            },
             type_gen: self.type_tables_gen,
             ports,
             ret,
@@ -1846,7 +1868,6 @@ impl Simulator {
         };
         if name.has_scope()
             || self.module.classes.contains_key(&name.name.name)
-            || self.module.typedef_types.contains_key(&name.name.name)
         {
             return None;
         }
@@ -2388,7 +2409,13 @@ impl Simulator {
         self.this_stack.push(Some(handle));
         let binding = self.type_param_concrete_in(dt, cname);
         self.this_stack.pop();
-        self.bound_typedef_dt(&binding?)
+        let bound = binding?;
+        self.bound_typedef_dt(&bound).or_else(|| {
+            // An unrelated outer typedef must not supply the formal's
+            // shape when the receiver binds a built-in type of its own.
+            self.module.typedefs.contains_key(&name.name.name)
+                .then(|| self.resolve_type_binding_dt(&bound)).flatten()
+        })
     }
 
     /// §8.25, §13.5.1: classify the method's declared type using its
@@ -2477,7 +2504,7 @@ impl Simulator {
                         self.method_plans
                             .borrow_mut()
                             .remove(&(Arc::as_ptr(&method) as usize));
-                        let p = self.method_call_plan(&method);
+                        let p = self.method_call_plan(cname, &method);
                         if let Some(c) = found_plan.as_ref() {
                             *c.borrow_mut() = Some(p.clone());
                         }
@@ -3716,7 +3743,7 @@ impl Simulator {
                                         .is_some_and(|target| std::sync::Arc::ptr_eq(target, cd))
                             })
                         })
-                        && !self.constructor_calls_super_new(cname)
+                        && !plan.calls_super_new
                     {
                         self.initialize_implicit_constructor_base(handle, cname);
                         self.initialize_pending_class_properties(handle, cname);

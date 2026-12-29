@@ -20,6 +20,7 @@
 <p align="center">
   <a href="docs/user-guide.md">User guide</a> ·
   <a href="docs/command-line.md">Command line</a> ·
+  <a href="docs/vhdl-guide.md">VHDL</a> ·
   <a href="docs/uvm-guide.md">UVM</a> ·
   <a href="docs/dpi-guide.md">DPI &amp; VPI</a> ·
   <a href="NOTES.md">Release notes</a> ·
@@ -51,6 +52,7 @@
 - Event-driven simulation with the full IEEE 1800 scheduling regions
 - UDPs, drive strengths, specify-block delays and timing checks
 - SDF back-annotation through `--sdf` and `$sdf_annotate`
+- Opt-in [VHDL and mixed-language simulation](docs/vhdl-guide.md) with `--ena-vhd`
 - IEEE 1801 [power intent](docs/upf-guide.md), including supply switching,
   isolation, retention and collection corruption
 
@@ -123,6 +125,22 @@ The [feature list](docs/features.md) has the details.
 Recompile previously saved compiled designs when upgrading. See the
 [release notes](NOTES.md) for library macro options and the complete changes.
 
+## Recent changes on main
+
+- The standard build can run [VHDL and mixed-language designs](#try-vhdl-and-mixed-language-simulation)
+  with `--ena-vhd`. A SystemVerilog testbench can read VHDL record arrays
+  as packed vectors. Verilog and SystemVerilog remain the default.
+- Associative arrays preserve struct keys in `foreach` loops. Writes into
+  struct elements create entries that `exists()` and `num()` can see.
+  See [associative arrays of structs](docs/user-guide.md#associative-arrays-of-structs).
+- Signed and wide selects use the correct bit labels. Partial net release
+  preserves the force on the remaining bits, and writes through a `ref`
+  argument can wake a waiting fork before the task returns.
+  See [selects and procedural timing](docs/user-guide.md#selects-and-procedural-timing).
+- `--tee` keeps the console streams visible, saves a transcript, and
+  preserves the exit status when a signal stops the run.
+  See [saving a transcript](docs/user-guide.md#saving-a-transcript).
+
 ## What Xezim does
 
 Xezim reads Verilog and SystemVerilog source files and simulates them. It
@@ -139,11 +157,17 @@ gate-level netlist with SDF timing, or a full UVM environment.
 
 ## Quick start
 
+Install the [build prerequisites](docs/building.md#requirements), then
+build the simulator and add it to the current shell's search path.
+
 ```bash
 git clone https://github.com/aionhw/xezim.git
 cd xezim
-cargo build --release          # or ./scripts/build-pgo.sh for a profile-guided build
+cargo build --release --bin xezim
+export PATH="$PWD/target/release:$PATH"
 ```
+
+Save this counter as `counter.sv`.
 
 ```systemverilog
 // counter.sv
@@ -160,23 +184,53 @@ module counter_tb;
 endmodule
 ```
 
+Run `xezim counter.sv`. After the version and Git revision, expect these lines.
+
 ```text
-$ ./target/release/xezim counter.sv
 t=15 count=0
 t=25 count=1
 t=35 count=2
 Simulation finished at time 35 ($finish called)
 ```
 
-A UVM testbench needs only the UVM sources on the command line:
+To save the same output while watching it in the terminal, run
+`xezim --tee run.log counter.sv`. The [user guide](docs/user-guide.md#checking-and-reusing-a-design)
+shows how to check syntax and save a compiled design for later runs.
+
+### Run a UVM testbench
+
+Set `XEZIM_UVM_DIR` to a UVM release directory containing
+`src/uvm_pkg.sv`. The `-uvm` flag adds the package and include path.
+Try the [sample testbench](tests/uvm/uvm_complete_test.sv) from the
+repository root.
 
 ```bash
-xezim -s top -I $UVM/src $UVM/src/uvm_pkg.sv <design and testbench files> \
-      +UVM_TESTNAME=my_test
+export XEZIM_UVM_DIR=/path/to/UVM/1.2
+xezim -uvm -s top tests/uvm/uvm_complete_test.sv
 ```
 
-See the [user guide](docs/user-guide.md) and the
-[UVM guide](docs/uvm-guide.md) for more.
+The test finishes at time 100 with zero UVM errors and fatal reports.
+For your own testbench, replace the sample file with `-f files.f` and
+select a test with `+UVM_TESTNAME=my_test`. See the [UVM guide](docs/uvm-guide.md)
+for library selection and file lists.
+
+### Try VHDL and mixed-language simulation
+
+Xezim accepts Verilog and SystemVerilog by default. Pass `--ena-vhd` on
+each VHDL or mixed-language invocation. These examples run from the
+repository root after the release build above.
+
+```bash
+./target/release/xezim --ena-vhd tests/vhdl/designs/nested_record_drivers.vhd
+./target/release/xezim --ena-vhd tests/vhdl/mixed/mixed_packed_record_array.sv \
+    tests/vhdl/mixed/mixed_packed_record_array.vhd
+```
+
+The first design reports `PASS` at 5 ns after one driver releases
+the conflicting bits. The second prints the VHDL record array from
+SystemVerilog, including `x` and `z` values. See the
+[VHDL quick reference](docs/user-guide.md#vhdl-designs) for file lists,
+language revisions and compiled designs.
 
 ## Performance
 
@@ -242,7 +296,8 @@ a module whose class has 128 constraint expressions at 44 MiB instead of
 | Guide | Contents |
 |---|---|
 | [Supported features](docs/features.md) | Language, UVM, coverage, debug and integration features in detail |
-| [User guide](docs/user-guide.md) | Running simulations, waveforms, checkpoints, design cache, memory diagnostics, native compilation, timescales, sources written for other simulators |
+| [VHDL guide](docs/vhdl-guide.md) | VHDL-2008, selected VHDL-2019 features, design libraries and mixed-language simulation |
+| [User guide](docs/user-guide.md) | Running simulations, saving transcripts, SystemVerilog examples, waveforms, checkpoints, caching and troubleshooting |
 | [Command-line reference](docs/command-line.md) | Every option and environment variable, and the spellings of other simulators that Xezim accepts |
 | [UVM guide](docs/uvm-guide.md) | Running UVM testbenches, supported features, UVM's DPI-C library |
 | [DPI and VPI guide](docs/dpi-guide.md) | Loading C and C++ libraries, the VPI surface |

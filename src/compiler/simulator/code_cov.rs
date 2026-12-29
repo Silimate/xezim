@@ -30,6 +30,9 @@
 //! masked. An item of a continuous assignment or at the top level of a
 //! combinational block also counts the transient states its inputs went
 //! through since its last evaluation (`Simulator::cov_replay`).
+mod access;
+mod database;
+pub(super) use access::Control;
 use super::fsm_cov::{FSM_MARK, FsmCov, FsmRow};
 use super::*;
 use crate::ast::Span;
@@ -56,6 +59,24 @@ const KIND_NAMES: [&str; 6] = [
     "fsm",
 ];
 type Tallies = [Tally; KIND_NAMES.len()];
+
+/// `$coverage_get`/`$coverage_get_max`/`$coverage_control` coverage types
+/// (IEEE 1800 §40.3.2). Branch, condition, expression and FSM
+/// transition have no `SV_COV_*` constant and are not mapped here.
+pub const SV_COV_ASSERTION: i64 = 20;
+pub const SV_COV_FSM_STATE: i64 = 21;
+pub const SV_COV_STATEMENT: i64 = 22;
+pub const SV_COV_TOGGLE: i64 = 23;
+/// `$coverage_control` commands (§40.3.2.1).
+pub const SV_COV_START: i64 = 0;
+pub const SV_COV_STOP: i64 = 1;
+pub const SV_COV_RESET: i64 = 2;
+pub const SV_COV_CHECK: i64 = 3;
+/// `$coverage_control` status return codes (§40.3.2.1).
+pub const SV_COV_ERROR: i64 = -1;
+pub const SV_COV_NOCOV: i64 = 0;
+pub const SV_COV_OK: i64 = 1;
+pub const SV_COV_PARTIAL: i64 = 2;
 
 /// `$__xz_cov(<n>)`: counts counter `n` (a statement or a branch arm).
 pub(crate) const HIT_TASK: &str = "$__xz_cov";
@@ -2429,6 +2450,7 @@ impl Instr<'_> {
             kind @ (StatementKind::Null
             | StatementKind::ParamDecl { .. }
             | StatementKind::Typedef(_)
+            | StatementKind::Import(_)
             | StatementKind::Coverpoint { .. }
             | StatementKind::Cross { .. }
             | StatementKind::ScopePop
@@ -4961,6 +4983,7 @@ impl Simulator {
         if c >= FSM_MARK {
             return self.fsm_mark(c - FSM_MARK);
         }
+        if self.coverage_control.counters.contains(&c) {return;}
         if let Some(h) = self.code_cov_hits.get_mut(c as usize) {
             *h += 1;
         }
@@ -4971,6 +4994,7 @@ impl Simulator {
     /// FSM markers need no undoing: they repeat the same marks on the rerun.
     #[inline(never)]
     pub(super) fn ts_cov_hit(&mut self, c: u32) {
+        if self.coverage_control.counters.contains(&c) {return;}
         self.cov_count(c);
         if c < FSM_MARK {
             self.ts_save_list.push((c | TS_SAVE_COV, 0, 0));
@@ -4979,8 +5003,8 @@ impl Simulator {
 
     /// Count a coverage marker's counter (interpreter side).
     pub(super) fn cov_hit(&mut self, arg: Option<&Expression>) {
-        if let Some(c) = arg.and_then(marker_id) {
-            self.cov_count(c);
+        if let Some(id) = arg.and_then(marker_id) {
+            self.cov_count(id);
         }
     }
 
@@ -5777,6 +5801,12 @@ impl Simulator {
                 if module.parameters.contains_key(n) || inst_paths.contains(n) {
                     return false;
                 }
+                // The nets elaboration adds to carry delays (`<net>$drv<k>`,
+                // `<net>$netdrv`, a trireg's `<net>$chargedrv`) are not design
+                // objects, as in waveform dumps and VPI scope listings.
+                if xezim_core::elaborate::is_delay_stage_net(n) {
+                    return false;
+                }
                 if module.arrays.contains_key(n)
                     || module.arrays_nd.contains_key(n)
                     || module.dynamic_arrays.contains(n)
@@ -6406,6 +6436,7 @@ impl Simulator {
                     _ => continue,
                 }
             };
+            if self.coverage_control.toggles.contains(&k) {continue;}
             let id = t.ids[k] as usize;
             let width = t.width[k] as usize;
             if width <= 64 {
@@ -6426,6 +6457,58 @@ impl Simulator {
                     t.sample(k, v, x, w, now);
                 }
             }
+        }
+    }
+
+    /// On START after a STOP, refresh each tracked toggle word's baseline to
+    /// the signal's current value without crediting rise/fall or time. While
+    /// collection was stopped, `cov_toggle_sample` did not run, so the stored
+    /// previous value is stale; the first post-START sample would otherwise
+    /// count transitions that happened during the stop.
+    fn cov_toggle_resync(&mut self, ids: &std::collections::BTreeSet<usize>) {
+        let Some(t) = self.code_cov.as_mut().and_then(|c| c.toggle.as_mut()) else {
+            return;
+        };
+        let now = self.time;
+        for &k in ids {
+            let id = t.ids[k] as usize;
+            let width = t.width[k] as usize;
+            let w0 = t.word0[k] as usize;
+            if width <= 64 {
+                let (v, x) = match self.signal_inline_bits.get(id) {
+                    Some(sl) => (sl[0], sl[1]),
+                    None => self.signal_table[id].raw_bits(),
+                };
+                let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                let v = v & mask;
+                let x = x & mask;
+                t.words[w0] = Word { v, x, at: now, bv: v, bx: x };
+            } else {
+                for w in 0..width.div_ceil(64) {
+                    let n = (width - w * 64).min(64);
+                    let (v, x) = self.signal_table[id].slice_bits_swar(w * 64, n);
+                    t.words[w0 + w] = Word { v, x, at: now, bv: v, bx: x };
+                }
+            }
+        }
+    }
+
+    /// A signed 32-bit `$coverage_control` status return.
+    fn cov_status(n: i64) -> Value {
+        let mut v = Value::from_u64(n as u64, 32);
+        v.is_signed = true;
+        v
+    }
+
+    /// `$set_coverage_db_name(<name>)`: redirect the coverage DB output file.
+    /// Empty name leaves the current/default path in place.
+    pub(super) fn cov_set_db_name(&mut self, args: &[Expression]) {
+        let name = args
+            .first()
+            .map(|a| self.eval_expr(a).to_sv_string())
+            .unwrap_or_default();
+        if !name.trim().is_empty() {
+            super::code_cov::set_coverage_db_path(std::path::PathBuf::from(name));
         }
     }
 

@@ -5,34 +5,40 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// What `ts_fallback_enter` replaced: the resolve hint, the timescale scope,
+/// the running process and the activation scope.
+pub(super) type TsFallbackScope = (Option<String>, Option<String>, Option<usize>, Option<String>);
+
 /// A full-width mask `Value` with 1-bits in `low..=high` (inclusive), used to
 /// mark the affected bits of a partial (bit/range) NBA so the NBA-region
 /// commit writes only them (#1872 P1 item 5).
 pub(super) fn nba_range_mask(sig_w: u32, low: i64, high: i64) -> Value {
     let mut m = Value::zero(sig_w);
-    let max = sig_w.saturating_sub(1) as i64;
-    let l = low.max(0) as usize;
-    let h = high.max(0).min(max) as usize;
-    for i in l..=h {
-        m.set_bit_code(i, 1);
-    }
+    mark_nba_range(&mut m, low, high);
     m
 }
 
-/// Union `low..=high` into `entry.mask`. A previous WHOLE-vector entry (mask
-/// `None`) already determines every bit, so it stays `None` — the partial
-/// just patches that entry's value bits; only an existing PARTIAL mask grows.
+/// Mark only the intersection with the destination (§11.5.1). The
+/// end-exclusive bound keeps a wholly negative select away from bit 0.
+#[inline]
+fn mark_nba_range(mask: &mut Value, low: i64, high: i64) {
+    let end = (high.saturating_add(1)).clamp(0, i64::from(mask.width)) as usize;
+    let mut pos = low.max(0) as usize;
+    while pos < end {
+        let n = (end - pos).min(64);
+        mask.splice_bits64(pos, u64::MAX, 0, n);
+        pos += n;
+    }
+}
+
+/// Union a partial write into the pending mask. A previous whole-vector
+/// write already determines every bit and keeps its absent mask.
 pub(super) fn nba_mask_union_range(entry: &mut NbaFast, sig_w: u32, low: i64, high: i64) {
     if let Some(m) = &mut entry.mask {
         if m.width != sig_w {
             *m = m.resize(sig_w);
         }
-        let max = sig_w.saturating_sub(1) as i64;
-        let l = low.max(0) as usize;
-        let h = high.max(0).min(max) as usize;
-        for i in l..=h {
-            m.set_bit_code(i, 1);
-        }
+        mark_nba_range(m, low, high);
     }
 }
 
@@ -64,7 +70,7 @@ Insn::LoadClassMember(..) | Insn::StoreClassMember(..) => {
     debug_assert!(false, "class-member insn in isolated comb exec");
     break;
 }
-Insn::LoadCollElem(..) | Insn::StoreCollElem(..) => {
+Insn::NbaMember(..) | Insn::LoadCollElem(..) | Insn::StoreCollElem(..) => {
     debug_assert!(false, "collection-elem insn in isolated comb exec");
     break;
 }
@@ -974,10 +980,20 @@ impl Simulator {
                 Insn::RealToInt(reg) => real_to_int_reg(&mut vm_regs[*reg as usize]),
                 // These should never appear in parallel-eligible blocks
                 Insn::StmtFallback(..)
+                | Insn::AppendStruct(..)
+                | Insn::NewSequence(..)
+                | Insn::ClassParameter(..)
+                | Insn::FlushChannels(..)
+                | Insn::Urandom(..)
+                | Insn::DynamicBits(..)
+                | Insn::InsideEq(..)
+                | Insn::BitQuery(..)
+                | Insn::LoadVifSignal(..)
                 | Insn::EvalExprFallback(..)
                 | Insn::TimeRead(..)
                 | Insn::RealMath(..)
                 | Insn::NbaAssignDelayedReg(..)
+                | Insn::FormatWrite(..)
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
@@ -1239,9 +1255,9 @@ impl Simulator {
                     let mut handled = false;
                     if w > 0 && w <= 64 && signal_widths[id] == w {
                         let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-                        let (sv, sx) = vm_regs[*val_reg as usize].raw_bits();
+                        let (sv, sx) = vm_regs[*val_reg as usize].raw_bits_fast();
                         let (sv, sx) = (sv & mask, sx & mask);
-                        let (dv, dx) = view[id].raw_bits();
+                        let (dv, dx) = view[id].raw_bits_fast();
                         if sv == (dv & mask) && sx == (dx & mask) {
                             handled = true;
                         } else if view[id].set_inline_bits(sv, sx) {
@@ -1322,6 +1338,15 @@ impl Simulator {
                         pc += 1;
                         continue;
                     };
+                    // §11.5.1: a range that starts below bit 0 and ends in
+                    // the vector writes only its bits from 0 up. The
+                    // conversion below wraps the negative bound into a range
+                    // of 2**32 bits, so the block runs on the main thread,
+                    // whose `exec_insns` arm clips it.
+                    if hi.min(lo) < 0 && hi.max(lo) >= 0 {
+                        unsupported = true;
+                        break;
+                    }
                     let (hi, lo) = (hi as u32, lo as u32);
                     let (low, high) = if hi >= lo { (lo, hi) } else { (hi, lo) };
                     let w = high - low + 1;
@@ -1612,10 +1637,20 @@ impl Simulator {
                 | Insn::NbaAssignArrayRange(..)
                 | Insn::BlockingAssignArrayRange(..)
                 | Insn::StmtFallback(..)
+                | Insn::AppendStruct(..)
+                | Insn::NewSequence(..)
+                | Insn::ClassParameter(..)
+                | Insn::FlushChannels(..)
+                | Insn::Urandom(..)
+                | Insn::DynamicBits(..)
+                | Insn::InsideEq(..)
+                | Insn::BitQuery(..)
+                | Insn::LoadVifSignal(..)
                 | Insn::EvalExprFallback(..)
                 | Insn::TimeRead(..)
                 | Insn::RealMath(..)
                 | Insn::NbaAssignDelayedReg(..)
+                | Insn::FormatWrite(..)
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
@@ -1730,7 +1765,7 @@ impl Simulator {
     #[inline(never)]
     pub(super) fn ts_fallback_enter(
         &mut self,
-    ) -> Option<(Option<String>, Option<String>, Option<usize>)> {
+    ) -> Option<TsFallbackScope> {
         let e = self.ts_cur_eidx as usize;
         if e == u32::MAX as usize {
             return None;
@@ -1752,6 +1787,10 @@ impl Simulator {
             )
         });
         let prev_hint = self.name_resolve_hint.borrow().clone();
+        let prev_act = match entry {
+            Some(en) => self.enter_comb_scope(en),
+            None => self.activation_scope.borrow().clone(),
+        };
         let prev_ts = self.timescale_scope_override.take();
         let prev_pid = always_pid.map(|pid| std::mem::replace(&mut self.current_pid, pid));
         self.set_m_block_scope(hint.as_deref());
@@ -1765,16 +1804,17 @@ impl Simulator {
         } else {
             hint
         };
-        Some((prev_hint, prev_ts, prev_pid))
+        Some((prev_hint, prev_ts, prev_pid, prev_act))
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn ts_fallback_exit(
         &mut self,
-        saved: Option<(Option<String>, Option<String>, Option<usize>)>,
+        saved: Option<TsFallbackScope>,
     ) {
-        if let Some((prev_hint, prev_ts, prev_pid)) = saved {
+        if let Some((prev_hint, prev_ts, prev_pid, prev_act)) = saved {
+            *self.activation_scope.borrow_mut() = prev_act;
             if let Some(pid) = prev_pid {
                 self.current_pid = pid;
             }
@@ -1878,6 +1918,19 @@ impl Simulator {
                 Some(scope.clone())
             };
         }
+        // Native two-state body first (XEZIM_TS_JIT=1): the executor's
+        // stream as machine code; a bail falls through to the paths below,
+        // which run this activation as they would without it.
+        #[cfg(feature = "jit")]
+        if self.ts_jit_on {
+            if let Some(Some((f, off))) = self.ts_native_edge.get(block_idx).copied() {
+                if self.ts_native_edge_run(block_idx, f, off) {
+                    return true;
+                }
+            } else {
+                self.ts_native_note_edge(block_idx);
+            }
+        }
         // Templated AOT slot first (same rc protocol as the JitFn path:
         // 0 = done, 1 = transient X/Z bail — interpreter runs this firing,
         // slot stays armed — >=2 = permanent, disarm).
@@ -1904,6 +1957,8 @@ impl Simulator {
         // directly. Zero-cost when the jit feature is off (jit_fns stays
         // empty; index returns None which short-circuits).
         if let Some(Some(jit_fn)) = self.jit_fns.get(block_idx).copied() {
+            #[cfg(feature = "jit")]
+            self.jit_plain_refresh();
             let self_ptr: *mut u8 = self as *mut Self as *mut u8;
             let rc = unsafe { jit_fn(self_ptr) };
             match rc {
@@ -1932,12 +1987,32 @@ impl Simulator {
                 }
             }
         }
+        // On-demand compilation: one wake of the block's budget; the time
+        // slot's end compiles it once the budget is spent.
+        #[cfg(feature = "jit")]
+        if let Some(n) = self.jit_hot_edge.get_mut(block_idx)
+            && *n > 0
+        {
+            *n -= 1;
+            // A block native two-state code will take waits for it; it
+            // comes back here only if that refuses the stream.
+            if *n == 0 && !(self.ts_jit_on && self.ts_native_edge_eligible(block_idx)) {
+                self.jit_hot_queue.push(block_idx as u32);
+            }
+        }
         // Try the two-state arena after tracing, scope setup, and native dispatch.
         if let Some(h) = self.ts_edge_hdr.get(block_idx).copied()
             && h.kind() != 0
         {
-            return self.ts_guard_and_exec_edge_arena(block_idx, h);
+            #[cfg(feature = "jit")]
+            let w0 = self.ts_loop_work;
+            let ok = self.ts_guard_and_exec_edge_arena(block_idx, h);
+            #[cfg(feature = "jit")]
+            self.ts_native_note_edge_work(block_idx, w0);
+            return ok;
         }
+        #[cfg(feature = "jit")]
+        let w0 = self.ts_loop_work;
         // X-free edge bodies run on u64 words. NBA queue semantics are
         // preserved by StoreNba; blocking stores record §9.2 edge writes
         // through after_signal_write. The resolved slot is checked FIRST so
@@ -1949,6 +2024,8 @@ impl Simulator {
             Some(TsSlot::Yes(ts)) => {
                 let ts = std::sync::Arc::clone(ts);
                 let ok = self.ts_guard_and_exec(&ts);
+                #[cfg(feature = "jit")]
+                self.ts_native_note_edge_work(block_idx, w0);
                 if ok {
                     return true;
                 }
@@ -1977,6 +2054,8 @@ impl Simulator {
                     // interpreter even for a 4-insn 2-flop sync (the old
                     // `>= 8` gate cost 0.85% of c906 memcpy cycles).
                     let ran = self.try_two_state_in(block_idx, &cb, true);
+                    #[cfg(feature = "jit")]
+                    self.ts_native_note_edge_work(block_idx, w0);
                     self.compiled_edge_blocks[block_idx] = Some(cb);
                     if ran {
                         return true;
@@ -2046,8 +2125,19 @@ impl Simulator {
                 // None for every shape the interpreter handles
                 // specially (including omitted default arguments, which
                 // fall back below with `static_class`).
-                if let Some(v) =
-                    self.vm_try_direct_call_from(handle, None, method, Some(mref.as_ref()), base, n)
+                // §13.5.2: a frame actual is bound by name from this frame
+                // (`frame_args`), so only the interpreter's binder can take
+                // the call, never a register-sourced direct entry.
+                let frame_args = b_call_method.frame_args.as_deref();
+                if frame_args.is_none()
+                    && let Some(v) = self.vm_try_direct_call_from(
+                        handle,
+                        None,
+                        method,
+                        Some(mref.as_ref()),
+                        base,
+                        n,
+                    )
                 {
                     self.vm_regs[*dest as usize] = v;
                     self.vm_ret_coll = self.pending_ret_collection.clone();
@@ -2066,7 +2156,8 @@ impl Simulator {
                         .heap
                         .get(handle)
                         .and_then(|i| i.as_ref().map(|inst| inst.class_name.to_string()));
-                    if let Some(ref cn) = callee_class
+                    if frame_args.is_none()
+                        && let Some(ref cn) = callee_class
                         && self.can_stage_vm_value_args(handle, cn, method, n)
                     {
                         self.stage_vm_value_args(base, n);
@@ -2077,7 +2168,7 @@ impl Simulator {
                         self.vm_ret_coll = self.pending_ret_collection.take();
                         local_count += 1;
                     } else {
-                        let (args, temps) = match callee_class {
+                        let (mut args, mut temps) = match callee_class {
                             Some(cn) => self.vm_args_with_writeback(&cn, method, handle, base, n),
                             None => {
                                 let mut a = Vec::with_capacity(n);
@@ -2092,6 +2183,9 @@ impl Simulator {
                                 (a, VmArgTemps::default())
                             }
                         };
+                        if let Some(fa) = frame_args {
+                            self.vm_bind_frame_args(&mut args, &mut temps, fa);
+                        }
                         let result =
                             self.exec_method_call_with_static(handle, method, &args, static_class);
                         if temps.any() {
@@ -2121,14 +2215,17 @@ impl Simulator {
                 // time (§8.15 super / §8.20 non-virtual bare call): run
                 // the body via the hierarchy walk from that class —
                 // non-virtual, ctor chaining included.
-                if let Some(v) = self.vm_try_direct_call_from(
-                    handle,
-                    Some(start_class),
-                    method,
-                    None,
-                    base,
-                    n,
-                ) {
+                let frame_args = b_call_scoped_method.frame_args.as_deref();
+                if frame_args.is_none()
+                    && let Some(v) = self.vm_try_direct_call_from(
+                        handle,
+                        Some(start_class),
+                        method,
+                        None,
+                        base,
+                        n,
+                    )
+                {
                     self.vm_regs[*dest as usize] = v;
                     self.vm_ret_coll = self.pending_ret_collection.clone();
                     local_count += 1;
@@ -2139,7 +2236,10 @@ impl Simulator {
                     .is_some()
                     .then(|| self.enter_light_ast_fallback())
                     .flatten();
-                if handle != 0 && self.can_stage_vm_value_args(handle, start_class, method, n) {
+                if frame_args.is_none()
+                    && handle != 0
+                    && self.can_stage_vm_value_args(handle, start_class, method, n)
+                {
                     self.stage_vm_value_args(base, n);
                     let result =
                         self.exec_method_in_class_hierarchy(handle, start_class, method, &[]);
@@ -2148,8 +2248,11 @@ impl Simulator {
                     self.vm_ret_coll = self.pending_ret_collection.clone();
                     local_count += 1;
                 } else {
-                    let (args, temps) =
+                    let (mut args, mut temps) =
                         self.vm_args_with_writeback(start_class, method, handle, base, n);
+                    if let Some(fa) = frame_args {
+                        self.vm_bind_frame_args(&mut args, &mut temps, fa);
+                    }
                     let result = if handle == 0 {
                         // §8.23: a null receiver still has a legally callable
                         // STATIC target — a static method neither needs nor
@@ -2180,6 +2283,12 @@ impl Simulator {
                 let (dest, fname, arg_start, n_args) = (&b_call_free_function.dest, &b_call_free_function.func, &b_call_free_function.arg_start, &b_call_free_function.n_args);
                 let base = *arg_start as usize;
                 let n = *n_args as usize;
+                // §23.8, §20.3: a hierarchical call runs in the callee's
+                // instance, as `exec_scoped_fn_call` arranges for the AST.
+                let scoped_call = b_call_free_function
+                    .scope
+                    .as_deref()
+                    .map(|sc| self.enter_scoped_free_call(sc));
                 // The callee resolves from the SAME table the compiler
                 // admitted it from; a vanishing entry (module swap)
                 // yields a benign zero like every other missing fn.
@@ -2194,12 +2303,16 @@ impl Simulator {
                 // Fast dispatch when this callee has a compiled block
                 // (compiled→compiled chain): it reads the argument registers
                 // directly, so no AST actuals are synthesized on this route.
-                if let Some(fd) = &fd
+                if b_call_free_function.ref_locals.is_empty()
+                    && let Some(fd) = &fd
                     && let Some(v) = self.vm_try_direct_free_fn_call(fd, pkg.as_deref(), base, n)
                 {
                     self.vm_regs[*dest as usize] = v;
                     self.vm_ret_coll = self.pending_ret_collection.clone();
                     local_count += 1;
+                    if let Some(saved) = scoped_call {
+                        self.exit_scoped_free_call(saved);
+                    }
                     break 'call;
                 }
                 // DPI imports are NOT in the function table. When the callee
@@ -2244,8 +2357,14 @@ impl Simulator {
                         .as_ref()
                         .and_then(|p| p.get(i))
                         .is_some_and(|p| p.direction == PortDirection::Output);
-                    if is_output {
-                        let nm = format!("__xz_dpi_out_{i}");
+                    let by_ref = b_call_free_function
+                        .ref_locals
+                        .iter()
+                        .find(|(slot, _)| *slot == i);
+                    if is_output || by_ref.is_some() {
+                        let nm = by_ref
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| format!("__xz_dpi_out_{i}"));
                         args.push(Expression::new(
                             ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
@@ -2265,7 +2384,9 @@ impl Simulator {
                             })),
                             crate::ast::Span::dummy(),
                         ));
-                        out_slots.push((base + i, nm));
+                        if is_output {
+                            out_slots.push((base + i, nm));
+                        }
                     } else if port_is_string && !v.is_real {
                         if fd.is_some() {
                             args.push(self.make_intra_saved_expr(v, crate::ast::Span::dummy()));
@@ -2299,6 +2420,9 @@ impl Simulator {
                 self.vm_regs[*dest as usize] = result;
                 self.vm_ret_coll = self.pending_ret_collection.clone();
                 local_count += 1;
+                if let Some(saved) = scoped_call {
+                    self.exit_scoped_free_call(saved);
+                }
             }
             Insn::CallStaticScoped(b_call_static_scoped) => {let (dest, names, arg_start, n_args) = (&b_call_static_scoped.dest, &b_call_static_scoped.target, &b_call_static_scoped.arg_start, &b_call_static_scoped.n_args);
                 let (recv, method) = (names.0.as_ref(), names.1.as_ref());
@@ -2423,6 +2547,14 @@ impl Simulator {
                 let handle = self.vm_regs[*handle_reg as usize].to_u64().unwrap_or(0) as usize;
                 let base = *arg_start as usize;
                 let n = *n_args as usize;
+                if let Some(indexed) = b_call_coll_method.row_push {
+                    if let Some(store) = self.instance_assoc_member(member) {
+                        let args = self.vm_regs.as_slice()[base..base + n].to_vec();
+                        self.vm_push_row(&store, indexed, args);
+                    }
+                    self.vm_regs[*dest as usize] = Value::zero(32);
+                    return 1;
+                }
                 let fast_result =
                     if handle == 0 && *bare == 0 && Self::split_local_coll_marker(member).is_none()
                     {
@@ -2435,7 +2567,7 @@ impl Simulator {
                                 self.instance_assoc_member(member)
                                     .or_else(|| Some(member.to_string()))
                             } else {
-                                self.handle_collection_name(handle, member)
+                                self.vm_collection_store(handle, member)
                             };
                         resolved_store.as_deref().and_then(|store| {
                             self.try_exec_coll_method_values(store, method, base, n)
@@ -2496,7 +2628,7 @@ impl Simulator {
                         }
                     } else {
                         let m: &str = &method;
-                        match self.handle_collection_name(handle, member) {
+                        match self.vm_collection_store(handle, member) {
                             Some(scoped) => match self.eval_builtin_method(&scoped, m, &args) {
                                 Some(v) => v,
                                 None => self.exec_method_call(handle, m, &args),
@@ -2523,8 +2655,19 @@ impl Simulator {
             // emitted Resize for the context width; `q[$]` is excluded
             // so dollar_bound is irrelevant).
             Insn::LoadCollElem(b_load_coll_elem) => {let (dest, handle_reg, member, idx_reg) = (&b_load_coll_elem.dest, &b_load_coll_elem.handle_reg, &b_load_coll_elem.member, &b_load_coll_elem.index_reg);
+                if let Some(prefix)=&b_load_coll_elem.fixed_prefix{
+                    let backing=member.strip_prefix("\0this:").and_then(|n|self.instance_assoc_member(n));
+                    let elem=self.vm_fixed_cell_name(backing.as_deref().unwrap_or(member),prefix,*idx_reg);
+                    self.vm_regs[*dest as usize]=elem.and_then(|key|self.sig_get(&key).cloned())
+                        .or_else(||self.coll_missing_elem_value(member)).unwrap_or_else(||Value::new(32));
+                    return 1;
+                }
                 let idx_val = self.vm_regs[*idx_reg as usize].clone();
-                let store: Option<String> = if let Some(bare_name) =
+                let store: Option<String> = if let Some(name) = member.strip_prefix("\0static:") {
+                    Some(self.spec_static_coll_key(name).into_owned())
+                } else if let Some(name) = member.strip_prefix("\0pkg:") {
+                    Some(name.to_owned())
+                }else if let Some(bare_name) =
                     Self::split_local_coll_marker(member)
                 {
                     // Row 3: local collection — the interpreter's
@@ -2546,12 +2689,27 @@ impl Simulator {
                     if handle == 0 {
                         None
                     } else {
-                        self.handle_collection_name(handle, member)
+                        self.vm_collection_store(handle, member)
                     }
                 };
                 let value = match store {
                     Some(an) => {
-                        if let Some((h, slot, ..)) = self.parse_class_seq_slot(&an) {
+                        if let Some(row) = b_load_coll_elem.row {
+                            let i = self.vm_regs[row as usize].to_i64().unwrap_or(-1);
+                            let base = format!("{an}[{i}]");
+                            self.coll_elem_read(&base, &base, idx_val, 32)
+                        } else if let Some((field, false)) = &b_load_coll_elem.projection {
+                            let key = if self.is_associative_array(&an) {
+                                self.assoc_key_from_val(&an, &idx_val)
+                                    .map(|k| k.to_canon_string())
+                            } else {
+                                idx_val.to_index().map(|i| i.to_string())
+                            };
+                            key.and_then(|key| {
+                                self.sig_get(&format!("{an}[{key}].{field}")).cloned()
+                            })
+                            .unwrap_or_else(|| Value::zero(32))
+                        } else if let Some((h, slot, ..)) = self.parse_class_seq_slot(&an) {
                             let idx = idx_val.to_i64().unwrap_or(-1);
                             if idx < 0 {
                                 self.coll_missing_elem_value(&an)
@@ -2569,20 +2727,43 @@ impl Simulator {
                         } else if self.is_associative_array(&an) {
                             self.coll_elem_read(&an, &an, idx_val, 32)
                         } else {
-                            let idx = idx_val.to_i64().unwrap_or(-1);
-                            if idx < 0 || idx as u64 >= self.get_queue_size(&an) {
-                                self.coll_missing_elem_value(&an)
-                                    .unwrap_or_else(|| Value::zero(32))
-                            } else {
-                                let key = self.assoc_key_str(&an, &idx_val);
-                                let elem = Self::name_with_key(&an, &key);
+                            // §7.4.6: a fixed array's labels run over its
+                            // declared range, which need not start at 0.
+                            if let Some(label) = idx_val.to_index().filter(|&i| {
+                                self.fixed_array_has_label(&an, i).unwrap_or_else(|| {
+                                    i >= 0 && (i as u64) < self.get_queue_size(&an)
+                                })
+                            }) {
+                                let elem = Self::name_with_key(&an, &label.to_string());
                                 self.sig_get(&elem)
                                     .cloned()
+                                    .unwrap_or_else(|| Value::zero(32))
+                            } else {
+                                self.coll_missing_elem_value(&an)
                                     .unwrap_or_else(|| Value::zero(32))
                             }
                         }
                     }
                     None => Value::zero(32),
+                };
+                let value = if let Some((field, true)) = &b_load_coll_elem.projection {
+                    self.this_stack
+                        .last()
+                        .copied()
+                        .flatten()
+                        .and_then(|h| self.packed_collection_layout(h, member.to_string()))
+                        .and_then(|su| {
+                            self.packed_agg_layout(&su)
+                                .0
+                                .into_iter()
+                                .find(|(n, ..)| n == field.as_ref())
+                        })
+                        .map(|(_, off, w)| {
+                            oob_range_select(&value, (off + w - 1) as i64, off as i64)
+                        })
+                        .unwrap_or_else(|| Value::zero(32))
+                } else {
+                    value
                 };
                 self.vm_regs[*dest as usize] = value;
                 local_count += 1;
@@ -2595,10 +2776,52 @@ impl Simulator {
             // reaches that check through the `assign_value` wrapper;
             // a synthetic name-only lvalue walks exactly like the real
             // one because the name collectors never inspect indexes).
+            Insn::NbaMember(src, lhs) => {
+                let val = self.vm_regs[*src as usize].clone();
+                self.exec_nba_value_assign(lhs, lhs, val, None, None, false);
+                local_count += 1;
+            }
             Insn::StoreCollElem(b_store_coll_elem) => {let (handle_reg, member, idx_reg, val_reg) = (&b_store_coll_elem.handle_reg, &b_store_coll_elem.member, &b_store_coll_elem.index_reg, &b_store_coll_elem.value_reg);
+                if let Some(prefix)=&b_store_coll_elem.fixed_prefix{
+                    let backing=member.strip_prefix("\0this:").and_then(|n|self.instance_assoc_member(n));
+                    let root=backing.as_deref().unwrap_or(member);
+                    let elem=self.vm_fixed_cell_name(root,prefix,*idx_reg);
+                    let value=self.vm_regs[*val_reg as usize].clone();
+                    if let Some(key)=elem && let Some(v)=if backing.is_some(){Some(self.fit_coll_store_elem(root,value))}else{self.fit_static_class_array_elem(root,&key,&value)}
+                        && self.sig_get(&key)!=Some(&v){
+                        self.sig_insert(key.clone(),v);
+                        self.mark_dirty(&key);
+                        self.touch_queue(root);
+                        self.settle_after_proc_write();
+                    }
+                    return 1;
+                }
                 let idx_val = self.vm_regs[*idx_reg as usize].clone();
-                let val = self.vm_regs[*val_reg as usize].clone();
-                let store: Option<String> = if let Some(bare_name) =
+                let mut val = self.vm_regs[*val_reg as usize].clone();
+                if let Some(p) = &b_store_coll_elem.packed {
+                    // §11.5.1: an unknown select never writes the element.
+                    let Some(k) = self.vm_regs[p.select as usize].to_index() else { return 1 };
+                    let mut merged = self.vm_regs[p.original as usize].clone();
+                    let bits = p.stride as usize;
+                    let rhs = val.resize_for_assign(p.stride * p.count);
+                    let mut changed = false;
+                    for i in 0..p.count as i64 {
+                        let step = if p.left >= p.right { i } else { p.count as i64 - 1 - i };
+                        let delta = if p.down { step - (p.count as i64 - 1) } else { step };
+                        let Some(label) = k.checked_add(delta) else { continue };
+                        if label < p.left.min(p.right) || label > p.left.max(p.right) { continue; }
+                        let offset = label.abs_diff(p.right) as usize * bits;
+                        merged.copy_bits_from(offset, &rhs, i as usize * bits, bits);
+                        changed = true;
+                    }
+                    if !changed {
+                        return 1;
+                    }
+                    val = merged;
+                }
+                let store: Option<String> = if let Some(name) = member.strip_prefix("\0pkg:") {
+                    Some(name.to_owned())
+                }else if let Some(bare_name) =
                     Self::split_local_coll_marker(member)
                 {
                     // Row 3: local collection — the interpreter's
@@ -2614,7 +2837,7 @@ impl Simulator {
                         // resolves no store and drops silently.
                         None
                     } else {
-                        self.handle_collection_name(handle, member)
+                        self.vm_collection_store(handle, member)
                     }
                 };
                 if let Some(an) = store {
@@ -2628,7 +2851,7 @@ impl Simulator {
                         let changed = self.assoc_set_scalar(&an, key, fitted);
                         if changed {
                             self.touch_queue(&an);
-                            if !self.condition_waiters.is_empty() {
+                            if !self.condition_waiters.is_empty() || !self.cg_member_waiters.is_empty() {
                                 let lhs = Expression::new(
                                     ExprKind::Ident(Box::new(HierarchicalIdentifier {
                                         root: None,
@@ -2684,7 +2907,7 @@ impl Simulator {
                         }
                         if changed {
                             self.touch_queue(&an);
-                            if !self.condition_waiters.is_empty() {
+                            if !self.condition_waiters.is_empty() || !self.cg_member_waiters.is_empty() {
                                 let lhs = Expression::new(
                                     ExprKind::Ident(Box::new(HierarchicalIdentifier {
                                         root: None,
@@ -2709,12 +2932,20 @@ impl Simulator {
                         }
                         return 1;
                     }
-                    let key = self.assoc_key_str(&an, &idx_val);
-                    // class-perf: pre-sized manual renderer, as in `LoadCollElem`.
-                    let elem_name = Self::name_with_key(&an, &key);
-                    if self.prepare_sequence_write(&an, &idx_val).is_none() {
+                    // §7.4.6: a write with an invalid index, or outside a
+                    // fixed array's declared range, is ignored.
+                    let Some(label) = idx_val.to_index() else {
+                        return 1;
+                    };
+                    let writable = match self.fixed_array_has_label(&an, label) {
+                        Some(in_range) => in_range,
+                        None => self.prepare_sequence_write(&an, &idx_val).is_some(),
+                    };
+                    if !writable {
                         return 1;
                     }
+                    // class-perf: pre-sized manual renderer, as in `LoadCollElem`.
+                    let elem_name = Self::name_with_key(&an, &label.to_string());
                     // §10.7: fit to the DECLARED element width when one
                     // was recorded; otherwise store as-is.
                     let mut fitted = match self.assoc_elem_width(&an) {
@@ -2735,7 +2966,7 @@ impl Simulator {
                         // Waiter notify, as `assign_value` does for the
                         // AST path. The synthetic lvalue is name-only —
                         // the target-name collectors ignore indexes.
-                        if !self.condition_waiters.is_empty() {
+                        if !self.condition_waiters.is_empty() || !self.cg_member_waiters.is_empty() {
                             let lhs = Expression::new(
                                 ExprKind::Ident(Box::new(HierarchicalIdentifier {
                                     root: None,
@@ -2942,7 +3173,9 @@ impl Simulator {
             // key's loop-var Value is precomputed with the sync foreach
             // arm's exact conversion so ForeachNext can only move it.
             Insn::ForeachKeys(b_foreach_keys) => {let (slot, handle_reg, member) = (&b_foreach_keys.slot, &b_foreach_keys.handle_reg, &b_foreach_keys.member);
-                let store: Option<String> = if let Some(bare_name) =
+                let store: Option<String> = if let Some(name)=member.strip_prefix("\0static:") {
+                    Some(self.spec_static_coll_key(name).into_owned())
+                } else if let Some(name)=member.strip_prefix("\0pkg:") {Some(name.to_owned())} else if let Some(bare_name) =
                     Self::split_local_coll_marker(member)
                 {
                     // Row 3: local collection — the interpreter's
@@ -2959,17 +3192,47 @@ impl Simulator {
                         // expr_assoc_name fall-through.
                         None
                     } else {
-                        self.handle_collection_name(handle, member)
+                        self.vm_collection_store(handle, member)
                     }
                 };
-                let (keys, is_str, kw, ks_sign) = match store {
-                    Some(an) => {
-                        let (ks, is_str) = self.array_iter_keys(&an);
-                        let (kw, ks_sign) = self.assoc_index_width_for(&an).unwrap_or((32, false));
+                let axis = b_foreach_keys.row;
+                let fixed = if let Some(name) = member.strip_prefix("\0fixed:") {
+                    self.instance_assoc_member(name)
+                        .and_then(|key| self.static_class_array_dims(&key))
+                        .and_then(|dims| dims.get(usize::from(axis.is_some())).copied())
+                } else if axis.is_some() {
+                    store
+                        .as_ref()
+                        .and_then(|key| self.coll_fixed_row_dims(key))
+                        .map(|(dims, desc)| {
+                            let (lo, hi) = dims[0];
+                            if desc[0] { (hi, lo) } else { (lo, hi) }
+                        })
+                } else {
+                    None
+                };
+                let (keys,is_str,kw,ks_sign)=if let Some((l,r))=fixed {
+                    let mut keys:Vec<_>=(l.min(r)..=l.max(r)).map(|i|i.to_string()).collect();
+                    if l>r {keys.reverse()}
+                    (keys,false,32,true)
+                } else {match store {
+                    Some(mut an) => {
+                        // §12.7.3: each dynamic row has its own bounds.
+                        if let Some(row) = axis {
+                            let index = self.vm_regs[row as usize].to_i64().unwrap_or(-1);
+                            an = format!("{an}[{index}]");
+                        }
+                        let (mut ks, is_str) = self.array_iter_keys(&an);
+                        // §12.7.3: fixed slots are enumerated numerically.
+                        // A descending declaration visits its left bound first.
+                        if self.is_descending_array(&an) && !self.is_associative_array(&an) {
+                            ks.reverse();
+                        }
+                        let (kw, ks_sign) = self.foreach_key_type(&an);
                         (ks, is_str, kw, ks_sign)
                     }
                     None => (Vec::new(), false, 32, false),
-                };
+                }};
                 // Precompute each iteration's loop-var Value exactly as
                 // the sync foreach arm does (string → from_string;
                 // else signed parse at the declared key width).
@@ -3085,7 +3348,9 @@ impl Simulator {
     /// Core bytecode VM loop.
     #[inline]
     pub(super) fn exec_insns(&mut self, insns: &[super::bytecode::Insn]) {
-        use super::bytecode::Insn;
+        use super::bytecode::{
+            BlockingAssignDelayedData, BlockingAssignDelayedSliceRegData, BlockingAssignRangeData, Insn,
+        };
 
         // Process-FSM resume point; 0 (the ordinary case) unless
         // `run_proc_fsm` set it just before this call.
@@ -3194,7 +3459,7 @@ impl Simulator {
                     if s < soa_len && self.soa_read_ok[s] {
                         let [v, x] = self.signal_inline_bits[s];
                         if self.soa_shadow {
-                            let (cv, cx) = self.signal_table[s].raw_bits();
+                            let (cv, cx) = self.signal_table[s].raw_bits_fast();
                             if v != cv || x != cx {
                                 eprintln!(
                                     "[SOA-SHADOW] LoadSignal mismatch sid={} inline=({:#x},{:#x}) table=({:#x},{:#x}) — aborting",
@@ -3240,7 +3505,7 @@ impl Simulator {
                     if s < soa_len && self.soa_read_ok[s] {
                         let [v, x] = self.signal_inline_bits[s];
                         if self.soa_shadow {
-                            let (cv, cx) = self.signal_table[s].raw_bits();
+                            let (cv, cx) = self.signal_table[s].raw_bits_fast();
                             if v != cv || x != cx {
                                 eprintln!(
                                     "[SOA-SHADOW] LoadSignalSigned mismatch sid={} inline=({:#x},{:#x}) table=({:#x},{:#x}) — aborting",
@@ -3308,6 +3573,110 @@ impl Simulator {
                         frame.make_mut().insert(d.name.to_string(), value);
                     }
                 }
+                Insn::InsideEq(d, a, b) => {
+                    self.vm_regs[*d as usize] = Self::inside_values_equal(
+                        &self.vm_regs[*a as usize],
+                        &self.vm_regs[*b as usize],
+                    );
+                }
+                Insn::ClassParameter(dest, name) => {
+                    use super::bytecode::ParameterRead;
+                    self.vm_regs[*dest as usize] = match name.as_ref() {
+                        ParameterRead::Scalar(n) => self.scoped_param_value(n),
+                        ParameterRead::Field(m) => {
+                            self.class_param_struct_member(&m.expr, &m.member)
+                        }
+                    }
+                    .unwrap_or_else(|| Value::new(32));
+                }
+                Insn::FlushChannels(fd) => {
+                    let raw = fd.and_then(|r| self.vm_regs[r as usize].to_i64()).unwrap_or(0);
+                    self.flush_channels(raw as i32);
+                }
+                Insn::Urandom(dest) => {
+                    let sample = self.rng_u32();
+                    self.vm_regs[*dest as usize] = Value::from_u64(u64::from(sample), 32);
+                }
+                Insn::DynamicBits(dest, expr) => {
+                    let ExprKind::SystemCall(call) = &expr.kind else {
+                        unreachable!()
+                    };
+                    let mut v = if let Some(bits) = self.special_bits_operand(&call.args[0], false)
+                    {
+                        Value::from_u64(bits, 32)
+                    } else {
+                        self.prof_fallback_insns += 1;
+                        self.eval_expr(expr)
+                    };
+                    v.is_signed = true;
+                    self.vm_regs[*dest as usize] = v;
+                }
+                Insn::AppendStruct(h, n, prop) => {
+                    let handle = self.vm_regs[*h as usize].to_u64().unwrap_or(0) as usize;
+                    let mut idx = u64::MAX;
+                    if let Some(store) = self.vm_collection_store(handle, &prop.0) {
+                        let size = self.get_queue_size(&store);
+                        if self
+                            .queue_max_size_for(&store)
+                            .is_none_or(|max| size < u64::from(max))
+                        {
+                            self.set_queue_size(&store, size + 1);
+                            self.touch_queue(&store);
+                            idx = size;
+                        }
+                    }
+                    self.vm_regs[*n as usize] = Value::from_u64(idx, 64);
+                }
+                Insn::NewSequence(h, n, prop) => {
+                    let handle = self.vm_regs[*h as usize].to_u64().unwrap_or(0) as usize;
+                    let store = if let Some(local) = Self::split_local_coll_marker(&prop.0) {
+                        Some(self.local_coll_store(local))
+                    } else {
+                        self.instance_assoc_member(&prop.0)
+                            .or_else(|| self.vm_collection_store(handle, &prop.0))
+                    };
+                    if let Some(store) = store {
+                        let size = self.vm_regs[*n as usize].clone();
+                        self.fill_sized_new_value(&store, size, None);
+                        self.settle_after_proc_write();
+                    }
+                }
+                Insn::BitQuery(dest, src, unknown) => {
+                    let value = &self.vm_regs[*src as usize];
+                    if *unknown {
+                        self.vm_regs[*dest as usize] = Value::from_u64(value.has_xz() as u64, 1);
+                    } else {
+                        let count = (0..value.width as usize)
+                            .filter(|&i| value.get_bit(i) == super::value::LogicBit::One)
+                            .count();
+                        let mut value = Value::from_u64(count as u64, 32);
+                        value.is_signed = true;
+                        self.vm_regs[*dest as usize] = value;
+                    }
+                }
+                Insn::LoadVifSignal(read) => {
+                    let owner = self.vm_regs[read.owner as usize].to_u64().unwrap_or(0) as usize;
+                    let value = if let Some(value) = self.vm_vif_read(owner, read) {
+                        value
+                    } else {
+                        self.prof_fallback_insns += 1;
+                        if let super::bytecode::VifAccess::Store(src, _) = read.access {
+                            let val = self.vm_regs[src as usize].clone();
+                            let at = self.fb_frame_push(&read.locals);
+                            self.assign_value(&read.expr, &val);
+                            self.fb_frame_pop(&read.locals, at);
+                            Value::zero(1)
+                        } else if read.locals.is_empty() {
+                            self.eval_expr_ctx(&read.expr, read.width)
+                        } else {
+                            self.fb_eval_expr_with_locals(&read.locals, &read.expr, read.width)
+                        }
+                    };
+                    self.vm_regs[read.dest as usize] = value;
+                    if self.finished {
+                        break;
+                    }
+                }
                 Insn::LoadProcessStatus(dest, handle) => {
                     let hreg = *handle as usize;
                     let h = self.vm_regs[hreg].to_u64().unwrap_or(0);
@@ -3330,8 +3699,11 @@ impl Simulator {
                         self.vm_regs[*dest as usize] = Value::new(32);
                         break;
                     }
-                    let value =
-                        if let Some(w) = mref.agg_width {
+                    let value = if let Some(cell) = &b_load_class_member.cell {
+                        self.vm_struct_cell(h, mref, cell, false)
+                            .map(|r| self.read_class_agg(&r))
+                            .unwrap_or_else(|| Value::new(mref.agg_width.unwrap_or(1)))
+                    } else if let Some(w) = mref.agg_width {
                             // An UNPACKED-STRUCT instance-property member
                             // cell (`p.<member>` in the unslotted side map).
                             // Mirrors the interpreter's
@@ -3377,6 +3749,19 @@ impl Simulator {
                     let h = self.vm_regs[hreg].to_u64().unwrap_or(0) as usize;
                     if h == 0 && self.null_this_property_fault(0, mref.field.as_ref()) {
                         break;
+                    }
+                    if let Some(cell) = &b_store_class_member.cell {
+                        if let Some(r) = self.vm_struct_cell(h, mref, cell, true) {
+                            let val = self.vm_regs[*value as usize].clone();
+                            self.write_class_agg(&r, &val);
+                            if !self.condition_waiters.is_empty()
+                                || !self.cg_member_waiters.is_empty()
+                            {
+                                self.check_condition_waiters_for_member_write(&mref.field);
+                            }
+                        }
+                        pc += 1;
+                        continue;
                     }
                     // A shadowed member of the method's lexical class
                     // resolves at runtime against the object's leaf class,
@@ -3441,7 +3826,7 @@ impl Simulator {
                     }
                     // §9.4.3: wake a `wait` on this property now, as the
                     // interpreter's `assign_value` does (#2444).
-                    if !self.condition_waiters.is_empty() {
+                    if !self.condition_waiters.is_empty() || !self.cg_member_waiters.is_empty() {
                         self.check_condition_waiters_for_member_write(mref.field.as_ref());
                     }
                 }
@@ -3455,6 +3840,7 @@ impl Simulator {
                 | Insn::ShallowCopy(..)
                 | Insn::CallCollMethod(..)
                 | Insn::LoadCollElem(..)
+                | Insn::NbaMember(..)
                 | Insn::StoreCollElem(..)
                 | Insn::Cast(..)
                 | Insn::ForeachKeys(..)
@@ -3870,7 +4256,7 @@ impl Simulator {
                             if val.width == 0 {
                                 continue;
                             }
-                            let (v, x) = val.raw_bits();
+                            let (v, x) = val.raw_bits_fast();
                             let mask = vm_mask(val.width);
                             out_v |= (v & mask) << offset;
                             out_x |= (x & mask) << offset;
@@ -3932,7 +4318,7 @@ impl Simulator {
                                 if src.width == 1 && !src.is_fill && !src.is_real {
                                     // `{N{bit}}` over a wide bus: a word fill
                                     // written into the register in place.
-                                    let (v, x) = src.raw_bits();
+                                    let (v, x) = src.raw_bits_fast();
                                     let total = n as u32;
                                     self.vm_regs[d].assign_replicated_bit(v, x, total);
                                 } else {
@@ -4142,6 +4528,21 @@ impl Simulator {
                 Insn::Format(dst, f) => {
                     self.vm_regs[*dst as usize] = Self::exec_format(f, self.vm_regs.as_slice());
                 }
+                // §21.3.1: `write_file_handle_named` on register values.
+                Insn::FormatWrite(d) => {
+                    let mut text =
+                        Self::exec_format_text(&d.fmt, self.vm_regs.as_slice(), Some(self));
+                    if let Some(fd) = d.fd {
+                        let raw = self.vm_regs[fd as usize].to_i64().unwrap_or(0) as i32;
+                        if d.newline {
+                            text.push('\n');
+                        }
+                        self.write_channels(raw, &text);
+                    } else {
+                        self.record_output(text.clone());
+                        if d.newline { self.stdout_writeln(&text); } else { self.stdout_write(&text); }
+                    }
+                }
                 Insn::StrOp(b_str_op1) => {let (dst, kind, args) = (&b_str_op1.dest, &b_str_op1.kind, &b_str_op1.args);
                     self.vm_regs[*dst as usize] =
                         Self::exec_str_op(*kind, args, self.vm_regs.as_slice());
@@ -4291,10 +4692,10 @@ impl Simulator {
                         val = val.to_two_state();
                     }
                     if self.signal_widths[id] <= 64 && !self.signal_real[id] {
-                        let (src_v, src_x) = val.raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
                         if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
-                            let (base_v, base_x) = target.raw_bits();
+                            let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high,
                             );
@@ -4307,7 +4708,7 @@ impl Simulator {
                                 high as i64,
                             );
                         } else {
-                            let (base_v, base_x) = self.signal_table[id].raw_bits();
+                            let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high,
                             );
@@ -4369,12 +4770,17 @@ impl Simulator {
                     // window is written. Converting the bounds to u32 first
                     // wrapped -1 to 4294967295 and dropped the whole write.
                     let (low_i, high_i) = (hi.min(lo), hi.max(lo));
-                    if oob_write_discard(high_i, low_i, self.signal_widths[*sig_id]) || high_i < 0 {
+                    let width = self.signal_widths[*sig_id];
+                    if oob_write_discard(high_i, low_i, width)
+                        || high_i < 0 || low_i >= i64::from(width) || width == 0
+                    {
                         pc += 1;
                         continue;
                     }
-                    let below = (-low_i).max(0) as u32;
-                    let (low, high) = (low_i.max(0) as u32, high_i.min(u32::MAX as i64) as u32);
+                    // Bound the temporary allocation by the destination width.
+                    let below = low_i.saturating_neg().clamp(0, u32::MAX as i64) as u32;
+                    let low = low_i.max(0) as u32;
+                    let high = high_i.min(i64::from(width) - 1) as u32;
                     let w = high - low + 1;
                     let mut val = if below > 0 {
                         self.vm_regs[*val_reg as usize]
@@ -4406,10 +4812,10 @@ impl Simulator {
                             mask: None,
                         });
                     } else if self.signal_widths[id] <= 64 && !self.signal_real[id] {
-                        let (src_v, src_x) = val.raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
                         if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
-                            let (base_v, base_x) = target.raw_bits();
+                            let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high_eff,
                             );
@@ -4419,7 +4825,7 @@ impl Simulator {
                                 &mut self.nba_fast[i], sig_w, low as i64, high_eff as i64,
                             );
                         } else {
-                            let (base_v, base_x) = self.signal_table[id].raw_bits();
+                            let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
                                 base_v, base_x, src_v, src_x, low, high_eff,
                             );
@@ -4523,9 +4929,16 @@ impl Simulator {
                 // §20.8.2: the interpreter's real math function arm, on the
                 // operands' self-determined values.
                 Insn::RealMath(dest, a, b, op) => {
-                    let x = self.vm_regs[*a as usize].to_f64();
-                    let y = self.vm_regs[*b as usize].to_f64();
-                    self.vm_regs[*dest as usize] = Value::from_f64(op.apply(x, y));
+                    // §20.5: the bit conversions read the operand's bits.
+                    let v = match op.bit_cast(&self.vm_regs[*a as usize]) {
+                        Some(v) => v,
+                        None => {
+                            let x = self.vm_regs[*a as usize].to_f64();
+                            let y = self.vm_regs[*b as usize].to_f64();
+                            Value::from_f64(op.apply(x, y))
+                        }
+                    };
+                    self.vm_regs[*dest as usize] = v;
                 }
                 // §9.4.5, §10.4.2: `lhs <= #(d) rhs` to a whole variable,
                 // scheduled as `exec_nba_value_assign` schedules it.
@@ -4539,42 +4952,54 @@ impl Simulator {
                     // sub-expression; the rest of the statement stays
                     // compiled. Counted in the fallback_reason table so the
                     // remaining interpreter surface stays visible.
-                    let e = payload.0.clone();
-                    let reason = payload.1.clone();
                     self.prof_fallback_insns += 1;
                     let (r, ctxw) = (*r as usize, *ctxw);
                     let v = if payload.2.is_empty() {
-                        self.eval_expr_ctx(&e, ctxw)
+                        self.eval_expr_ctx(&payload.0, ctxw)
                     } else {
-                        self.fb_eval_expr_with_locals(&payload.2, &e, ctxw)
+                        self.fb_eval_expr_with_locals(&payload.2, &payload.0, ctxw)
                     };
                     self.vm_regs[r] = v;
-                    let ent = self
-                        .prof_fallback_by_reason
-                        .entry(reason)
-                        .or_insert((0u64, 0u64));
-                    ent.0 += 1;
+                    if self.profile_timing {
+                        let ent = self
+                            .prof_fallback_by_reason
+                            .entry(payload.1.clone())
+                            .or_insert((0u64, 0u64));
+                        ent.0 += 1;
+                    }
+                    if self.finished {
+                        break;
+                    }
+                }
+                // §10.6.1, §10.6.2: a `release` or `deassign` with nothing to
+                // lift, without the interpreter's set-up.
+                Insn::StmtFallback(payload)
+                    if payload.2.is_empty() && self.skip_idle_release(&payload.0) =>
+                {
                     if self.finished {
                         break;
                     }
                 }
                 Insn::StmtFallback(payload) => {
-                    let s = payload.0.clone();
                     self.prof_fallback_insns += 1;
-                    let r = payload.1.clone();
-                    let t0 = std::time::Instant::now();
+                    // The `[PROF] fallback_reason` table's time and count, kept
+                    // only when profiling: the clock and the reason's hash
+                    // cost more than many of the statements they measure.
+                    let t0 = self.profile_timing.then(std::time::Instant::now);
                     if payload.2.is_empty() {
-                        self.exec_statement(&s);
+                        self.exec_statement(&payload.0);
                     } else {
-                        self.fb_exec_stmt_with_locals(&payload.2, &s);
+                        self.fb_exec_stmt_with_locals(&payload.2, &payload.0);
                     }
-                    let elapsed = t0.elapsed().as_nanos() as u64;
-                    let e = self
-                        .prof_fallback_by_reason
-                        .entry(r)
-                        .or_insert((0u64, 0u64));
-                    e.0 += 1;
-                    e.1 += elapsed;
+                    if let Some(t0) = t0 {
+                        let elapsed = t0.elapsed().as_nanos() as u64;
+                        let e = self
+                            .prof_fallback_by_reason
+                            .entry(payload.1.clone())
+                            .or_insert((0u64, 0u64));
+                        e.0 += 1;
+                        e.1 += elapsed;
+                    }
                     // §20.2: an AST system task can terminate this stream.
                     if self.finished {
                         break;
@@ -4656,7 +5081,7 @@ impl Simulator {
                         } else {
                             (1u64 << src_ref.width) - 1
                         };
-                        let (mut src_v, mut src_x) = src_ref.raw_bits();
+                        let (mut src_v, mut src_x) = src_ref.raw_bits_fast();
                         let eff_mask = dst_mask & src_mask;
                         src_v &= eff_mask;
                         src_x &= eff_mask;
@@ -4665,7 +5090,7 @@ impl Simulator {
                             src_x = 0;
                         }
                         let dst_ref = &self.signal_table[id];
-                        let (dst_v, dst_x) = dst_ref.raw_bits();
+                        let (dst_v, dst_x) = dst_ref.raw_bits_fast();
                         let dst_shape_ok = dst_ref.width == *width
                             && !dst_ref.is_real
                             && !dst_ref.is_fill
@@ -4738,6 +5163,23 @@ impl Simulator {
                         }
                     }
                 }
+                Insn::BlockingAssignDelayed(d) if d.delay == BlockingAssignDelayedData::ANNOTATED => {
+                    // §32.9: `delay_compiled_store` made this from a
+                    // `BlockingAssign`.
+                    let id = d.signal_id as usize;
+                    let delay = self.sdf_delays.get(id).copied().unwrap_or(0);
+                    if delay > 0 && self.time > 0 {
+                        let val = self.fit_value_to_signal(id, &self.vm_regs[d.value_reg as usize]);
+                        if self.signal_table[id] == val {
+                            self.cancel_delayed(id);
+                        } else if !self.delayed_update_pending_is(id, &val) {
+                            self.schedule_delayed_transition(id, val, delay, None, None, false);
+                        }
+                    } else {
+                        let width = self.signal_widths[id];
+                        self.exec_insns(&[Insn::BlockingAssign(d.signal_id, d.value_reg, width)]);
+                    }
+                }
                 Insn::BlockingAssignDelayed(b_blocking_assign_delayed) => {let (sig_id, val_reg, delay) = (&b_blocking_assign_delayed.signal_id, &b_blocking_assign_delayed.value_reg, &b_blocking_assign_delayed.delay);
                     // §10.3.3 pure explicit-`#N` whole-net continuous
                     // assignment, compiled to bytecode. Mirror the AST
@@ -4749,17 +5191,20 @@ impl Simulator {
                     // re-evaluation when it matures). No forced-signal check:
                     // a delayed CA never drives a forced target.
                     let id = *sig_id as usize;
+                    self.note_late_driver(id);
                     let src = &self.vm_regs[*val_reg as usize];
                     let val = if self.signal_real[id] {
                         self.fit_value_to_signal(id, src)
                     } else if src.is_real {
                         Self::real_to_int(src.to_f64(), self.signal_widths[id])
                     } else {
-                        src.clone()
+                        self.two_state_fit(id, src.clone())
                     };
                     if self.signal_table[id] != val {
                         if !self.delayed_update_pending_is(id, &val) {
-                            self.schedule_delayed_transition(id, val, *delay, None, None);
+                            // Only a delay the source gives compiles to this
+                            // store, so a zero one is `#0` (§4.9.1).
+                            self.schedule_delayed_transition(id, val, *delay, None, None, true);
                         }
                     } else {
                         self.cancel_delayed(id);
@@ -4771,6 +5216,7 @@ impl Simulator {
                     // `eval_driver_delays` does. A zero delay still goes
                     // through the scheduler, as it does there.
                     let id = d.signal_id as usize;
+                    self.note_late_driver(id);
                     let delay_val = self.vm_regs[d.delay_reg as usize].clone();
                     let delay = apply_delay_mode(self.compiled_delay_ticks(
                         &delay_val,
@@ -4783,14 +5229,32 @@ impl Simulator {
                     } else if src.is_real {
                         Self::real_to_int(src.to_f64(), self.signal_widths[id])
                     } else {
-                        src.clone()
+                        self.two_state_fit(id, src.clone())
                     };
                     if self.signal_table[id] != val {
                         if !self.delayed_update_pending_is(id, &val) {
-                            self.schedule_delayed_transition(id, val, delay, None, None);
+                            self.schedule_delayed_transition(id, val, delay, None, None, true);
                         }
                     } else {
                         self.cancel_delayed(id);
+                    }
+                }
+                Insn::BlockingAssignDelayedSliceReg(d)
+                    if d.precision_diff == BlockingAssignDelayedSliceRegData::ANNOTATED =>
+                {
+                    // §32.9: as above, from a `BlockingAssignRange`.
+                    let id = d.signal_id as usize;
+                    let (lo, width) = (u32::from(d.lo), u32::from(d.width));
+                    if self.time > 0 && self.sdf_delays.get(id).is_some_and(|&t| t > 0) {
+                        let value = self.vm_regs[d.value_reg as usize].resize(width);
+                        self.schedule_delayed_bits(id, lo, width, &value, 0, None, None, false);
+                    } else {
+                        self.exec_insns(&[Insn::BlockingAssignRange(BlockingAssignRangeData::boxed(
+                            d.signal_id,
+                            lo + width - 1,
+                            lo,
+                            d.value_reg,
+                        ))]);
                     }
                 }
                 Insn::BlockingAssignDelayedSliceReg(d) => {
@@ -4799,6 +5263,7 @@ impl Simulator {
                     // schedules it: one delay for every transition, merged
                     // into the net's pending update by the slice scheduler.
                     let id = d.signal_id as usize;
+                    self.note_late_driver(id);
                     let delay_val = self.vm_regs[d.delay_reg as usize].clone();
                     let delay = apply_delay_mode(self.compiled_delay_ticks(
                         &delay_val,
@@ -4807,7 +5272,7 @@ impl Simulator {
                     ));
                     let (lo, width) = (u32::from(d.lo), u32::from(d.width));
                     let value = self.vm_regs[d.value_reg as usize].resize(width);
-                    self.schedule_delayed_slice(id, lo, width, &value, delay);
+                    self.schedule_delayed_slice(id, lo, width, &value, delay, true);
                 }
                 Insn::BlockingAssignBitDyn(sig_id, idx_reg, val_reg) => {
                     let sig_id = &(*sig_id as usize);
@@ -4912,8 +5377,8 @@ impl Simulator {
                         // is correct; computing `high_eff - low` underflows,
                         // panicking in debug and silently corrupting
                         // neighbouring bits in release.
-                        let (src_v, src_x) = val.raw_bits();
-                        let (base_v, base_x) = self.signal_table[id].raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
+                        let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                         let (new_v, new_x) = Self::compose_inline_range_bits(
                             base_v, base_x, src_v, src_x, low, high_eff,
                         );
@@ -4966,12 +5431,17 @@ impl Simulator {
                     // window is written. Converting the bounds to u32 first
                     // wrapped -1 to 4294967295 and dropped the whole write.
                     let (low_i, high_i) = (hi.min(lo), hi.max(lo));
-                    if oob_write_discard(high_i, low_i, self.signal_widths[*sig_id]) || high_i < 0 {
+                    let width = self.signal_widths[*sig_id];
+                    if oob_write_discard(high_i, low_i, width)
+                        || high_i < 0 || low_i >= i64::from(width) || width == 0
+                    {
                         pc += 1;
                         continue;
                     }
-                    let below = (-low_i).max(0) as u32;
-                    let (low, high) = (low_i.max(0) as u32, high_i.min(u32::MAX as i64) as u32);
+                    // Bound the temporary allocation by the destination width.
+                    let below = low_i.saturating_neg().clamp(0, u32::MAX as i64) as u32;
+                    let low = low_i.max(0) as u32;
+                    let high = high_i.min(i64::from(width) - 1) as u32;
                     let w = high - low + 1;
                     let mut val = if below > 0 {
                         self.vm_regs[*val_reg as usize]
@@ -5019,8 +5489,8 @@ impl Simulator {
                         // is correct; computing `high_eff - low` underflows,
                         // panicking in debug and silently corrupting
                         // neighbouring bits in release.
-                        let (src_v, src_x) = val.raw_bits();
-                        let (base_v, base_x) = self.signal_table[id].raw_bits();
+                        let (src_v, src_x) = val.raw_bits_fast();
+                        let (base_v, base_x) = self.signal_table[id].raw_bits_fast();
                         let (new_v, new_x) = Self::compose_inline_range_bits(
                             base_v, base_x, src_v, src_x, low, high_eff,
                         );
@@ -5104,7 +5574,7 @@ impl Simulator {
                         } else if eid < soa_len && self.soa_read_ok[eid] {
                             let [v, x] = self.signal_inline_bits[eid];
                             if self.soa_shadow {
-                                let (cv, cx) = self.cell_read(eid).raw_bits();
+                                let (cv, cx) = self.cell_read(eid).raw_bits_fast();
                                 if v != cv || x != cx {
                                     eprintln!(
                                         "[SOA-SHADOW] LoadArrayElem mismatch eid={} inline=({:#x},{:#x}) table=({:#x},{:#x}) — aborting",
@@ -5193,7 +5663,7 @@ impl Simulator {
                             if self.packed.is_wide(eid) {
                                 self.queue_packed_wide_nba(eid, val);
                             } else {
-                                let (bv, bx) = val.raw_bits();
+                                let (bv, bx) = val.raw_bits_fast();
                                 self.queue_packed_nba(eid, bv, bx);
                             }
                         } else if let Some(i) = self.nba_slot(eid) {
@@ -5231,7 +5701,7 @@ impl Simulator {
                             if self.packed.is_wide(eid) {
                                 self.packed_store_value(eid, &val);
                             } else {
-                                let (bv, bx) = val.raw_bits();
+                                let (bv, bx) = val.raw_bits_fast();
                                 self.packed_store(eid, bv, bx);
                             }
                         } else {
@@ -5311,7 +5781,7 @@ impl Simulator {
                                             (v, x)
                                         }
                                     };
-                                let (sv, sx) = val.raw_bits();
+                                let (sv, sx) = val.raw_bits_fast();
                                 cv = splice_bits(cv, sv, low, high_eff);
                                 cx = splice_bits(cx, sx, low, high_eff);
                                 self.queue_packed_nba(eid, cv, cx);
@@ -5477,7 +5947,7 @@ impl Simulator {
                                 self.packed_store_value(eid, &cur);
                             } else {
                                 let (mut cv, mut cx, _) = self.packed.raw(eid);
-                                let (sv, sx) = val.raw_bits();
+                                let (sv, sx) = val.raw_bits_fast();
                                 cv = splice_bits(cv, sv, low, high_eff);
                                 cx = splice_bits(cx, sx, low, high_eff);
                                 self.packed_store(eid, cv, cx);
@@ -5674,5 +6144,91 @@ impl Simulator {
         let idx_val = self.vm_regs[idx_reg as usize].clone();
         let store = self.spec_static_coll_key(&op.name).into_owned();
         self.coll_elem_read(&op.name, &store, idx_val, op.ctx_width)
+    }
+}
+
+impl Simulator {
+    fn vm_collection_store(&mut self, handle: usize, member: &str) -> Option<String> {
+        if let Some(path) = member.strip_prefix("\0super:")
+            && let Some((parent, n)) = path.rsplit_once('.')
+        {
+            if let Some(key) = self.shadowed_prop_key_in(parent, handle, n) {
+                return Some(Self::handle_member_key(handle, &key));
+            }
+            return self.handle_collection_name(handle, n);
+        }
+        if member.contains('.') && handle != 0 {
+            let name = format!("{handle}#{member}");
+            return self.ensure_struct_member_coll(&name).then_some(name);
+        }
+        self.handle_collection_name(handle, member)
+    }
+}
+
+impl Simulator {
+    fn vm_fixed_cell_name(
+        &self,
+        key: &str,
+        prefix: &[super::bytecode::RegId],
+        last: super::bytecode::RegId,
+    ) -> Option<String> {
+        use std::fmt::Write as _;
+        let mut out = key.to_owned();
+        for r in prefix.iter().copied().chain(std::iter::once(last)) {
+            let i = self.vm_regs[r as usize].to_index()?;
+            write!(&mut out, "[{i}]").ok()?;
+        }
+        if let Some(bounds) = self.foreach_dims(key)
+            && bounds.len() == prefix.len() + 1
+            && prefix
+                .iter()
+                .copied()
+                .chain(std::iter::once(last))
+                .zip(bounds)
+                .all(|(r, (a, b))| {
+                    self.vm_regs[r as usize]
+                        .to_index()
+                        .is_some_and(|i| i >= a.min(b) && i <= a.max(b))
+                })
+        {
+            return Some(out);
+        }
+        self.widths.contains_key(&out).then_some(out)
+    }
+}
+
+impl Simulator {
+    fn vm_push_row(&mut self, store: &str, indexed: bool, args: Vec<Value>) {
+        use super::aggregate_assignments::PushedRow;
+        if indexed {
+            let Some(key) = self.assoc_key_from_val(store, &args[0]) else {
+                return;
+            };
+            let row = Self::name_with_key(store, &key.to_canon_string());
+            if !self.ensure_row(&row) {
+                return;
+            }
+            let i = self.get_queue_size(&row);
+            if self.queue_max_size_for(&row).is_some_and(|n| i >= n as u64) {
+                return;
+            }
+            let val = self.fit_queue_push_elem(&row, args[1].clone());
+            self.sig_insert(format!("{row}[{i}]"), val);
+            self.set_queue_size(&row, i + 1);
+            self.assoc_mark_compound(store, key, row.clone());
+            self.touch_queue(&row);
+        } else {
+            let i = self.get_queue_size(store);
+            if self
+                .queue_max_size_for(store)
+                .is_some_and(|n| i >= n as u64)
+            {
+                return;
+            }
+            self.set_queue_size(store, i + 1);
+            self.store_pushed_row(&format!("{store}[{i}]"), PushedRow::Elements(args));
+        }
+        self.touch_queue(store);
+        self.settle_after_proc_write();
     }
 }

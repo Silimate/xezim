@@ -332,6 +332,9 @@ impl Simulator {
                     // process the settle interrupts, whose locals may have
                     // the net's name.
                     self.refresh_partial_force_at(id, &lvalue, true, Some(hint));
+                    if !is_conservative {
+                        self.note_late_driver(id);
+                    }
                 }
                 let ids = self.active_force_exprs[idx].read_signal_ids.clone();
                 self.active_force_exprs[idx].read_epochs = ids
@@ -364,6 +367,11 @@ impl Simulator {
                         self.assign_value(&lvalue, &v);
                         let stored = self.signal_table.get(id).cloned().unwrap_or(v);
                         self.forced_signals.insert(id, stored);
+                    }
+                    // §4.4.2.2: a new operand may end a loop that the late
+                    // rounds stopped, though the value stays.
+                    if !is_conservative {
+                        self.note_late_driver(id);
                     }
                 }
                 Some((name, None)) => {
@@ -456,7 +464,8 @@ impl Simulator {
             };
             work += 1;
 
-            if self.proc_assign_exprs[idx].has_unresolved_reads {
+            let conservative = self.proc_assign_exprs[idx].has_unresolved_reads;
+            if conservative {
                 conservative_done[idx] = true;
             }
             let (lvalue, rvalue, hint, slice) = {
@@ -506,6 +515,10 @@ impl Simulator {
                         self.assign_value(&lvalue, &v);
                         let stored = self.signal_table.get(id).cloned().unwrap_or(v);
                         self.forced_signals.insert(id, stored);
+                        // §4.4.2.2: as for a forced expression (above).
+                        if !conservative {
+                            self.note_late_driver(id);
+                        }
                     }
                 }
                 Some((name, None)) => {
@@ -616,6 +629,37 @@ impl Simulator {
             && !self.untracked_override_write
             && self.vpi_cb_mask == 0
             && !crate::compiler::simulator::run_options::vpi_libs_configured()
+    }
+
+    /// §10.6.1, §10.6.2: whether `stmt` is a `release` or `deassign` with
+    /// nothing to do, lifting nothing and evaluating nothing: no override is
+    /// active anywhere and its indices only read. `exec_statement`'s release
+    /// arm returns at once when this holds, and compiled code asks it before
+    /// handing such a statement to the interpreter (`StmtFallback`), whose
+    /// set-up cost more than the test. Counted in `[PROF] release_noop_skips`,
+    /// unless a flag that stops `exec_statement` before its release arm is
+    /// set.
+    #[inline]
+    pub(in crate::compiler::simulator) fn skip_idle_release(&mut self, stmt: &Statement) -> bool {
+        let StatementKind::ProceduralContinuous(pc) = &stmt.kind else {
+            return false;
+        };
+        let (ProceduralContinuous::Release(lv) | ProceduralContinuous::Deassign(lv)) = pc else {
+            return false;
+        };
+        if !self.overrides_idle() || !Self::release_indices_pure(lv) {
+            return false;
+        }
+        if !(self.finished
+            || self.time > self.max_time
+            || self.break_flag
+            || self.continue_flag
+            || self.return_flag
+            || self.self_suspend_pending)
+        {
+            self.release_noop_skips += 1;
+        }
+        true
     }
 
     /// §38.34, §10.6.2: a force from C of bits `lsb..lsb + width` of `id`
@@ -1463,7 +1507,7 @@ impl Simulator {
     }
 
     /// Whether `keep` accepts every index of the select target `lv`.
-    fn select_indices_all(lv: &Expression, keep: fn(&Expression) -> bool) -> bool {
+    pub(in crate::compiler::simulator) fn select_indices_all(lv: &Expression, keep: fn(&Expression) -> bool) -> bool {
         match &lv.kind {
             ExprKind::Index { expr, index } => keep(index) && Self::select_indices_all(expr, keep),
             ExprKind::RangeSelect(r) => {
@@ -1798,7 +1842,8 @@ impl Simulator {
         let (name, spelled, lo, width) = match self.packed_struct_member_slice(lv) {
             Some((name, lo, width)) => (name.clone(), name, lo, width),
             None => {
-                let flat = self.flat_member_name(lv)?;
+                let flat = self.flat_member_name(lv).or_else(|| self.constant_path_spelling(lv).map(|p| p.0))?;
+                let flat = flat.strip_prefix("$root.").unwrap_or(&flat);
                 let member = flat.strip_prefix(&*self.module.name)?.strip_prefix('.')?;
                 let (name, lo, width) = self.packed_struct_member_named(member)?;
                 let spelled = format!("{}.{name}", self.module.name);
@@ -1815,7 +1860,8 @@ impl Simulator {
         if lo.checked_add(width)? > self.signal_widths[id] {
             return None;
         }
-        let base = self.member_chain_base(lv, &spelled)?;
+        let base = self.member_chain_base(lv, &spelled)
+            .or_else(|| Self::member_chain_indexed(lv).then(|| Self::flat_name_ident(name, lv.span)))?;
         Some((id, base, lo, width))
     }
 
@@ -2519,14 +2565,30 @@ impl Simulator {
         let Some(pf) = self.partial_forces.get_mut(&id) else {
             return;
         };
+        // A deposit on an unrelated lane survives both partial force and
+        // release. Only previously forced lanes revert to the net default.
+        let undriven = !pf.variable && pf.stored.is_none();
         let mut released = false;
+        let mut released_bits = Vec::new();
         for k in 0..width {
-            if let Some(slot) = pf.bits.get_mut((lo + k) as usize) {
-                released |= slot.take().is_some();
+            if let Some(slot) = pf.bits.get_mut((lo + k) as usize)
+                && slot.take().is_some()
+            {
+                released = true;
+                if undriven { released_bits.push((lo + k) as usize); }
             }
         }
-        if pf.bits.iter().all(|b| b.is_none()) {
-            let restore = pf.stored.take();
+        let keep = if !released_bits.is_empty() {
+            Some(self.signal_table[id].clone())
+        } else { None };
+        let last = pf.bits.iter().all(|b| b.is_none());
+        let restore = if last { pf.stored.take() } else { None };
+        let released_value = keep.and_then(|mut value| {
+            let default = self.net_undriven_value(id)?;
+            for bit in released_bits { value.copy_bits_from(bit, &default, bit, 1); }
+            Some(value)
+        });
+        if last {
             let target = self.force_target(&base);
             // §10.6.1: a procedural `assign` the force held drives the
             // variable again, as after the release of a whole force.
@@ -2534,7 +2596,7 @@ impl Simulator {
             self.release_override(target.as_ref().map(|(n, id)| (n.as_str(), *id)));
             // §23.3.3: a net a collapsed port shares with a variable takes
             // the variable's stores back.
-            if let Some(v) = restore
+            if let Some(v) = restore.or(released_value)
                 && !proc_assign_was_active
                 && !self.forced_signals.contains_key(&id)
                 && v != self.signal_table[id]
@@ -2545,6 +2607,12 @@ impl Simulator {
                 self.reestablish_proc_assign(&target);
             }
             return;
+        }
+        if let Some(v) = released_value {
+            // The remaining pieces are immediately re-pinned below.
+            self.forced_signals.remove(&id);
+            write_sig!(self, id, v);
+            self.mark_dirty_id(id);
         }
         if split {
             // The bits still forced follow the whole force's expression.
@@ -2823,16 +2891,7 @@ impl Simulator {
                 self.eval_comb_entry_full(entry);
             }
         }
-        // §6.6.1, §10.6.2: the bits the force leaves free of a net that
-        // nothing drives take its undriven value, as on the release of the
-        // whole net.
-        let undriven = (!variable && assigned.is_none() && stored.is_none())
-            .then(|| self.net_undriven_value(id))
-            .flatten();
-        let merged = assigned
-            .or(stored)
-            .or(undriven)
-            .unwrap_or_else(|| self.signal_table[id].clone());
+        let merged = assigned.or(stored).unwrap_or_else(|| self.signal_table[id].clone());
         let merged = self.pin_forced_bits(base, merged, &bits, &vals);
         if merged != self.signal_table[id] {
             self.in_scope_of(at, |sim| sim.assign_value(base, &merged));

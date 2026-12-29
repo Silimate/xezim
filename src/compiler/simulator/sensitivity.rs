@@ -1537,7 +1537,19 @@ impl Simulator {
         };
         rev_indices.reverse();
         if module.dynamic_arrays.contains(&name) || module.queue_vars.contains(&name) {
-            return Some(vec![format!("{}.size", name)]);
+            // §9.2.2.2.1: for d[i][bit], track the unpacked element
+            // as well as resizing. A packed write dirties the element.
+            let mut cells = vec![format!("{name}.size")];
+            if let Some(&(lo, hi, _)) = module.arrays.get(&name) {
+                if let Some(i) = Self::constant_array_index(rev_indices[0], module) {
+                    if (lo..=hi).contains(&i) {
+                        cells.push(format!("{name}[{i}]"));
+                    }
+                } else {
+                    cells.extend((lo..=hi).map(|i| format!("{name}[{i}]")));
+                }
+            }
+            return Some(cells);
         }
         let shape: Vec<(i64, i64)> = if let Some(&(a, b, _)) = module.arrays_2d.get(&name) {
             vec![a, b]
@@ -1687,6 +1699,154 @@ impl Simulator {
     pub(super) fn resolve_read_name(&self, name: &str, top_prefix: &str) -> Option<usize> {
         self.resolve_read_name_and_key(name, top_prefix)
             .map(|(id, _)| id)
+    }
+
+    /// §23.6, §27.6: elaboration gives each instance, instance array and
+    /// generate block a 1-bit placeholder signal under its name, so that
+    /// hierarchical names through it validate. The placeholder names a
+    /// scope: nothing writes it, and no read depends on it. It is made only
+    /// for a name that has no signal yet: a compilation-unit variable of the
+    /// same name (§3.12.1) keeps the signal, which is written like any
+    /// other. A name that a variable or net declaration owns is therefore
+    /// never a placeholder.
+    pub(super) fn is_scope_placeholder(&self, id: usize, name: &str) -> bool {
+        if self.signal_widths.get(id) != Some(&1)
+            || self.module.var_decl_types.get(name).is_some()
+            || self.module.nets.contains(name)
+        {
+            return false;
+        }
+        if self.instance_index_by_path(name).is_some() {
+            return true;
+        }
+        // An instance array: its elements carry the paths (`u[0]`).
+        let elems = format!("{name}[");
+        let order = &self.instance_path_order;
+        let pos =
+            order.partition_point(|&i| self.module.instances[i].path.as_str() < elems.as_str());
+        if order
+            .get(pos)
+            .is_some_and(|&i| self.module.instances[i].path.starts_with(elems.as_str()))
+        {
+            return true;
+        }
+        self.module
+            .signals
+            .get(name)
+            .and_then(|s| s.type_name.as_deref().map(String::as_str))
+            .is_some_and(|t| t == "$genblock" || self.module.interfaces.contains(t))
+    }
+
+    /// §7.2, §7.3, §8.4, §25.9: whether a dotted read that goes past `key`
+    /// can name an item of what is declared under it: a member of a struct
+    /// or union, a property of a class object, an item of an interface or a
+    /// virtual interface, or a method of an enum, a string or an array. An
+    /// integral or real variable has no such item. A compilation-unit
+    /// variable that keeps the name of an instance (§3.12.1) is one: a read
+    /// past it (`u.C.a`, a static property of a class declared in the
+    /// instance `u`) names an item of the instance. A name with no declared
+    /// type answers yes.
+    pub(super) fn may_have_members(&self, key: &str) -> bool {
+        self.module.var_decl_types.get(key).is_none_or(|dt| {
+            !matches!(
+                self.resolve_dt_ref(dt),
+                DataType::IntegerVector { .. }
+                    | DataType::IntegerAtom { .. }
+                    | DataType::Real { .. }
+                    | DataType::Implicit { .. }
+            )
+        })
+    }
+
+    /// §3.12.1: the name under which the variable that `$unit::x` (or
+    /// `$unit::x.m`) reads is kept, without the prefix. A read keeps the
+    /// prefix in some scopes (the top module's, for one), but elaboration
+    /// stores the compilation-unit variable as `$unit::x` only when a variable
+    /// of the top module takes `x`; otherwise it keeps `x`, also when an
+    /// instance or an interface instance has the name. None when no
+    /// declaration owns `x`, or when `$unit::x` is a signal of its own.
+    pub(super) fn unit_read_name<'a>(&self, r: &'a str) -> Option<&'a str> {
+        let rest = r.strip_prefix("$unit::")?;
+        let base = rest.split(['.', '[']).next()?;
+        if self
+            .signal_name_to_id
+            .contains_key(&format!("$unit::{base}"))
+        {
+            return None;
+        }
+        (self.signal_name_to_id.contains_key(base)
+            && (self.module.var_decl_types.get(base).is_some() || self.module.nets.contains(base)))
+        .then_some(rest)
+    }
+
+    /// §3.12.1, §9.2.2.2.1(b): `self_written_read` for a `$unit::x` read of
+    /// a block in `scope` that writes the compilation-unit variable as `x`
+    /// (`acc = 0; ...; y = $unit::acc;` in the top module). The names differ,
+    /// but the read and the write reach the same variable, which the block
+    /// must not wait on. Its reads, writes and their origins are judged in
+    /// the bare spelling, under which the variable is stored. A scope of the
+    /// block that declares its own `x` keeps the two apart: its `x` is the
+    /// local variable, not the compilation-unit one.
+    pub(super) fn self_written_unit_read(
+        &self,
+        r: &str,
+        scope: &str,
+        reads: &HashSet<String>,
+        writes: &HashSet<String>,
+        origins: &ImplicitReadOrigins,
+    ) -> bool {
+        let Some(rest) = self.unit_read_name(r) else {
+            return false;
+        };
+        let base = rest.split(['.', '[']).next().unwrap_or(rest);
+        let mut s = scope;
+        while !s.is_empty() {
+            if self.signal_name_to_id.contains_key(&format!("{s}.{base}")) {
+                return false;
+            }
+            s = s.rfind('.').map_or("", |p| &s[..p]);
+        }
+        let bare = |n: &String| self.unit_read_name(n).unwrap_or(n.as_str()).to_string();
+        let mut packed: HashMap<String, PackedAccesses> = HashMap::default();
+        for (name, access) in &origins.packed {
+            let own = packed.entry(bare(name)).or_default();
+            own.width = own.width.max(access.width);
+            own.reads.extend_from_slice(&access.reads);
+            own.writes.extend_from_slice(&access.writes);
+        }
+        let origins = ImplicitReadOrigins {
+            whole: origins.whole.iter().map(bare).collect(),
+            whole_writes: origins.whole_writes.iter().map(bare).collect(),
+            packed,
+        };
+        let reads: HashSet<String> = reads.iter().map(bare).collect();
+        let writes: HashSet<String> = writes.iter().map(bare).collect();
+        Self::self_written_read(rest, &reads, &writes, &origins)
+    }
+
+    /// §7.2: whether `name` is an unpacked struct, or an element of an
+    /// unpacked array of them, whose members are signals of their own.
+    pub(super) fn is_unpacked_struct_holder(&self, name: &str) -> bool {
+        if self.unpacked_struct_sens.contains_key(name) {
+            return true;
+        }
+        let mut base = name;
+        loop {
+            if let Some(dt) = self.module.var_decl_types.get(base) {
+                return matches!(
+                    self.resolve_dt_ref(dt),
+                    DataType::Struct(su) if !su.packed
+                        && matches!(su.kind, crate::ast::types::StructUnionKind::Struct)
+                );
+            }
+            match base
+                .strip_suffix(']')
+                .and_then(|b| b.rfind('[').map(|i| &b[..i]))
+            {
+                Some(b) => base = b,
+                None => return false,
+            }
+        }
     }
 
     pub(super) fn resolve_read_name_and_key<'a>(
@@ -1945,6 +2105,124 @@ impl Simulator {
         })
     }
 
+    /// The sensitivity to `e`, a chain of `clocking_member_chain` under any
+    /// further selects.
+    fn clocking_chain_sensitivity(
+        &self,
+        e: &Expression,
+        edge: EdgeKind,
+        iff: Option<Rc<Expression>>,
+    ) -> Option<Sensitivity> {
+        if self.clocking_meta.is_empty() {
+            return None;
+        }
+        let names = Self::member_chain_names(e)?;
+        let segs: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.clockvar_member_sensitivity(&segs, e, edge, iff)
+    }
+
+    /// The key of the clocking block that the path `segs` names from the
+    /// design's root: as written, or without a leading `$root` and top
+    /// module name (`top.i.cb` is `i.cb`, §23.6).
+    pub(super) fn rooted_clocking_key(module: &ElaboratedModule, segs: &[&str]) -> Option<String> {
+        let key = |segs: &[&str]| {
+            let raw = segs.join(".");
+            module.clocking_blocks.contains_key(&raw).then_some(raw)
+        };
+        if let Some(raw) = key(segs) {
+            return Some(raw);
+        }
+        let rest = match segs.split_first()? {
+            (&"$root", rest) => rest,
+            _ => segs,
+        };
+        match rest.split_first()? {
+            (head, tail) if *head == module.name && !tail.is_empty() => key(tail),
+            _ if rest.len() < segs.len() => key(rest),
+            _ => None,
+        }
+    }
+
+    /// §14.13: note the hidden samples a clockvar read (`cb.s.v`, `cb.v[i]`)
+    /// depends on, and the reads of its indices; `false` for any other
+    /// expression.
+    fn collect_clocking_reads(
+        expr: &Expression,
+        module: &ElaboratedModule,
+        reads: &mut HashSet<String>,
+    ) -> bool {
+        // The path below the selects, and the selects next to it.
+        let mut indices: Vec<&Expression> = Vec::new();
+        let mut operands: Vec<&Expression> = Vec::new();
+        let mut base = expr;
+        loop {
+            match &base.kind {
+                ExprKind::Index { expr, index } => {
+                    indices.push(index);
+                    operands.push(index);
+                    base = expr;
+                }
+                ExprKind::RangeSelect(r) => {
+                    indices.clear();
+                    operands.extend([&*r.left, &*r.right]);
+                    base = &r.expr;
+                }
+                _ => break,
+            }
+        }
+        // §27.6: `gen[1].cb.v` reads the block of copy 1.
+        let Some(segs) = Self::flatten_member_path(base)
+            .or_else(|| Self::clocking_term_segs(base))
+            .or_else(|| Self::member_chain_names(base))
+        else {
+            return false;
+        };
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        // The sampled expression can select a packed member of the clockvar.
+        // Resolve the longest block prefix and watch the full sample so
+        // writes to its fields wake dependent logic.
+        for clockvar in (1..refs.len()).rev() {
+            let Some(block) = Self::rooted_clocking_key(module, &refs[..clockvar]) else {
+                continue;
+            };
+            let member = refs[clockvar];
+            let Some(sig) = module.clocking_blocks[&block]
+                .signals
+                .iter()
+                .find(|signal| signal.name.name.rsplit('.').next() == Some(member))
+            else {
+                continue;
+            };
+            let sample = Self::clocking_mirror_name(module, &block, member);
+            // §7.4: an unpacked-array input has one sample per element.
+            match Self::clocking_array_selects(module, &Self::clocking_signal_net(sig)) {
+                None => {
+                    reads.insert(sample);
+                }
+                Some(elements) => {
+                    let mut wanted = String::new();
+                    for index in indices.iter().rev() {
+                        let Some(i) = Self::constant_array_index(index, module) else {
+                            break;
+                        };
+                        use std::fmt::Write as _;
+                        let _ = write!(wanted, "[{i}]");
+                    }
+                    reads.extend(
+                        elements
+                            .iter()
+                            .filter(|e| wanted.starts_with(e.as_str()) || e.starts_with(&wanted))
+                            .map(|e| format!("{sample}{e}")),
+                    );
+                }
+            }
+            for operand in operands {
+                Self::collect_expr_reads(operand, module, reads);
+            }
+            return true;
+        }
+        false    }
+
     pub(super) fn collect_expr_reads(
         expr: &Expression,
         module: &ElaboratedModule,
@@ -1970,27 +2248,8 @@ impl Simulator {
         // node of the design. With no clocking block declared anywhere the
         // `contains_key` below can never hit, so the whole probe is dead work —
         // skip it. Behaviour is identical: an empty map answers `false`.
-        if !module.clocking_blocks.is_empty()
-            && let Some(segs) = Self::flatten_member_path(expr)
-                // §27.6: `gen[1].cb.v` reads the block of copy 1.
-                .or_else(|| Self::clocking_term_segs(expr))
-        {
-            // The sampled expression can select a packed member of the
-            // clockvar. Resolve the longest block prefix and watch the
-            // full sample so writes to its fields wake dependent logic.
-            for clockvar in (1..segs.len()).rev() {
-                let block = segs[..clockvar].join(".");
-                let member = segs[clockvar].as_str();
-                if module.clocking_blocks.get(&block).is_some_and(|decl| {
-                    decl.signals.iter().any(|signal| {
-                        signal.name.name.rsplit('.').next() == Some(member)
-                    })
-                }) {
-                    reads.insert(Self::clocking_mirror_name(module, &block, member));
-                    return;
-                }
-            }
-        }
+        if !module.clocking_blocks.is_empty() && Self::collect_clocking_reads(expr, module, reads) {
+            return;        }
         match &expr.kind {
             ExprKind::Ident(hier) => {
                 let name = Self::resolve_hier_name_static(hier, module);
@@ -2020,6 +2279,12 @@ impl Simulator {
                     let resizable = module.dynamic_arrays.contains(base)
                         || module.queue_vars.contains(base)
                         || module.associative_arrays.contains_key(base);
+                    // §7.9.3: exists() reads membership. Insertion and
+                    // deletion dirty the associative array's size proxy.
+                    if meth == "exists" && module.associative_arrays.contains_key(base) {
+                        reads.insert(format!("{base}.size"));
+                        return;
+                    }
                     if matches!(
                         meth,
                         "sum" | "product" | "min" | "max" | "and" | "or" | "xor" | "size" | "num"
@@ -2098,12 +2363,16 @@ impl Simulator {
                         // dirtied on insertion, replacement and deletion.
                         let assoc_rows = !module.associative_arrays.is_empty()
                             && module.associative_arrays.contains_key(&format!("{name}[{lo}]"));
-                        let suffix = if assoc_rows { ".size" } else { "" };
+                        let collection_rows = assoc_rows || ((!module.queue_vars.is_empty() || !module.dynamic_arrays.is_empty()) && {
+                            let row = format!("{name}[{lo}]");
+                            module.queue_vars.contains(&row) || module.dynamic_arrays.contains(&row)
+                        });
+                        let suffix = if collection_rows { ".size" } else { "" };
                         if let Some(i) = Self::constant_array_index(index, module) {
                             if (*lo..=*hi).contains(&i) {
                                 reads.insert(format!("{name}[{i}]{suffix}"));
                             }
-                        } else if assoc_rows || lo.abs_diff(*hi) < 64 {
+                        } else if collection_rows || lo.abs_diff(*hi) < 64 {
                             for i in *lo..=*hi {
                                 reads.insert(format!("{name}[{i}]{suffix}"));
                             }
@@ -2117,7 +2386,7 @@ impl Simulator {
                     }
                 } else if let Some(elems) = Self::multi_dim_elem_names(base, index, module) {
                     for mut e in elems {
-                        if module.associative_arrays.contains_key(&e) {
+                        if module.associative_arrays.contains_key(&e) || module.queue_vars.contains(&e) || module.dynamic_arrays.contains(&e) {
                             e.push_str(".size");
                         }
                         reads.insert(e);
@@ -2786,6 +3055,15 @@ impl Simulator {
                 step,
                 body,
             } => {
+                // A loop declaration shadows the surrounding signal only in
+                // this frame. Keep free reads from called functions separate.
+                let locals: Vec<_> = init.iter().filter_map(|fi| match fi {
+                    ForInit::VarDecl {name, ..} => Some((&name.name, writes.contains(&name.name),
+                        reads.as_ref().is_some_and(|r| r.contains(&name.name)))),
+                    _ => None,
+                }).collect();
+                let isolate = !locals.is_empty() && reads.is_some() && CALLEE_READS.with(|c| c.borrow().is_none());
+                if isolate { CALLEE_READS.with(|c| c.replace(Some(HashSet::default()))); }
                 for fi in init {
                     match fi {
                         ForInit::Assign { lvalue, rvalue } => {
@@ -2837,6 +3115,14 @@ impl Simulator {
                     writes,
                     arrays.as_deref_mut(),
                 );
+                for (name, written, read) in locals {
+                    if !written { writes.remove(name); }
+                    if !read && let Some(r) = reads.as_deref_mut() { r.remove(name); }
+                }
+                if isolate {
+                    let free = CALLEE_READS.with(|c| c.take()).unwrap_or_default();
+                    if let Some(r) = reads.as_deref_mut() { r.extend(free); }
+                }
             }
             StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                 for s in stmts {
@@ -3492,6 +3778,7 @@ impl Simulator {
                         StatementKind::VarDecl { .. }
                             | StatementKind::ParamDecl { .. }
                             | StatementKind::Typedef(_)
+                            | StatementKind::Import(_)
                     )
                 };
                 let first_idx = stmts.iter().position(|s| !decl_or_typedef(s));
@@ -4265,6 +4552,67 @@ impl Simulator {
         }
     }
 
+    /// §9.4.2: a bit or part select a class method waits on whose base is a
+    /// design signal or a clockvar rather than data of an object, with the
+    /// base as one flat path. `None` for any other event expression.
+    fn method_signal_select(&self, e: &Expression) -> Option<Expression> {
+        let kind = match &e.kind {
+            ExprKind::Paren(x) => ExprKind::Paren(Box::new(self.method_signal_select(x)?)),
+            ExprKind::Index { expr, index } => ExprKind::Index {
+                expr: Box::new(self.method_select_base(expr)?),
+                index: index.clone(),
+            },
+            ExprKind::RangeSelect(r) => {
+                let mut r = r.clone();
+                r.expr = Box::new(self.method_select_base(&r.expr)?);
+                ExprKind::RangeSelect(r)
+            }
+            _ => return None,
+        };
+        Some(Expression::new(kind, e.span))
+    }
+
+    fn method_select_base(&self, e: &Expression) -> Option<Expression> {
+        if matches!(
+            e.kind,
+            ExprKind::Paren(_) | ExprKind::Index { .. } | ExprKind::RangeSelect(_)
+        ) {
+            return self.method_signal_select(e);
+        }
+        let flat = Self::member_chain_as_flat_ident_for_sens(e).unwrap_or_else(|| e.clone());
+        let ExprKind::Ident(h) = &flat.kind else {
+            return None;
+        };
+        if h.path.iter().any(|s| !s.selects.is_empty()) {
+            return None;
+        }
+        let segs: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
+        // A rooted path is a resolved virtual interface (`vif_rebase_expr`).
+        if h.root.is_none()
+            && (self.this_prop_names_receiver(segs[0])
+                || self.local_stack.last().is_some_and(|l| l.contains_key(segs[0])))
+        {
+            return None;
+        }
+        let known = |name: &str| self.signal_name_to_id.contains_key(name);
+        let names_signal = if segs.len() == 1 {
+            known(&self.resolve_hier_name(h))
+        } else {
+            known(&segs.join("."))
+                || self.clocking_member_split(&segs).is_some()
+                || self
+                    .resolve_clocking_key(&segs[..segs.len() - 1])
+                    .is_some_and(|cb| {
+                        known(&Self::clocking_mirror_name(
+                            &self.module,
+                            &cb,
+                            segs[segs.len() - 1],
+                        ))
+                    })
+        };
+        names_signal.then_some(flat)
+    }
+
     pub(super) fn event_is_class_scoped_static(&self, e: &Expression) -> bool {
         let e = Self::peel_parens(e);
         match &e.kind {
@@ -4301,15 +4649,219 @@ impl Simulator {
         }
     }
 
+    /// §25.9, §9.4.2: does the signal an event control waits on depend on a
+    /// virtual interface, an object or a local variable? A loop resolves such
+    /// a control again at each wait: `vif` can name another interface by then.
+    pub(super) fn event_follows_handles(&self, event: &EventControl) -> bool {
+        match event {
+            EventControl::EventExpr(terms) => terms.iter().any(|t| {
+                self.expr_follows_handles(&t.expr)
+                    || t.iff.as_ref().is_some_and(|g| self.expr_follows_handles(g))
+            }),
+            EventControl::HierIdentifier(e) => self.expr_follows_handles(e),
+            EventControl::Identifier(_) => false,
+            // The reads of the body are not looked at one by one.
+            _ => {
+                self.this_stack.last().copied().flatten().is_some()
+                    || !self.virtual_iface_bindings.is_empty()
+                    || self.iface_alias_possible()
+            }
+        }
+    }
+
+    /// The binding `(object, property)` that alone decides where an event
+    /// control such as `@(posedge vif.clk)` in a method waits, with `vif` a
+    /// property of the object: while it names the same instance, the resolved
+    /// signals of an earlier wait still hold.
+    fn event_vif_slot(&self, event: &EventControl) -> Option<(usize, String)> {
+        let mut slot = None;
+        let one = match event {
+            EventControl::EventExpr(terms) => terms.iter().all(|t| {
+                self.expr_reads_one_vif(&t.expr, &mut slot)
+                    && (t.iff.as_ref()).map_or(true, |g| self.expr_reads_one_vif(g, &mut slot))
+            }),
+            EventControl::HierIdentifier(e) => self.expr_reads_one_vif(e, &mut slot),
+            _ => false,
+        };
+        slot.filter(|_| one)
+    }
+
+    /// Keep the resolved wait `key` of a loop when one virtual interface
+    /// property decides where it waits.
+    pub(super) fn cache_vif_sens(
+        &mut self,
+        key: (usize, u32),
+        event: &EventControl,
+        terms: &[SensitivityId],
+        clocking: bool,
+    ) {
+        let Some(slot) = self.event_vif_slot(event) else {
+            return;
+        };
+        let Some((inst, _)) = self.virtual_iface_bindings.get(&slot) else {
+            return;
+        };
+        let wait = (slot, inst.clone(), terms.to_vec(), clocking);
+        self.exec_cache_pids.insert(key.0);
+        self.vif_sens_cache.waits.insert(key, wait);
+    }
+
+    /// The wait `key` as `cache_vif_sens` kept it, while the same object's
+    /// virtual interface names the same instance.
+    pub(super) fn cached_vif_sens(&self, key: (usize, u32)) -> Option<(Vec<SensitivityId>, bool)> {
+        let (slot, inst, terms, clocking) = self.vif_sens_cache.waits.get(&key)?;
+        let same = self.this_stack.last().copied().flatten() == Some(slot.0)
+            && self.virtual_iface_bindings.get(slot).is_some_and(|(now, _)| now == inst);
+        same.then(|| (terms.clone(), *clocking))
+    }
+
+    fn expr_reads_one_vif(&self, e: &Expression, slot: &mut Option<(usize, String)>) -> bool {
+        let head = match &e.kind {
+            ExprKind::Paren(x) => return self.expr_reads_one_vif(x, slot),
+            ExprKind::Ident(h) if h.path.len() == 2 => {
+                (!h.path.iter().any(|s| s.scoped || !s.selects.is_empty())).then(|| &h.path[0])
+            }
+            ExprKind::MemberAccess(m) => match &m.expr.kind {
+                ExprKind::Ident(h) if h.path.len() == 1 => {
+                    (!h.path[0].scoped && h.path[0].selects.is_empty()).then(|| &h.path[0])
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let this = self.this_stack.last().copied().flatten().filter(|&h| h != 0);
+        if let (Some(head), Some(this)) = (head, this) {
+            let name = head.name.name.as_str();
+            let own = !self.local_stack.last().is_some_and(|l| l.contains_key(name))
+                && self.this_prop_names_receiver(name);
+            if own {
+                let key = (this, name.to_string());
+                return match slot {
+                    Some(s) => *s == key,
+                    None if self.virtual_iface_bindings.contains_key(&key) => {
+                        *slot = Some(key);
+                        true
+                    }
+                    None => false,
+                };
+            }
+        }
+        !self.expr_follows_handles(e)
+    }
+
+    fn expr_follows_handles(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => false,
+            ExprKind::Ident(h) => {
+                let head = h.path[0].name.name.as_str();
+                h.path.iter().any(|s| {
+                    s.scoped || s.selects.iter().any(|x| self.expr_follows_handles(x))
+                }) || matches!(head, "this" | "super")
+                    || self.this_prop_names_receiver(head)
+                    || self.local_stack.last().is_some_and(|l| l.contains_key(head))
+                    || (h.path.len() > 1
+                        && (self.class_of_var(head).is_some()
+                            || self.vif_rebase_expr(e).is_some()))
+            }
+            ExprKind::MemberAccess(m) => {
+                self.vif_rebase_expr(e).is_some() || self.expr_follows_handles(&m.expr)
+            }
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.expr_follows_handles(x),
+            ExprKind::Index { expr, index } => {
+                self.expr_follows_handles(expr) || self.expr_follows_handles(index)
+            }
+            ExprKind::RangeSelect(r) => [&r.expr, &r.left, &r.right]
+                .into_iter()
+                .any(|x| self.expr_follows_handles(x)),
+            ExprKind::Binary { left, right, .. } => {
+                self.expr_follows_handles(left) || self.expr_follows_handles(right)
+            }
+            _ => true,
+        }
+    }
+
+    /// §9.4.2, §8.4: does the event expression, or an operand of it
+    /// (`c.p + c.q[1]`, `c.b[2]`, `c.st.f`, `!C::flag`), read a property of a
+    /// class object or a static one? It has no signal to be waited on. A
+    /// member of an interface that a handle leads to (`c.vif.clk`) has one.
+    pub(super) fn event_reads_class_state(&self, e: &Expression) -> bool {
+        if self.module.classes.is_empty() {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                self.event_reads_class_state(x)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.event_reads_class_state(left) || self.event_reads_class_state(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => [condition, then_expr, else_expr]
+                .into_iter()
+                .any(|x| self.event_reads_class_state(x)),
+            ExprKind::Concatenation(parts) => {
+                parts.iter().any(|x| self.event_reads_class_state(x))
+            }
+            ExprKind::Replication(r) => r.exprs.iter().any(|x| self.event_reads_class_state(x)),
+            ExprKind::Inside(i) => {
+                self.event_reads_class_state(&i.expr)
+                    || i.ranges.iter().any(|x| self.event_reads_class_state(x))
+            }
+            ExprKind::Range(lo, hi) => {
+                self.event_reads_class_state(lo) || self.event_reads_class_state(hi)
+            }
+            ExprKind::SystemCall(call) => {
+                call.args.iter().any(|x| self.event_reads_class_state(x))
+            }
+            ExprKind::Index { expr, index } => {
+                self.event_reads_class_state(expr) || self.event_reads_class_state(index)
+            }
+            ExprKind::RangeSelect(r) => [&r.expr, &r.left, &r.right]
+                .into_iter()
+                .any(|x| self.event_reads_class_state(x)),
+            ExprKind::MemberAccess(_) | ExprKind::Ident(_) => {
+                self.event_is_class_scoped_static(e)
+                    || self.member_chain_reads_class_state(e) && !self.chain_may_name_vif(e)
+            }
+            _ => false,
+        }
+    }
+
+    /// Is a receiver of the member chain `e` (`c` or `c.s` of `c.s.v[2]`) a
+    /// class handle?
+    fn member_chain_reads_class_state(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Index { expr: x, .. } => {
+                self.member_chain_reads_class_state(x)
+            }
+            ExprKind::MemberAccess(m) => {
+                self.expr_is_class_handle(&m.expr) || self.member_chain_reads_class_state(&m.expr)
+            }
+            ExprKind::Ident(h) if h.root.is_none() && h.path.len() >= 2 => {
+                let mut prefix = hier_prefix(h);
+                while !prefix.path.is_empty() {
+                    let receiver = ExprKind::Ident(Box::new(prefix.clone()));
+                    if self.expr_is_class_handle(&Expression::new(receiver, e.span)) {
+                        return true;
+                    }
+                    prefix.path.pop();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// §9.4.2: a signal-only waiter cannot follow a selected handle's property
     /// or a class-scoped static event (`@(Class::static_ev)`).
     pub(super) fn event_needs_indexed_class_waiter(&self, event: &EventControl) -> bool {
         if self.module.classes.is_empty() {
             return false;
         }
-        let selected = |expr: &Expression| {
-            self.event_member_of_class_handle(expr) || self.event_is_class_scoped_static(expr)
-        };
+        let selected = |expr: &Expression| self.event_reads_class_state(expr);
         match event {
             EventControl::EventExpr(terms) => terms.iter().any(|term| selected(&term.expr)),
             EventControl::HierIdentifier(expr) => selected(expr),
@@ -4767,6 +5319,39 @@ impl Simulator {
         Some(Expression::new(kind, e.span))
     }
 
+    /// `e`, an operator expression, with each operand that is a dotted path
+    /// to a signal (`u.clk`) as the one name the event controls read. None
+    /// when it has no such operand.
+    fn flat_instance_operands(&self, e: &Expression) -> Option<Expression> {
+        let mut out = e.clone();
+        let subs: Vec<&mut Expression> = match &mut out.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => vec![x],
+            ExprKind::Binary { left, right, .. } => vec![left, right],
+            ExprKind::Conditional { condition, then_expr, else_expr } => {
+                vec![condition, then_expr, else_expr]
+            }
+            ExprKind::Concatenation(parts) => parts.iter_mut().collect(),
+            _ => return None,
+        };
+        let mut changed = false;
+        for sub in subs {
+            let flat = match &sub.kind {
+                ExprKind::MemberAccess(_) => Self::member_chain_as_flat_ident_for_sens(sub)
+                    .filter(|_| {
+                        Self::flatten_member_path(sub).is_some_and(|path| {
+                            self.signal_name_to_id.contains_key(path.join(".").as_str())
+                        })
+                    }),
+                _ => self.flat_instance_operands(sub),
+            };
+            if let Some(flat) = flat {
+                *sub = flat;
+                changed = true;
+            }
+        }
+        changed.then_some(out)
+    }
+
     pub(super) fn event_to_sens(&self, event: &EventControl) -> Vec<Sensitivity> {
         // §13.5.2: inside a task, an event control on a `ref` formal waits
         // on the ACTUAL (see `ref_event_control`).
@@ -4876,7 +5461,33 @@ impl Simulator {
                         }
                         None => ee,
                     };
-                    // §14.13: normalize a plain dotted chain (`@(vif.cb)` in a
+                    // §14.13: an element of an unpacked-array clocking input
+                    // changes at the clocking event, not with the net.
+                    if let Some((terms, whole)) =
+                        self.clocking_array_event(&ee.expr, edge, iff.clone())
+                    {
+                        let value_of = (!whole).then(|| Rc::new(ee.expr.clone()));
+                        out.extend(terms.into_iter().map(|t| Sensitivity {
+                            value_of: value_of.clone(),
+                            ..t
+                        }));
+                        continue;
+                    }
+                    // §9.4.2, §23.6: a signal of an instance is an operand of an
+                    // expression too (`@(posedge (u.clk && u.en))` in a task).
+                    let ee_ops;
+                    let ee = match self.flat_instance_operands(&ee.expr) {
+                        Some(expr) => {
+                            ee_ops = crate::ast::stmt::EventExpr {
+                                edge: ee.edge,
+                                expr,
+                                iff: ee.iff.clone(),
+                                span: ee.span,
+                            };
+                            &ee_ops
+                        }
+                        None => ee,
+                    };                    // §14.13: normalize a plain dotted chain (`@(vif.cb)` in a
                     // subroutine body) to the flat Ident every arm below
                     // expects — the chain form collected no identifiers and
                     // armed the wait on nothing.
@@ -4893,6 +5504,16 @@ impl Simulator {
                         }
                         None => ee,
                     };
+                    // §14.13: a member or an element below a clockvar changes
+                    // with the sample.
+                    if let Some(sensitivity) = self.clocking_chain_sensitivity(
+                        &ee.expr,
+                        edge,
+                        iff.clone(),
+                    ) {
+                        out.push(sensitivity);
+                        continue;
+                    }
                     // §14.3, §27.6: a clocking block through an indexed scope
                     // (`@(gen[2].cb)`) is keyed by the copy's name.
                     let ee_idx;
@@ -5000,8 +5621,30 @@ impl Simulator {
                     // Not inside a class method: there the operands are
                     // reached through handles (`vif.data[0]`), which only
                     // the waiting process can evaluate.
+                    let in_method = self.this_stack.last().copied().flatten().is_some();
+                    // §25.9, §14.13: except a select of a design signal or a
+                    // clockvar the path names outright, once the virtual
+                    // interface is resolved (`vif.cb.v[3]` is `bus.cb.v[3]`).
+                    let ee_sel;
+                    let mut method_select = false;
+                    let ee = match in_method
+                        .then(|| self.method_signal_select(&ee.expr))
+                        .flatten()
+                    {
+                        Some(expr) => {
+                            method_select = true;
+                            ee_sel = crate::ast::stmt::EventExpr {
+                                edge: ee.edge,
+                                expr,
+                                iff: ee.iff.clone(),
+                                span: ee.span,
+                            };
+                            &ee_sel
+                        }
+                        None => ee,
+                    };
                     let selects = Self::event_expr_needs_value_wait(&ee.expr)
-                        && self.this_stack.last().copied().flatten().is_none()
+                        && !in_method
                         && !self.event_member_of_class_handle(&ee.expr);
                     let value_expr = Self::peel_parens(&ee.expr);
                     let expand_structs = selects && !self.unpacked_struct_sens.is_empty();
@@ -5014,7 +5657,33 @@ impl Simulator {
                     let term_start = out.len();
                     let mut expanded = false;
                     let mut value_of = None;
+                    // The elements of array clocking inputs among the operands
+                    // of an expression, which the loop below passes over.
+                    let mut sampled: Vec<*const HierarchicalIdentifier> = Vec::new();
+                    self.clocking_array_operands(&ee.expr, &mut |operand| {
+                        let Some((terms, _)) =
+                            self.clocking_array_event(operand, edge, iff.clone())
+                        else {
+                            return;
+                        };
+                        out.extend(terms);
+                        let mut base = operand;
+                        loop {
+                            base = match &base.kind {
+                                ExprKind::Paren(x) | ExprKind::Index { expr: x, .. } => x,
+                                ExprKind::RangeSelect(r) => &r.expr,
+                                ExprKind::MemberAccess(m) => &m.expr,
+                                _ => break,
+                            };
+                        }
+                        if let ExprKind::Ident(h) = &base.kind {
+                            sampled.push(&**h);
+                        }
+                    });
                     for &(h, select) in &idents {
+                        if sampled.iter().any(|s| std::ptr::eq(*s, h)) {
+                            continue;
+                        }
                         if selects {
                             // A parameter in an index (`v[W-1]`) never changes.
                             if self.event_param_value(h, "").is_some() {
@@ -5079,7 +5748,7 @@ impl Simulator {
                                 if self.signal_name_to_id.contains_key(hidden.as_str()) {
                                     out.push(Sensitivity {
                                         signal_name: hidden,
-                                        edge: EdgeKind::AnyEdge,
+                                        edge,
                                         iff: iff.clone(),
                                         value_of: None,
                                     });
@@ -5168,6 +5837,7 @@ impl Simulator {
                     // term expression so the wake path can compare against
                     // the armed value (guard_prev).
                     if selects
+                        || method_select
                         || matches!(
                             &value_expr.kind,
                             ExprKind::Call(_)
@@ -5265,7 +5935,7 @@ impl Simulator {
                                     if self.signal_name_to_id.contains_key(hidden.as_str()) {
                                         out.push(Sensitivity {
                                             signal_name: hidden,
-                                            edge: EdgeKind::AnyEdge,
+                                            edge,
                                             iff: iff.clone(),
                                             value_of: None,
                                         });
@@ -5825,7 +6495,9 @@ impl Simulator {
         // the scope they resolve in, and watch each unpacked-array cell they
         // select as its index stands now.
         let value_ctx = if resolved.iter().any(|s| s.value_of.is_some()) {
-            if self.local_stack.last().is_some_and(|m| !m.is_empty()) {
+            if self.local_stack.last().is_some_and(|m| !m.is_empty())
+                || self.this_stack.last().copied().flatten().is_some()
+            {
                 self.freeze_value_terms(&mut resolved);
             }
             let cells = resolved.iter().any(|s| {
@@ -5940,8 +6612,12 @@ impl Simulator {
                 Some((_, f)) => f.clone(),
                 None => {
                     let e = t.value_of.as_ref().unwrap();
-                    let f = if self.expr_reads_frame_local(e) {
+                    let in_index = self.select_index_needs_method(e);
+                    let f = if in_index || self.expr_reads_frame_local(e) {
                         let mut c = (**e).clone();
+                        if in_index {
+                            self.freeze_method_indices(&mut c);
+                        }
                         self.freeze_frame_locals(&mut c);
                         Some(Rc::new(c))
                     } else {
@@ -5999,22 +6675,101 @@ impl Simulator {
         }
     }
 
+    /// Replace `e` by a literal of its current value.
+    fn freeze_to_literal(&mut self, e: &mut Expression) {
+        let v = self.eval_expr(e);
+        let lit = if v.is_real {
+            NumberLiteral::Real(v.to_f64())
+        } else {
+            NumberLiteral::Integer {
+                size: Some(v.width.max(1)),
+                signed: v.is_signed,
+                base: NumberBase::Binary,
+                value: v.to_bin(),
+                cached_val: crate::ast::cache::LiteralCache::new(None),
+            }
+        };
+        *e = Expression::new(ExprKind::Number(Box::new(lit)), e.span);
+    }
+
+    /// In a class method, does a select in `e` have an index that only the
+    /// waiting process can evaluate (`v[idx]`, `v[cfg.idx]`)?
+    fn select_index_needs_method(&self, e: &Expression) -> bool {
+        self.this_stack.last().copied().flatten().is_some()
+            && match &e.kind {
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                    self.select_index_needs_method(x)
+                }
+                ExprKind::Index { expr, index } => {
+                    !self.reads_design_only(index) || self.select_index_needs_method(expr)
+                }
+                ExprKind::RangeSelect(r) => {
+                    !self.reads_design_only(&r.left)
+                        || !self.reads_design_only(&r.right)
+                        || self.select_index_needs_method(&r.expr)
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    self.select_index_needs_method(left) || self.select_index_needs_method(right)
+                }
+                _ => false,
+            }
+    }
+
+    /// Is an index expression made of literals and design signals alone?
+    fn reads_design_only(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) => true,
+            ExprKind::Ident(h) => {
+                let head = h.path[0].name.name.as_str();
+                self.local_stack.last().is_none_or(|l| !l.contains_key(head))
+                    && !self.this_prop_names_receiver(head)
+                    && self
+                        .signal_name_to_id
+                        .contains_key(self.resolve_hier_name(h).as_ref())
+            }
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.reads_design_only(x),
+            ExprKind::Binary { left, right, .. } => {
+                self.reads_design_only(left) && self.reads_design_only(right)
+            }
+            _ => false,
+        }
+    }
+
+    /// §9.4.2: as `freeze_frame_locals` does for a local, replace an index
+    /// that reads the object (`vif.v[idx]`) by its value now: the drain has
+    /// no `this`.
+    fn freeze_method_indices(&mut self, e: &mut Expression) {
+        match &mut e.kind {
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => {
+                self.freeze_method_indices(x)
+            }
+            ExprKind::Index { expr, index } => {
+                self.freeze_method_index(index);
+                self.freeze_method_indices(expr);
+            }
+            ExprKind::RangeSelect(r) => {
+                self.freeze_method_index(&mut r.left);
+                self.freeze_method_index(&mut r.right);
+                self.freeze_method_indices(&mut r.expr);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.freeze_method_indices(left);
+                self.freeze_method_indices(right);
+            }
+            _ => {}
+        }
+    }
+
+    fn freeze_method_index(&mut self, index: &mut Expression) {
+        if !self.reads_design_only(index) {
+            self.freeze_to_literal(index);
+        }
+    }
+
     pub(super) fn freeze_frame_locals(&mut self, e: &mut Expression) {
         if let ExprKind::Ident(h) = &e.kind {
             if self.frame_bound_bare_name(h).is_some() {
-                let v = self.eval_expr(e);
-                let lit = if v.is_real {
-                    NumberLiteral::Real(v.to_f64())
-                } else {
-                    NumberLiteral::Integer {
-                        size: Some(v.width.max(1)),
-                        signed: v.is_signed,
-                        base: NumberBase::Binary,
-                        value: v.to_bin(),
-                        cached_val: crate::ast::cache::LiteralCache::new(None),
-                    }
-                };
-                *e = Expression::new(ExprKind::Number(Box::new(lit)), e.span);
+                self.freeze_to_literal(e);
             }
             return;
         }
@@ -6927,6 +7682,18 @@ impl Simulator {
                 cls_ctx,
                 budget - 1,
             );
+        }
+
+        // §14.13: an element of an array clocking input changes with its
+        // sample, not with the net.
+        if let Some((terms, _)) = self.clocking_array_event(e, EdgeKind::AnyEdge, None) {
+            for term in &terms {
+                let Some(&id) = self.signal_name_to_id.get(term.signal_name.as_str()) else {
+                    return false;
+                };
+                sig_ids.push(id);
+            }
+            return true;
         }
 
         match &e.kind {

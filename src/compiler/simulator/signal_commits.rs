@@ -218,7 +218,7 @@ impl Simulator {
             return self.fused_bit_commit(dst, new_bit, sdf_any);
         }
         let entry = &mut self.signal_table[id];
-        let (v, x) = entry.raw_bits();
+        let (v, x) = entry.raw_bits_fast();
         let bit = dst.bit as usize;
         let m = 1u64 << bit;
         let cur = ((((x >> bit) & 1) << 1) | ((v >> bit) & 1)) as u8;
@@ -273,7 +273,7 @@ impl Simulator {
         if sdf_any && self.sdf_delays.get(id).copied().unwrap_or(0) > 0 && self.time > 0 {
             let mut bit = Value::new(1);
             bit.set_bit_code(0, new_bit);
-            self.schedule_delayed_slice(id, dst.bit, 1, &bit, self.sdf_delays[id]);
+            self.schedule_delayed_bits(id, dst.bit, 1, &bit, 0, None, None, false);
             return false;
         }
         if self.signal_table[id].set_bit_code(dst.bit as usize, new_bit) {
@@ -1343,6 +1343,7 @@ impl Simulator {
             && !self.dump_dirty_active
         {
             // During clean settle, check quiet bits and the compact waiter list.
+            self.refresh_mirror_entry(id, premirrored);
             if (self.quiet_bits[id >> 6] >> (id & 63)) & 1 != 0 {
                 return;
             }
@@ -1359,9 +1360,11 @@ impl Simulator {
                 && !self.dump_dirty_active
                 && self.active_force_exprs.is_empty()
                 && self.proc_assign_exprs.is_empty()
-                && (premirrored || self.signal_inline_bits.is_empty())
                 && !(self.event_measure && !self.armed_edge)
             {
+                // The plane mirror (native code reads it) is the only
+                // observer a quiet signal has.
+                self.refresh_mirror_entry(id, premirrored);
                 if self.profile_report {
                     self.prof_quiet_stores += 1;
                 }
@@ -1384,14 +1387,24 @@ impl Simulator {
                 || self.dump_dirty_active
                 || !self.active_force_exprs.is_empty()
                 || !self.proc_assign_exprs.is_empty()
-                || (!premirrored && !self.signal_inline_bits.is_empty())
                 || (self.event_measure && !self.armed_edge);
             if !edge && !armed && !global {
+                self.refresh_mirror_entry(id, premirrored);
                 return;
             }
             (edge, armed)
         };
         self.after_signal_write_observed(id, premirrored, edge_sidecar, armed_sidecar, changed);
+    }
+
+    /// Bring the signal's `signal_inline_bits` entry up to date after a
+    /// write that did not (`premirrored` false); nothing without a mirror.
+    #[inline(always)]
+    fn refresh_mirror_entry(&mut self, id: usize, premirrored: bool) {
+        if !premirrored && id < self.signal_inline_bits.len() {
+            let (v, x) = self.signal_table[id].raw_bits();
+            self.signal_inline_bits[id] = [v, x];
+        }
     }
 
     #[inline]
@@ -1452,7 +1465,7 @@ impl Simulator {
         // Callers that already refreshed the mirror themselves use
         // `after_signal_write_premirrored` to skip this repack.
         if !premirrored && id < self.signal_inline_bits.len() {
-            let (new_v, new_x) = self.signal_table[id].raw_bits();
+            let (new_v, new_x) = self.signal_table[id].raw_bits_fast();
             self.signal_inline_bits[id] = [new_v, new_x];
         }
         // O1 measurement: stamp fast-path (set_inline_bits) writes too.
@@ -1479,7 +1492,7 @@ impl Simulator {
         let lo = lo as usize;
         let w = w as usize;
         if v.width as usize <= 64 {
-            let (rv, rx) = v.raw_bits();
+            let (rv, rx) = v.raw_bits_fast();
             let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
             ((rv >> lo) & mask, (rx >> lo) & mask)
         } else {
@@ -1811,6 +1824,7 @@ impl Simulator {
                     | Insn::TimeRead(..)
                     | Insn::RealMath(..)
                     | Insn::NbaAssignDelayedReg(..)
+                    | Insn::FormatWrite(..)
                     | Insn::LoadDynElem(..)
                     | Insn::QueuePop(..)
                     | Insn::StoreDynElem(..)
@@ -2514,7 +2528,7 @@ impl Simulator {
         let n = self.signal_inline_bits.len().min(self.signal_table.len());
         let mut mismatches = 0usize;
         for id in 0..n {
-            let (v, x) = self.signal_table[id].raw_bits();
+            let (v, x) = self.signal_table[id].raw_bits_fast();
             let [iv, ix] = self.signal_inline_bits[id];
             if iv != v || ix != x {
                 mismatches += 1;
@@ -2554,6 +2568,9 @@ impl Simulator {
     #[inline]
     pub(super) fn note_packed_seg_dirty(&mut self, id: usize) {
         let seg = packed_seg_idx(id);
+        if !self.late_gate_segs.is_empty() {
+            self.note_late_gate_seg(seg);
+        }
         if seg < self.packed_seg_deps.len() && !self.packed_seg_deps[seg].is_empty() {
             if seg < self.packed_seg_dirty.len() && !self.packed_seg_dirty[seg] {
                 self.packed_seg_dirty[seg] = true;
@@ -2588,9 +2605,9 @@ impl Simulator {
         }
         let w = self.packed.width(id);
         let (v, x) = if val.width == w && !val.is_real && !val.is_fill {
-            val.raw_bits()
+            val.raw_bits_fast()
         } else {
-            val.resize(w).raw_bits()
+            val.resize(w).raw_bits_fast()
         };
         self.packed_store(id, v, x)
     }
@@ -2784,7 +2801,7 @@ impl Simulator {
 
     fn value_has_non_x(v: &Value) -> bool {
         if !v.is_real && v.width > 0 && v.width <= 64 {
-            let (vv, xx) = v.raw_bits();
+            let (vv, xx) = v.raw_bits_fast();
             let mask = if v.width >= 64 {
                 u64::MAX
             } else {
@@ -2863,7 +2880,7 @@ impl Simulator {
         let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
         match kind {
             2 => (0, 0),
-            3 => Value::all_z(w).raw_bits(),
+            3 => Value::all_z(w).raw_bits_fast(),
             _ => (0, mask),
         }
     }
@@ -2874,6 +2891,58 @@ impl Simulator {
             3 => Value::all_z(w),
             _ => Value::all_x(w),
         }
+    }
+
+    /// §14.13, §6.8: the level each clocking block's clock has before time 0,
+    /// which its first change is judged against. A declaration's initializer
+    /// (`bit clk`, `logic clk = 1`) is no event, so the block takes no sample
+    /// for it. An input port or a net renamed to its source starts from its
+    /// own value, as at an `@` on it (`record_time0_port_edges`). Runs before
+    /// the time-0 settle.
+    pub(super) fn capture_clocking_levels(&mut self) {
+        if self.clocking_meta.is_empty() {
+            return;
+        }
+        let top = format!("{}.", self.module.name);
+        let ports: Vec<(&str, usize, u8)> = self
+            .module
+            .input_port_actuals
+            .iter()
+            .filter_map(|port| {
+                let ExprKind::Ident(h) = &port.actual().kind else {
+                    return None;
+                };
+                let id = self.resolve_read_name(&self.resolve_hier_name(h), &top)?;
+                let real = self.signal_real.get(id).copied().unwrap_or(false);
+                let kind = if real || self.port_starts_at_zero(port) { 2 } else { 1 };
+                let inst = Self::port_formal_inst(port.formal());
+                Some((inst.strip_prefix(top.as_str()).unwrap_or(inst), id, kind))
+            })
+            .collect();
+        let mut levels = Vec::with_capacity(self.clocking_meta.len());
+        for (cb, (clk, _)) in &self.clocking_meta {
+            let Some(&id) = self.signal_name_to_id.get(clk.as_str()) else {
+                continue;
+            };
+            let block = match &self.default_clocking_cb {
+                Some(named) if cb.starts_with("__xz_default_clocking") => named,
+                _ => cb,
+            };
+            let inst = block
+                .rsplit_once('.')
+                .and_then(|(scope, _)| self.scopes_to_instance(scope).last())
+                .unwrap_or_default();
+            let kind = ports
+                .iter()
+                .find(|(i, p, _)| *p == id && *i == inst)
+                .map_or_else(|| self.alias_t0_kind(clk, id), |(_, _, kind)| *kind);
+            let level = match kind {
+                0 => Self::clocking_level(&self.signal_table[id]),
+                kind => Self::clocking_level(&Self::alias_t0_prev_wide(kind, 1)),
+            };
+            levels.push((cb.clone(), level));
+        }
+        self.clocking_prev_clock.extend(levels);
     }
 
     /// §23.3.3, §10.3.3, §9.4.2: note the time-0 update of each input port
@@ -3067,14 +3136,14 @@ impl Simulator {
                             return self.term_fires(s, pv, px, None);
                         }
                         let pw = Self::alias_t0_prev_wide(s.alias_t0, w);
-                        let (pv, px) = pw.raw_bits();
+                        let (pv, px) = pw.raw_bits_fast();
                         return self.term_fires(s, pv, px, Some(&pw));
                     }
                     if let Some(&(pv, px)) = narrow_port_prev.get(&(s.signal_id, scope)) {
                         return self.term_fires(s, pv, px, None);
                     }
                     if let Some(&pw) = wide_port_prev.get(&(s.signal_id, scope)) {
-                        let (pv, px) = pw.raw_bits();
+                        let (pv, px) = pw.raw_bits_fast();
                         return self.term_fires(s, pv, px, Some(pw));
                     }
                     false
@@ -3209,7 +3278,8 @@ impl Simulator {
             self.event_waiters.set_captured_prev(wi, k, prev);
         }
         for (wi, k, prev_w) in rearm_wide {
-            self.event_waiters.set_captured_prev(wi, k, prev_w.raw_bits());
+            self.event_waiters
+                .set_captured_prev(wi, k, prev_w.raw_bits_fast());
             self.event_waiters.set_captured_prev_wide(wi, k, prev_w);
         }
         self.edge_forced_fire = fire;
@@ -3359,6 +3429,20 @@ impl Simulator {
     #[inline(always)]
     pub(super) fn has_sig_range_dep(&self, id: usize) -> bool {
         Self::sig_range_deps_in(&self.sig_range_deps, id).is_some()
+    }
+
+    /// Mark signal `id` dirty though its value did not change: it stands
+    /// for data held elsewhere that changed (the size signal of a queue, a
+    /// dynamic or an associative array whose element changed, the signal of
+    /// a static class array whose cell changed), to wake the comb entries
+    /// that read that data. A stopped zero-delay loop that reads it takes
+    /// it as a change too (`note_late_gate_touch`, §4.4.2.2).
+    #[inline]
+    pub(super) fn mark_proxy_dirty(&mut self, id: usize) {
+        self.mark_dirty_id(id);
+        if !self.late_gates.is_empty() {
+            self.note_late_gate_touch(id);
+        }
     }
 
     /// Mark a signal as dirty by ID.
@@ -3730,7 +3814,10 @@ impl Simulator {
                 let typed_access = allow_real
                     && matches!(
                         insn,
-                        Insn::LoadSignal(..) | Insn::LoadSignalSigned(..) | Insn::BlockingAssign(..)
+                        Insn::LoadSignal(..)
+                            | Insn::LoadSignalSigned(..)
+                            | Insn::BlockingAssign(..)
+                            | Insn::NbaAssign(..)
                     );
                 if !typed_access
                     && self
@@ -3795,7 +3882,7 @@ impl Simulator {
                 }
             }
             if let Insn::CmpBranchConst(bx) = insn {
-                if bx.val.is_fill || bx.val.is_real || bx.val.width > 64 {
+                if bx.val.is_fill || (bx.val.is_real && !allow_real) || bx.val.width > 64 {
                     return false;
                 }
             }
@@ -3833,7 +3920,7 @@ impl Simulator {
         // CaseEq, stores). Every 4-state op table computes known-1 as
         // `v & ~x`, and truthiness consumers mask the same way, so the raw
         // plane is the correct feed.
-        self.signal_table[id].raw_bits().0
+        self.signal_table[id].raw_bits_fast().0
     }
 
     /// Packed ELEMENT width of a declared type for the AST layer: direct
@@ -3872,7 +3959,7 @@ impl Simulator {
             return;
         }
         if let Some(slot) = self.signal_inline_bits.get_mut(id) {
-            let (v, x) = self.signal_table[id].raw_bits();
+            let (v, x) = self.signal_table[id].raw_bits_fast();
             *slot = [v, x];
             if let Some(hx) = self.signal_has_xz.get_mut(id) {
                 *hx = if self.signal_table[id].has_xz() { 1 } else { 0 };
@@ -3922,7 +4009,7 @@ impl Simulator {
         if id >= self.signal_table.len() {
             return (0, 0);
         }
-        self.signal_table[id].raw_bits()
+        self.signal_table[id].raw_bits_fast()
     }
 
     /// JIT bridge: read a bit-slice [lo +: w] of a signal of ANY width as

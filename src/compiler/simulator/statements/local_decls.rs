@@ -89,6 +89,8 @@ impl Simulator {
     ) -> (std::borrow::Cow<'a, DataType>, VarDeclShape) {
         // §6.20.2 / §8.25: a local typed by a TYPE PARAMETER of the method's
         // class (`T tmp;`) has the type bound in this specialization.
+        // §6.23: type(expr) preserves the referenced packed layout, including
+        // member ranges. Resolve before installing the new local binding.
         let tp_param = self.local_type_param_concrete(data_type);
         // §8.25.1: a class-scope typedef reached through a specialization.
         let tp_scoped = if tp_param.is_none() {
@@ -155,7 +157,7 @@ impl Simulator {
             // out with the specialization's values.
             self.design_specialized_decl_type(data_type)
         });
-        let resolved_dt: std::borrow::Cow<'a, DataType> = match bound_typedef {
+        let resolved_dt: std::borrow::Cow<'a, DataType> = match self.resolve_type_op_datatype(data_type).or(bound_typedef) {
             Some(dt) => match self.typedef_string_decl_type(&dt) {
                 Some(sdt) => std::borrow::Cow::Owned(sdt),
                 None => std::borrow::Cow::Owned(dt),
@@ -936,6 +938,10 @@ impl Simulator {
             if self.tagged_union_presence.get() == 1 && Self::dt_has_tagged_union(&data_type) {
                 self.tagged_union_presence.set(2);
             }
+            if self.unpacked_struct_presence.get() == 1 && Self::dt_has_unpacked_struct(&data_type)
+            {
+                self.unpacked_struct_presence.set(2);
+            }
             // Reset any prior call's tagged-union tracking for an uninitialized local.
             if d.init.is_none() {
                 class_metadata!(self.active_union_tag, remove(&d.name.name));
@@ -1655,6 +1661,12 @@ impl Simulator {
                             );
                             Some((w, signed))
                         });
+                        if key_dt.as_deref().is_some_and(|dt|
+                            super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types)) {
+                            class_metadata!(self.module.assoc_two_state_keys, insert(name.clone()));
+                        } else {
+                            class_metadata!(self.module.assoc_two_state_keys, remove(&name));
+                        }
                         match class_key.or_else(|| {
                             super::elaborate::assoc_key_type_info(
                                 key_dt.as_deref(),

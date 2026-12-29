@@ -3,8 +3,7 @@
 //! key's size. The key was first taken as an array index, so the store was
 //! dropped when the key did not fit 64 bits: a string over 8 characters, or a
 //! wide integral value (issue #2657). An index that does not fit still selects
-//! nothing in an array that has an index (§7.4.5, §11.5.1). Verilator 5.046
-//! prints the expected lines of the keyed stores.
+//! nothing in an array that has an index (§7.4.5, §11.5.1).
 
 use std::process::Command;
 
@@ -254,10 +253,10 @@ endmodule
     );
 }
 
-/// §7.8.6: a store whose key has an x or z bit is ignored, with a warning. The
-/// key gives no array index either, so it takes the way of a long key.
+/// §§7.8.4, 7.8.6: conversion to int or bit clears X/Z before lookup.
+/// The two logic-keyed arrays must still reject those same expressions.
 #[test]
-fn an_unknown_key_makes_no_entry() {
+fn unknown_key_bits_follow_the_declared_state_domain() {
     let src = r#"
 class C;
   int i [int]; int l [logic [7:0]]; int w [logic [99:0]]; int b [bit [99:0]]; string s [int];
@@ -282,7 +281,7 @@ endmodule
     check(
         "unknown_key",
         src,
-        &["0 0 0 0 0", "0 0 0 0 0", "1 1 1 1 1", "11 5"],
+        &["1 0 0 1 1", "2 0 0 2 2", "3 1 1 3 3", "11 5"],
     );
 }
 

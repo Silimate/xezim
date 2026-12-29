@@ -14,6 +14,36 @@ impl<'a> BytecodeCompiler<'a> {
         self.emit(Insn::Mul(reg, reg, one));
     }
 
+    pub(super) fn bare_real_property(&self, name: &str) -> bool {
+        if !self.method_mode
+            || !self.inlining_stack.is_empty()
+            || self.local_var_regs.contains_key(name)
+            || !self.class_shadow_names.contains(name)
+        {
+            return false;
+        }
+        let Some(cd) = self
+            .method_class
+            .as_ref()
+            .and_then(|c| self.classes?.get(c))
+        else {
+            return false;
+        };
+        !cd.static_properties.contains(name)
+            && !cd.array_properties.contains_key(name)
+            && !cd.queue_properties.contains_key(name)
+            && !cd.assoc_properties.contains_key(name)
+            && cd.property_types.get(name).is_some_and(|dt| {
+                matches!(
+                    dt,
+                    crate::ast::types::DataType::Real {
+                        kind: crate::ast::types::RealType::Real,
+                        ..
+                    }
+                )
+            })
+    }
+
     /// §11.8.2: true when `e` is REAL-typed by declaration — a real literal, a
     /// real variable, a real-valued system function, a cast to a real type,
     /// or an arithmetic/conditional operator over such an operand. Exact,
@@ -21,10 +51,17 @@ impl<'a> BytecodeCompiler<'a> {
     /// operator is evaluated, so a shape it cannot type answers false and
     /// keeps the integral rules.
     pub(super) fn expr_is_real_static(&self, e: &Expression) -> bool {
+        // §7.4: an element of a register-bank local `real` array.
+        if !self.local_array_regs.is_empty() && self.local_bank_elem_is_real(e) {
+            return true;
+        }
         match &e.kind {
             ExprKind::Number(n) => matches!(&**n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
             ExprKind::Ident(h) => {
                 self.local_var_is_real.contains(&Self::hier_raw_name(h))
+                    || (h.path.len() == 1
+                        && h.path[0].selects.is_empty()
+                        && self.bare_real_property(&h.path[0].name.name))
                     || self.lookup_signal_id(h).is_some_and(|id| {
                         self.signal_real
                             .is_some_and(|r| r.get(id).copied().unwrap_or(false))
@@ -186,10 +223,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// emitted, when an operand does not compile; the caller then keeps
     /// the expression fallback.
     pub(super) fn compile_real_math(&mut self, name: &str, args: &[Expression]) -> Option<RegId> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| {
-            !matches!(std::env::var("XEZIM_REAL_MATH_BYTECODE").as_deref(), Ok("0"))
-        }) {
+        if !real_math_bytecode_on() {
             return None;
         }
         let (op, _) = RealMathOp::from_name(name)?;
@@ -488,6 +522,10 @@ impl<'a> BytecodeCompiler<'a> {
     /// type needs `RealToInt`, and (applied to an assignment target) whether
     /// that target is integral.
     pub(super) fn value_may_be_real(&self, e: &Expression) -> bool {
+        // §7.4: an element of a register-bank local `real` array.
+        if !self.local_array_regs.is_empty() && self.local_bank_elem_is_real(e) {
+            return true;
+        }
         match &e.kind {
             ExprKind::Number(n) => matches!(&**n, NumberLiteral::Real(_) | NumberLiteral::Time(_)),
             ExprKind::StringLiteral(_) => false,
@@ -713,7 +751,9 @@ impl<'a> BytecodeCompiler<'a> {
             }
         }
         let raw = Self::hier_raw_name(h);
-        if self.local_var_is_real.contains(&raw) {
+        if self.local_var_is_real.contains(&raw)
+            || (simple && h.path.len() == 1 && self.bare_real_property(&raw))
+        {
             return true;
         }
         if let Some((r, _)) = self.local_var_reg_of(h) {
@@ -756,6 +796,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// The assignment target `lv` is known to be real: a real variable or
     /// net, or an element of a real unpacked array.
     pub(super) fn lvalue_is_real(&self, lv: &Expression) -> bool {
+        if !self.local_array_regs.is_empty() && self.local_bank_elem_is_real(lv) {
+            return true;
+        }
         match &lv.kind {
             ExprKind::Ident(_) => self.expr_is_real_static(lv),
             ExprKind::Index { expr: base, index } => match &base.kind {
@@ -788,4 +831,11 @@ impl<'a> BytecodeCompiler<'a> {
             self.emit_to_real(reg);
         }
     }
+}
+
+/// Real math functions compile to `Insn::RealMath` unless
+/// `XEZIM_REAL_MATH_BYTECODE=0` keeps them on the expression fallback.
+pub(super) fn real_math_bytecode_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("XEZIM_REAL_MATH_BYTECODE").as_deref(), Ok("0")))
 }

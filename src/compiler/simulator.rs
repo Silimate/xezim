@@ -383,8 +383,8 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above; the `a...` range
 // is downstream's.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
+// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25c;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed

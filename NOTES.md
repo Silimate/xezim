@@ -14,9 +14,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as
   the audit of compiled assertion code makes, saw two different values.
-* In a design with a clocking block, a concurrent assertion reads a member of
-  a packed structure that arrives through a port. It read the whole structure
-  (§23.3.3, §16.5.1, issue #691).
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the
@@ -52,6 +49,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §7.4.2). Compiled, it padded the value to 1,024 bits, so `%s` printed up to
   127 spaces before it. A store in a clocked block with constant indices
   (`s[1][1] = v`, `s[1][1] <= v`) still pads. (Silimate/xezim#685)
+* In a design with a clocking block, a concurrent assertion reads a member of
+  a packed structure that arrives through a port. It read the whole structure
+  (§23.3.3, §16.5.1, issue #691).
 * A method formal whose type names an unpacked array, a queue, a dynamic or an
   associative array (`typedef int row_t [3];`) keeps its elements in every
   call (§6.18, §13.5). They read zero once the method had been compiled, after

@@ -2208,8 +2208,23 @@ impl Simulator {
                 })
                 .collect();
             self.bit_sens_pending.clear();
+            self.delayed_bit_reads.clear();
             if self.bit_sens_on {
                 for eidx in 0..self.comb_entries.len() {
+                    // Scheduler writes dirty a whole vector. Retain a
+                    // four-state sample for simple delayed bit drivers
+                    // so an unrelated bit cannot retrigger their delay.
+                    let entry = &self.comb_entries[eidx];
+                    if let CombItem::ContAssign { lhs, rhs, delay, delay_exprs: None, .. } = &entry.item
+                        && *delay > 0 && !self.preserve_sdf_wiring && self.sdf_delays.is_empty()
+                        && !entry.has_unresolved_reads && entry.cold.cov.is_none()
+                        && matches!(rhs.kind, ExprKind::Index { .. })
+                        && let Some(src) = self.static_bit_ref(rhs, entry.cold.scope_hint.as_deref())
+                        && entry.cold.read_signal_ids.as_slice() == [src.sig_id]
+                        && self.static_bit_ref(lhs, entry.cold.scope_hint.as_deref()).is_some()
+                    {
+                        self.delayed_bit_reads.insert(eidx, (src, None));
+                    }
                     self.bit_sens_patch(eidx);
                 }
             }
@@ -2969,6 +2984,7 @@ impl Simulator {
                             | Insn::TimeRead(..)
                             | Insn::RealMath(..)
                             | Insn::NbaAssignDelayedReg(..)
+                            | Insn::FormatWrite(..)
                             | Insn::CallMethod(..)
                             | Insn::CallScopedMethod(..)
                             | Insn::CallFreeFunction(..)
@@ -4918,7 +4934,19 @@ impl Simulator {
     /// writable AND there is data to record), writes a native JSON coverage
     /// database, or UCIS 1.0 XML for a `.xml` / `.ucis` path, with per-site
     /// assertion counts and per-coverpoint / per-cross hit sets + sample totals.
+    /// Write the assertion/code-coverage database to the default coverage DB
+    /// path (`XEZIM_COV_DB`, then `set_coverage_db_path`, then
+    /// `xezim_cov.json`). End-of-sim entry point.
     pub(super) fn emit_coverage_summary(&self) {
+        let db_path = super::code_cov::coverage_db_path();
+        self.write_coverage_database(&db_path, None);
+    }
+
+    /// Serialize the current assertion/code-coverage report and write it to
+    /// the explicit `db_path` (JSON, or UCIS XML when the extension is
+    /// `.xml`/`.ucis`). Reused by `$coverage_save(<type>, <name>)`; the
+    /// serialization below is shared, not duplicated.
+    pub(super) fn write_coverage_database(&self, db_path: &std::path::Path, ty: Option<i64>) -> bool {
         let n_assert_sites = self.assertion_stats.len();
         let mut tot_pass = 0u64;
         let mut tot_fail = 0u64;
@@ -4954,7 +4982,7 @@ impl Simulator {
         }
 
         if n_assert_sites == 0 && n_cg_instances == 0 && self.code_cov.is_none() {
-            return;
+            return false;
         }
         chatter!(
             "[COV] assertions: {} sites (assert={}, assume={}, cover={}) — \
@@ -4975,12 +5003,23 @@ impl Simulator {
             n_cross_tuples_hit
         );
 
-        // Coverage DB: skip if no data; default path used only when there IS
-        // data (so unrelated runs don't drop files).
-        let db_path = super::code_cov::coverage_db_path();
+        // Coverage DB: skip if no data; the default path is used only when
+        // there IS data (so unrelated runs don't drop files).
         let mut json = String::new();
         json.push_str("{\n");
         json.push_str(&format!("  \"sim_time\": {},\n", self.time));
+        // §20.10: whether the run reached this point without a terminating
+        // severity. `$fatal` (and `$stop`, which also ends a batch run) fail
+        // the process, and nothing else in this database records that, so an
+        // export that reports a pass/fail verdict — the UCIS `testStatus`
+        // above all — can only be right if the database says it. A database
+        // written before this field existed has no key, and readers keep
+        // their previous heuristic; `$error` is not included because the
+        // process still exits 0 unless `--error-exit` asks otherwise.
+        json.push_str(&format!(
+            "  \"test_status\": {},\n",
+            !(self.saw_fatal || self.saw_stop)
+        ));
         json.push_str(&format!("  \"assertion_sites\": {},\n", n_assert_sites));
         json.push_str(&format!("  \"assertion_pass_total\": {},\n", tot_pass));
         json.push_str(&format!("  \"assertion_fail_total\": {},\n", tot_fail));
@@ -5094,15 +5133,26 @@ impl Simulator {
                         db_path.display(),
                         e
                     );
-                    return;
+                    return false;
                 }
             }
         } else {
+            let Ok(payload) = self.native_coverage(ty) else { return false };
+            json.truncate(json.len() - 3);
+            json.push_str(",\n  \"xezim_counts\": ");
+            json.push_str(&payload);
+            json.push_str("\n}\n");
             json
         };
-        match std::fs::write(&db_path, data) {
-            Ok(()) => chatter!("[COV] wrote coverage DB to {}", db_path.display()),
-            Err(e) => eprintln!("[COV] warning: could not write {}: {}", db_path.display(), e),
+        match std::fs::write(db_path, data) {
+            Ok(()) => {
+                chatter!("[COV] wrote coverage DB to {}", db_path.display());
+                true
+            }
+            Err(e) => {
+                eprintln!("[COV] warning: could not write {}: {}", db_path.display(), e);
+                false
+            }
         }
     }
 
@@ -5223,6 +5273,7 @@ impl Simulator {
             Insn::CallFreeFunction(..) => "CallFreeFunction",
             Insn::CallCollMethod(..) => "CallCollMethod",
             Insn::LoadCollElem(..) => "LoadCollElem",
+            Insn::NbaMember(..) => "NbaMember",
             Insn::StoreCollElem(..) => "StoreCollElem",
             Insn::Cast(..) => "Cast",
             Insn::ForeachKeys(..) => "ForeachKeys",
@@ -5233,6 +5284,15 @@ impl Simulator {
             Insn::LoadSignal(..) => "LoadSignal",
             Insn::LoadSignalSigned(..) => "LoadSignalSigned",
             Insn::LoadProcessLocal(..) => "LoadProcessLocal",
+            Insn::AppendStruct(..) => "AppendStruct",
+            Insn::NewSequence(..) => "NewSequence",
+            Insn::ClassParameter(..) => "ClassParameter",
+            Insn::FlushChannels(..) => "FlushChannels",
+            Insn::Urandom(..) => "Urandom",
+            Insn::DynamicBits(..) => "DynamicBits",
+            Insn::InsideEq(..) => "InsideEq",
+            Insn::BitQuery(..) => "BitQuery",
+            Insn::LoadVifSignal(..) => "LoadVifSignal",
             Insn::LoadProcessStatus(..) => "LoadProcessStatus",
             Insn::Resize(..) => "Resize",
             Insn::Add(..) => "Add",
@@ -5302,6 +5362,7 @@ impl Simulator {
             Insn::TimeRead(..) => "TimeRead",
             Insn::RealMath(..) => "RealMath",
             Insn::NbaAssignDelayedReg(..) => "NbaAssignDelayedReg",
+            Insn::FormatWrite(..) => "FormatWrite",
             Insn::StoreDynElem(..) => "StoreDynElem",
             Insn::ClearSigned(..) => "ClearSigned",
             Insn::Pow(..) => "Pow",

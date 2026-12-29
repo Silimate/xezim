@@ -6,7 +6,7 @@
 //! and the member is not looked up by name at every pass. 64 checkers of three
 //! asserts each (192 sites) on four struct-member clocks, next to a signal no
 //! assertion reads that makes every picosecond a time slot. The failure counts
-//! are Verilator 5.054's; the `[PROF]` counters
+//! are the reference simulator's; the `[PROF]` counters
 //! (`XEZIM_PROFILE_TIMING=1`) count the sites the pass visited and those whose
 //! clock events it evaluated. The second test declares the struct in a
 //! generate block, so the members are `dom[0].clks.c0` and so on.

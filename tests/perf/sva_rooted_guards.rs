@@ -12,7 +12,7 @@
 //!
 //! The counts follow from §16.12 by hand: an attempt fails three ticks after
 //! its `b` pulse unless the guard holds at its start or at some time before
-//! it ends. Verilator 5.046 does not run these properties (an implication
+//! it ends. the reference simulator does not run these properties (an implication
 //! with a sequence consequent); xezim gave the same counts before the guards
 //! counted as quiet.
 use std::path::{Path, PathBuf};

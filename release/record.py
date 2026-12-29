@@ -41,17 +41,28 @@ def texts(directory, depth=4):
     return found
 
 
-def owned(manifest, stop):
-    """The license files of the crate at `manifest`: in its directory, or in
-    the nearest directory above it that has any (a workspace's root), up to
-    `stop`."""
-    directory = os.path.dirname(manifest)
+def owned(package, stop):
+    """The license files of the crate `package`: in its directory, or, for a git
+    dependency, in the nearest directory above it that has any (a workspace's
+    root), up to `stop`."""
+    directory = os.path.dirname(package["manifest_path"])
+    if not is_git(package):
+        return texts(directory)
     while True:
         found = texts(directory)
         parent = os.path.dirname(directory)
         if found or not directory.startswith(stop) or parent == directory:
             return found
         directory = parent
+
+
+def read(path):
+    with open(path, errors="replace") as f:
+        return f.read().strip()
+
+
+def is_git(package):
+    return (package["source"] or "").startswith("git+")
 
 
 def sbom(version, binary, cdx, metadata, out, notices):
@@ -76,21 +87,35 @@ def sbom(version, binary, cdx, metadata, out, notices):
 
     home = os.environ.get("CARGO_HOME", os.path.expanduser("~/.cargo"))
     packages = {(p["name"], p["version"]): p for p in meta["packages"]}
-    blocks, missing = [], []
+    crates = []
     for c in sorted(bom.get("components", []), key=lambda c: (c["name"], c["version"])):
         p = packages.get((c["name"], c["version"]))
-        files = owned(p["manifest_path"], home) if p else []
-        if not files:
+        crates.append((c, p, owned(p, home) if p else []))
+    # For a crate that ships no text: the terms of these two licenses are the same
+    # for every crate. xezim's copyright follows the terms in its own LICENSE.
+    # An entry whose text isn't found stays empty, and its crates count as missing.
+    mpl = next((f[0] for _, p, f in crates if f and p.get("license") == "MPL-2.0"), None)
+    terms, end, _ = read("LICENSE").partition("END OF TERMS AND CONDITIONS")
+    shared = {"Apache-2.0": end and terms + end, "MPL-2.0": mpl and read(mpl)}
+    blocks, missing = [], []
+    for c, p, files in crates:
+        base = os.path.dirname(p["manifest_path"]) if p else ""
+        parts = [(os.path.relpath(path, base), read(path)) for path in files]
+        if p and not parts:
+            # "MIT/Apache-2.0" is the old form of "MIT OR Apache-2.0", and either
+            # license will do: take the first one with shared terms.
+            choices = (p.get("license") or "").replace("/", " OR ").split(" OR ")
+            parts = [(x, shared[x]) for x in choices if shared.get(x)][:1]
+        if not parts:
             missing.append(f"{c['name']} {c['version']}")
             continue
         expr = p.get("license") or "see below"
         source = p.get("repository") or p.get("homepage") or ""
+        if is_git(p):  # can be a modified copy: link the commit that was built
+            url, _, commit = p["source"].removeprefix("git+").partition("#")
+            source = f"{url.split('?')[0].removesuffix('.git')}/tree/{commit}"
         head = f"{c['name']} {c['version']} ({expr})" + (f"\n{source}" if source else "")
-        body = "\n\n".join(
-            f"--- {os.path.relpath(path, os.path.dirname(p['manifest_path']))}\n\n"
-            + open(path, errors="replace").read().strip()
-            for path in files
-        )
+        body = "\n\n".join(f"--- {name}\n\n{text}" for name, text in parts)
         blocks.append(f"{'=' * 78}\n{head}\n{'=' * 78}\n\n{body}\n")
     if missing:
         sys.exit("no license text found for: " + ", ".join(missing))

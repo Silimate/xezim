@@ -256,7 +256,7 @@ endmodule
 "#;
 
 /// The `T` lines of `VARSEL`, as before the samples were watched; without
-/// `a_late`, which it does not accept, Verilator 5.046 prints the same.
+/// `a_late`, which it does not accept, the reference simulator prints the same.
 const VARSEL_EXPECTED: [&str; 14] = [
     "T 5 m2=2 m3=3 m4=4 b2=102 b3=103",
     "T 15 m2=2 m3=3 m4=4 b2=102 b3=103",

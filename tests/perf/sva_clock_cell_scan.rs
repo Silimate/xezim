@@ -10,9 +10,9 @@
 //!
 //! The first test is 256 asserts on four slow clocks next to a signal no
 //! assertion reads that makes every picosecond a time slot; the failure
-//! counts are Verilator 5.046's. The others run one site of each shape the
+//! counts are the reference simulator's. The others run one site of each shape the
 //! pass must not skip, and a site registered during a pass. Their counts are
-//! those of xezim before the index: Verilator 5.046 parses only part of
+//! those of xezim before the index: the reference simulator parses only part of
 //! those designs (no `or` in a clocking event, clocked named sequences,
 //! multiclocked sequences or procedural concurrent assertions) and runs no
 //! cover pass action.
@@ -63,7 +63,7 @@ endmodule
 const SHAPES: &str = r#"
 // Concurrent assertion sites of the shapes the edge pass must not skip.
 // `quiet` toggles every picosecond, so every picosecond is a time slot. VL
-// leaves out what Verilator 5.046 does not parse.
+// leaves out what the reference simulator does not parse.
 `timescale 1ps/1ps
 interface bus_if (input logic clk);
   logic v = 0;

@@ -290,6 +290,7 @@ impl<'a> BytecodeCompiler<'a> {
         ) -> bool {
             match &mut s.kind {
                 StatementKind::Null
+                | StatementKind::Import(_)
                 | StatementKind::Break
                 | StatementKind::Continue
                 | StatementKind::Return(None) => true,
@@ -869,6 +870,35 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §12.7: `stmt_is_blocking`, also through `repeat` and `do`-`while`
+    /// loops and case arms: `for (...) begin n = t[r]; repeat (n) #d ...;
+    /// end` suspends. The process-FSM `for` gate asks this, so such a loop
+    /// with an `int` loop variable compiles (it bailed `For_init_vardecl`);
+    /// the unrolling paths keep `stmt_is_blocking`.
+    pub(super) fn stmt_holds_wait(stmt: &Statement) -> bool {
+        match &stmt.kind {
+            StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+                stmts.iter().any(Self::stmt_holds_wait)
+            }
+            StatementKind::If {
+                then_stmt,
+                else_stmt,
+                ..
+            } => {
+                Self::stmt_holds_wait(then_stmt)
+                    || else_stmt.as_ref().is_some_and(|e| Self::stmt_holds_wait(e))
+            }
+            StatementKind::For { body, .. }
+            | StatementKind::While { body, .. }
+            | StatementKind::DoWhile { body, .. }
+            | StatementKind::Repeat { body, .. } => Self::stmt_holds_wait(body),
+            StatementKind::Case { items, .. } => {
+                items.iter().any(|it| Self::stmt_holds_wait(&it.stmt))
+            }
+            _ => Self::stmt_is_blocking(stmt),
+        }
+    }
+
     /// §9.4.2: does `stmt` suspend on something other than a `#` delay — an
     /// event control (`@`, including the intra-assignment `lhs = @(e) rhs`
     /// form), a `wait`, or a `wait fork`? The process-FSM For gate admits a
@@ -1418,6 +1448,8 @@ impl<'a> BytecodeCompiler<'a> {
                 real_formal_names.push(p.name.name.clone());
             }
             let eff_dt = Self::port_effective_type(&sfd.ports, i);
+            self.note_local_decl_type(slot, eff_dt);
+            self.note_formal_actual(slot, p, a, &items);
             if let Some(k) = self.inlined_local_kind_of(eff_dt, scope) {
                 self.local_kinds.insert(slot, k);
                 self.emit_local_fit(slot);
@@ -1596,6 +1628,7 @@ impl<'a> BytecodeCompiler<'a> {
         func: &Expression,
         args: &[Expression],
     ) -> Option<RegId> {
+        let skip_delegation = std::mem::take(&mut self.skip_call_delegation);
         let name = match &func.kind {
             ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
                 Some(h.path[0].name.name.clone())
@@ -1609,6 +1642,14 @@ impl<'a> BytecodeCompiler<'a> {
             }
             _ => None,
         };
+        // §23.8: a module helper's call into a child instance (`u.f(...)`)
+        // names that instance's subroutine; it is only ever delegated.
+        let mut hier_scope: Option<String> = None;
+        let name = name.or_else(|| {
+            let key = self.module_helper_callee(func)?;
+            hier_scope = key.rsplit_once('.').map(|(s, _)| s.to_string());
+            Some(key)
+        });
         let Some(name) = name else {
             self.bail("Expr_Call_func_not_single_ident");
             return None;
@@ -1832,8 +1873,32 @@ impl<'a> BytecodeCompiler<'a> {
                 && !scalarized
                 && input_only_scalar
                 && arity_le
-                && (has_string_port || !fn_pure(self))
+                && (hier_scope.is_some() || has_string_port || !fn_pure(self))
+                && !skip_delegation
             {
+                // §13.4: where the call runs exactly once, in order
+                // (`impure_inline_ok`), a function with effects inlines
+                // (module writes compile as the caller's own stores), which
+                // is far cheaper than re-entering the interpreter. Try that
+                // first; a body the inliner cannot take is delegated as
+                // before.
+                if self.impure_inline_ok
+                    && !self.comb_block
+                    && !self.method_mode
+                    && hier_scope.is_none()
+                    && !has_string_port
+                {
+                    let start = self.insns.len();
+                    let first_reg = self.next_reg;
+                    let saved_bail = self.bail_reason;
+                    self.skip_call_delegation = true;
+                    if let Some(r) = self.compile_pure_call(func, args) {
+                        return Some(r);
+                    }
+                    self.truncate_insns(start);
+                    self.next_reg = first_reg;
+                    self.bail_reason = saved_bail;
+                }
                 let call_start = self.insns.len();
                 let call_next = self.next_reg;
                 let mut ok = true;
@@ -1864,12 +1929,14 @@ impl<'a> BytecodeCompiler<'a> {
                             self.emit(Insn::Move(slot, v));
                         }
                     }
-                    self.emit(Insn::CallFreeFunction(CallFreeFunctionData::boxed(
+                    let mut call = CallFreeFunctionData::boxed(
                         dest,
                         Box::new(Name(name.clone().into_boxed_str())),
                         arg_start,
                         n,
-                    )));
+                    );
+                    call.scope = hier_scope.take().map(String::into_boxed_str);
+                    self.emit(Insn::CallFreeFunction(call));
                     // The defaulted tail is bound by exec_function_call's
                     // own §13.5.3 normalization; outputs are excluded by
                     // input_only_scalar.
@@ -1880,6 +1947,11 @@ impl<'a> BytecodeCompiler<'a> {
                 self.bail("Expr_Call_delegate");
                 return None;
             }
+        }
+        // A hierarchical callee runs in its own instance: never inlined here.
+        if hier_scope.is_some() {
+            self.bail("Expr_Call_func_not_single_ident");
+            return None;
         }
 
         // §6.6.7 resolver dispatch: a DYNAMIC-ARRAY formal (`input real
@@ -1920,6 +1992,9 @@ impl<'a> BytecodeCompiler<'a> {
                 return None;
             }
             let bank = *self.local_array_regs.get(&h.path[0].name.name)?;
+            if bank.cols.is_some() {
+                return None;
+            }
             let number = |e: &Expression| {
                 if let ExprKind::Number(n) = &e.kind {
                     self.eval_number_static(n)?.to_u64()
@@ -1974,9 +2049,14 @@ impl<'a> BytecodeCompiler<'a> {
                 // machinery: the body sees a register, the caller's actual
                 // is written on return. AES-style helpers
                 // (`mix_column(c0.., r0..)`) are exactly this shape.
+                // §13.5.2: an inout formal is copied in and out, like an
+                // input that is also written back.
                 (!matches!(
                     p.direction,
-                    PortDirection::Input | PortDirection::Ref | PortDirection::Output
+                    PortDirection::Input
+                        | PortDirection::Ref
+                        | PortDirection::Output
+                        | PortDirection::Inout
                 ) || !p.dimensions.is_empty())
                     && !(is_unsized_dim(p) && dyn_array_formal(p, a))
                     && output_bank.is_none_or(|(index, _)| index != i)
@@ -1995,9 +2075,13 @@ impl<'a> BytecodeCompiler<'a> {
         // ref/output REAL formals stay on the AST path — their write-back
         // would need the reverse conversion against the actual's own type.
         let ret_is_real = self.decl_is_real(&fd.return_type, Some(&name));
-        if fd.ports.iter().any(|p| {
+        // §13.5.2: a written-back REAL formal whose actual is itself real
+        // needs no conversion on the way back, so it is admitted.
+        if fd.ports.iter().zip(args).any(|(p, a)| {
             self.decl_is_real(&p.data_type, Some(&name))
                 && !matches!(p.direction, PortDirection::Input)
+                && !(matches!(p.direction, PortDirection::Output | PortDirection::Inout)
+                    && self.lvalue_is_real(a))
         }) {
             self.bail("Expr_Call_real_ref");
             return None;
@@ -2017,12 +2101,54 @@ impl<'a> BytecodeCompiler<'a> {
         // the value may then depend on module state, and the CA dependency
         // machinery follows callee reads, so re-evaluation still triggers).
         // Writes to module state stay disqualifying either way.
-        if !fn_pure(self) {
+        // §13.4: a function with effects (module writes, task calls,
+        // system tasks) inlines where its call runs exactly once
+        // (`impure_inline_ok`), outside comb blocks and method bodies (which
+        // delegate such calls), when its free names resolve unambiguously.
+        let impure_inline = !fn_pure(self);
+        if impure_inline
+            && !(self.impure_inline_ok
+                && !self.comb_block
+                && !self.method_mode
+                && self.callee_ext_reads_ok(&name))
+        {
             if std::env::var_os("XEZIM_PROBE_INLINE").is_some() {
                 eprintln!("[INLINE-FAIL] fn {} reason=impure", name);
             }
             self.bail("Expr_Call_impure");
             return None;
+        }
+        // §6.21, §13.3.1: as for an inlined task, a static subroutine's
+        // variables -- its locals, output formals and result -- keep their
+        // values between calls, and an inline gives each call fresh
+        // registers. Decline when one can carry a value to the next call.
+        // Only plain integral and real variables: a class handle, string,
+        // struct or typedef local or formal (`A t = new(v);`) needs the
+        // interpreter's typed frame, which the pure-call inliner does not
+        // rebuild for a body with effects.
+        if impure_inline && !Self::impure_inline_types_ok(&fd) {
+            self.bail("Expr_Call_impure_types");
+            return None;
+        }
+        if impure_inline {
+            let auto = matches!(fd.lifetime, Some(crate::ast::types::Lifetime::Automatic));
+            let leaf = name.rsplit(['.', ':']).next().unwrap_or(name.as_str());
+            let carries = |n: &str, dt: &crate::ast::types::DataType| {
+                Self::static_local_carries(n, Some(dt), &fd.items)
+            };
+            if (!auto
+                && (fd.ports.iter().any(|p| {
+                    !matches!(p.direction, PortDirection::Input)
+                        && carries(&p.name.name, &p.data_type)
+                }) || carries(leaf, &fd.return_type)
+                    || carries(&name, &fd.return_type)
+                    || (fd.items.iter().any(Self::stmt_declares)
+                        && Self::stmts_carry_static(&fd.items))))
+                || Self::body_has_carried_static(&fd.items, auto)
+            {
+                self.bail("Expr_Call_static_carry");
+                return None;
+            }
         }
         // §13.5.2 (#1867): an inlined callee holds its `ref` formals in
         // registers and writes them back on return, which is copy-in/copy-out.
@@ -2213,7 +2339,21 @@ impl<'a> BytecodeCompiler<'a> {
                 ));
                 continue;
             }
+            // §13.5.2: a `ref` actual that is a register-backed local (a
+            // block local, or a formal or local of an enclosing inlined body)
+            // is copied in and written back like a signal actual. The pure
+            // check above keeps the callee from naming it any other way, and
+            // `ref_actuals_may_overlap` from reaching it through a second
+            // writable actual, so the alias is unobservable during the call.
+            let local_ref = matches!(&a.kind, ExprKind::Ident(h)
+                    if self.local_var_reg_of(h).is_some()
+                        && !self.local_var_is_string.contains(&h.path[0].name.name)
+                        && !self.local_var_is_real.contains(&h.path[0].name.name))
+                && p.dimensions.is_empty()
+                && !self.decl_is_string(&p.data_type, Some(&name))
+                && !self.decl_is_real(&p.data_type, Some(&name));
             if matches!(p.direction, PortDirection::Ref)
+                && !local_ref
                 && (matches!(&a.kind, ExprKind::Ident(h) if self.local_var_reg_of(h).is_some())
                     || self.expr_to_signal_id(a).is_none())
             {
@@ -2229,6 +2369,8 @@ impl<'a> BytecodeCompiler<'a> {
             let formal_is_real = self.decl_is_real(&p.data_type, Some(&name));
             let slot = self.alloc_reg();
             self.record_local_packed_type(slot, &p.data_type);
+            // §13.5: the parser copies the preceding type for a bare name (`input s_t a, b`).
+            self.note_local_decl_type(slot, Self::port_effective_type(&fd.ports, i));
             if matches!(p.direction, PortDirection::Output) {
                 // §13.5.3: an output formal does NOT read the actual; it
                 // starts at its type's default and is copied out on return.
@@ -2270,6 +2412,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit_local_fit(slot);
             }
             binds.push((p.name.name.clone(), (slot, w)));
+            self.note_formal_actual(slot, p, a, &items);
             if let Some(fields) =
                 self.packed_formal_layout(Self::port_effective_type(&fd.ports, i), w)
             {
@@ -2294,7 +2437,10 @@ impl<'a> BytecodeCompiler<'a> {
             if let Some(elems) = formal_elems {
                 elem_struct_binds.push((p.name.name.clone(), (slot, elems)));
             }
-            if matches!(p.direction, PortDirection::Ref | PortDirection::Output) {
+            if matches!(
+                p.direction,
+                PortDirection::Ref | PortDirection::Output | PortDirection::Inout
+            ) {
                 ref_writes.push((a.clone(), slot, w));
             }
         }
@@ -2384,6 +2530,7 @@ impl<'a> BytecodeCompiler<'a> {
         // register too, so a body that assigns it (possibly across several
         // statements) works exactly like the single-assignment form.
         let ret_slot = self.alloc_reg();
+        self.note_local_decl_type(ret_slot, &fd.return_type);
         let ret_init = self.type_default_value_in(&fd.return_type, ret_w, Some(&name));
         self.emit(Insn::LoadConst(ret_slot, Box::new(ret_init)));
         if let Some(kind) = self.inlined_local_kind_of(&fd.return_type, Some(&name)) {
@@ -2445,7 +2592,10 @@ impl<'a> BytecodeCompiler<'a> {
         // will not compile, the whole inline has to fail so the caller uses
         // the ordinary (correct) call path.
         let saved_fallback = self.allow_ast_fallback;
-        self.allow_ast_fallback = false;
+        // A function inlined for its effects (above) takes statement
+        // fallbacks as an inlined task does: each carries the registers it
+        // names (`fb_carry`) or fails the inline.
+        self.allow_ast_fallback = impure_inline && saved_fallback;
         let saved_ret = self.inline_ret;
         let saved_ret_jumps = std::mem::take(&mut self.inline_ret_jumps);
         // §12.8: break/continue belong to loops in this subroutine, never
@@ -2698,6 +2848,20 @@ impl<'a> BytecodeCompiler<'a> {
         lifetime: &Option<crate::ast::types::Lifetime>,
         decl: &crate::ast::stmt::VarDeclarator,
     ) -> bool {
+        if self.method_mode
+            && let crate::ast::types::DataType::Interface { name, .. } = data_type
+            && decl.dimensions.is_empty()
+            && decl.init.is_none()
+        {
+            let slot = self.alloc_reg();
+            self.vif_registers
+                .insert(decl.name.name.clone(), name.name.clone());
+            self.local_var_regs
+                .insert(decl.name.name.clone(), (slot, 32));
+            self.local_kinds.insert(slot, LocalKind::Handle);
+            self.emit(Insn::LoadConst(slot, Box::new(Value::zero(32))));
+            return true;
+        }
         if self.decl_is_shortreal(data_type, None) {
             self.bail("shortreal_local");
             return false;
@@ -2789,32 +2953,37 @@ impl<'a> BytecodeCompiler<'a> {
             // inlined AES shift_rows / rcon table.) Every access
             // must fold to a constant index or the enclosing
             // compile fails and rolls back.
-            let bounds = if decl.dimensions.len() == 1 {
-                match &decl.dimensions[0] {
-                    UD::Range { left, right, .. } => {
-                        let l = self
-                            .fold_select_i64(left)
-                            .and_then(|v| u64::try_from(v).ok());
-                        let r = self
-                            .fold_select_i64(right)
-                            .and_then(|v| u64::try_from(v).ok());
-                        match (l, r) {
-                            (Some(l), Some(r)) => {
-                                let (lo, hi) = (l.min(r) as i64, l.max(r) as i64);
-                                Some((lo, (hi - lo + 1) as usize, l > r))
-                            }
-                            _ => None,
+            let dim_bounds = |me: &mut Self, d: &UD| match d {
+                UD::Range { left, right, .. } => {
+                    let l = me.fold_select_i64(left).and_then(|v| u64::try_from(v).ok());
+                    let r = me.fold_select_i64(right).and_then(|v| u64::try_from(v).ok());
+                    match (l, r) {
+                        (Some(l), Some(r)) => {
+                            let (lo, hi) = (l.min(r) as i64, l.max(r) as i64);
+                            Some((lo, (hi - lo + 1) as usize, l > r))
                         }
+                        _ => None,
                     }
-                    UD::Expression { expr, .. } => self
-                        .fold_select_i64(expr)
-                        .and_then(|n| u64::try_from(n).ok())
-                        .filter(|&n| n > 0)
-                        .map(|n| (0i64, n as usize, false)),
-                    _ => None,
                 }
-            } else {
-                None
+                UD::Expression { expr, .. } => me
+                    .fold_select_i64(expr)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .map(|n| (0i64, n as usize, false)),
+                _ => None,
+            };
+            // §7.4.2: a two-dimensional local (`real m [0:1][0:1]`, a
+            // task's scratch matrix) is one row-major bank; see `cols`.
+            let (bounds, cols) = match decl.dimensions.as_slice() {
+                [d] => (dim_bounds(self, d), None),
+                [d1, d2] => match (dim_bounds(self, d1), dim_bounds(self, d2)) {
+                    (Some((lo, rows, desc)), Some((lo2, row_len, desc2))) => (
+                        rows.checked_mul(row_len).map(|n| (lo, n, desc)),
+                        Some((row_len, lo2, desc2)),
+                    ),
+                    _ => (None, None),
+                },
+                _ => (None, None),
             };
             let Some((lo, len, descending)) = bounds.filter(|&(_, n, _)| n <= 256) else {
                 self.bail("VarDecl_array");
@@ -2826,6 +2995,11 @@ impl<'a> BytecodeCompiler<'a> {
             }
             let ew = self.decl_width(data_type);
             let element = self.local_kind_of(data_type, None);
+            // A two-dimensional bank holds plain integral or real elements.
+            if cols.is_some() && !matches!(element, Some(LocalKind::Real | LocalKind::Int { .. })) {
+                self.bail("VarDecl_array2_elem");
+                return false;
+            }
             // §7.4: the element sign, also for an enum or packed struct.
             let signed = match element {
                 Some(LocalKind::Int { signed, .. }) => Some(signed),
@@ -2863,6 +3037,7 @@ impl<'a> BytecodeCompiler<'a> {
                     element,
                     signed,
                     two_state,
+                    cols,
                 },
             );
             return true;
@@ -3211,6 +3386,14 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     fn compile_pure_body(&mut self, items: &[Statement]) -> bool {
+        // The body's own statements decide where its calls may inline.
+        let saved_impure = std::mem::replace(&mut self.impure_inline_ok, false);
+        let ok = self.compile_pure_body_items(items);
+        self.impure_inline_ok = saved_impure;
+        ok
+    }
+
+    fn compile_pure_body_items(&mut self, items: &[Statement]) -> bool {
         for st in items {
             match &st.kind {
                 StatementKind::VarDecl {
@@ -3275,6 +3458,85 @@ impl<'a> BytecodeCompiler<'a> {
             }
         }
         true
+    }
+
+    /// The result, formals and every local of `fd` are plain integral
+    /// vectors or atoms, `bit`/`logic` scalars, or reals (see the
+    /// effectful-inline admission in `compile_pure_call`).
+    fn impure_inline_types_ok(fd: &FunctionDeclaration) -> bool {
+        use crate::ast::types::DataType as DT;
+        fn plain(dt: &DT) -> bool {
+            matches!(
+                dt,
+                DT::IntegerVector { .. } | DT::IntegerAtom { .. } | DT::Real { .. } | DT::Implicit { .. }
+            )
+        }
+        fn stmt_ok(st: &Statement) -> bool {
+            match &st.kind {
+                StatementKind::VarDecl {
+                    data_type,
+                    declarators,
+                    ..
+                } => plain(data_type) && declarators.iter().all(|d| d.dimensions.is_empty()),
+                StatementKind::ParamDecl { .. } => true,
+                StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
+                    stmts.iter().all(stmt_ok)
+                }
+                StatementKind::If {
+                    then_stmt,
+                    else_stmt,
+                    ..
+                } => stmt_ok(then_stmt) && else_stmt.as_ref().is_none_or(|e| stmt_ok(e)),
+                StatementKind::Case { items, .. } => items.iter().all(|it| stmt_ok(&it.stmt)),
+                StatementKind::For { init, body, .. } => {
+                    init.iter().all(|fi| match fi {
+                        ForInit::VarDecl { data_type, .. } => plain(data_type),
+                        ForInit::Assign { .. } => true,
+                    }) && stmt_ok(body)
+                }
+                StatementKind::Foreach { body, .. }
+                | StatementKind::While { body, .. }
+                | StatementKind::DoWhile { body, .. }
+                | StatementKind::Repeat { body, .. }
+                | StatementKind::Forever { body } => stmt_ok(body),
+                _ => true,
+            }
+        }
+        (plain(&fd.return_type) || matches!(fd.return_type, DT::Void(_)))
+            && fd
+                .ports
+                .iter()
+                .all(|p| plain(&p.data_type) && p.dimensions.is_empty())
+            && fd.items.iter().all(stmt_ok)
+    }
+
+    /// §11.3, §11.4.7, §11.4.11: every call in `e` is evaluated exactly once
+    /// and in left-to-right order when `e` runs: none sits in an arm of a
+    /// conditional (a condition with x/z evaluates both arms) or in a system
+    /// call's arguments. The right operand of `&&`, `||` and `->` qualifies:
+    /// it is lowered once, under the left operand's branch.
+    pub(super) fn calls_evaluated_once(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call(c) => c.args.iter().all(Self::calls_evaluated_once),
+            ExprKind::Paren(x) => Self::calls_evaluated_once(x),
+            ExprKind::Unary { operand, .. } => Self::calls_evaluated_once(operand),
+            ExprKind::Binary { left, right, .. } => {
+                Self::calls_evaluated_once(left) && Self::calls_evaluated_once(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                Self::calls_evaluated_once(condition)
+                    && !Self::expr_has_effect(then_expr)
+                    && !Self::expr_has_effect(else_expr)
+            }
+            ExprKind::Index { expr, index } => {
+                Self::calls_evaluated_once(expr) && Self::calls_evaluated_once(index)
+            }
+            _ => !Self::expr_has_effect(e),
+        }
     }
 
     pub(super) fn try_inline_task(&mut self, task_name: &str) -> bool {
@@ -3397,8 +3659,6 @@ impl<'a> BytecodeCompiler<'a> {
         let mut string_formals: Vec<String> = Vec::new();
         let mut real_formals: Vec<String> = Vec::new();
         for (i, (p, a)) in ports.iter().zip(args).enumerate() {
-            // §13.5.2: a formal that omits its type inherits the previous
-            // formal's (the parser leaves it `Implicit`).
             let eff_dt = Self::port_effective_type(&ports, i);
             // §6.16 string formal: no declared width, so no Resize — a
             // resize would truncate the front of the text.
@@ -3456,6 +3716,7 @@ impl<'a> BytecodeCompiler<'a> {
             if is_string {
                 string_formals.push(p.name.name.clone());
             }
+            self.note_local_decl_type(slot, eff_dt);
             if let Some(fields) = self.packed_formal_layout(eff_dt, w) {
                 struct_binds.push((p.name.name.clone(), (slot, fields)));
             }
@@ -3986,7 +4247,7 @@ impl<'a> BytecodeCompiler<'a> {
             }
         }
         match &stmt.kind {
-            StatementKind::Null => true,
+            StatementKind::Null | StatementKind::Import(_) => true,
             StatementKind::VarDecl { declarators, .. }
             | StatementKind::ParamDecl { declarators, .. } => declarators
                 .iter()

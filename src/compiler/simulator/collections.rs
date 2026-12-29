@@ -1254,6 +1254,14 @@ impl Simulator {
         (open == 0).then_some(n)
     }
 
+    /// Whether the elements of the collection `name` are arrays (§7.4.5).
+    pub(super) fn names_coll_of_rows(&self, name: &str) -> bool {
+        self.has_coll_rows
+            && self
+                .coll_shape_at(name)
+                .is_some_and(|(shape, depth)| depth + 1 < shape.dims.len())
+    }
+
     /// The declared shape stored under the unselected name `root`.
     pub(super) fn root_coll_shape(&self, root: &str) -> Option<&CollShape> {
         if let Some(shape) = self.module.coll_shapes.get(root) {
@@ -1763,6 +1771,28 @@ impl Simulator {
         else {
             return None;
         };
+        // Follow aliases of the whole specialization and of its outer
+        // class before associating positional arguments with parameters.
+        if name.scopes.is_empty() && type_args.is_empty()
+            && let Some(target @ DataType::TypeReference { name: leaf, .. }) =
+                self.module.typedef_types.get(&name.name.name)
+            && leaf.has_scope()
+        {
+            return self.scoped_class_type_args(target);
+        }
+        if let Some(first) = name.scopes.first()
+            && first.type_args.is_empty()
+            && let Some(DataType::TypeReference { name: outer, type_args: args, .. }) =
+                self.module.typedef_types.get(&first.name.name)
+            && !args.is_empty()
+        {
+            let mut expanded = data_type.clone();
+            if let DataType::TypeReference { name, .. } = &mut expanded {
+                name.scopes[0].name = outer.name.clone();
+                name.scopes[0].type_args = args.clone();
+            }
+            return self.scoped_class_type_args(&expanded);
+        }
         if !name.scopes.iter().any(|s| !s.type_args.is_empty()) {
             return None;
         }
@@ -2597,10 +2627,16 @@ impl Simulator {
             ..
         } = dt
         {
+            let scoped = self.scoped_class_type_args(dt);
+            let type_args = scoped.as_ref().unwrap_or(type_args);
             if type_args.is_empty() {
                 return None;
             }
-            let base = tn.name.name.clone();
+            let base = if tn.has_scope() && self.module.classes.contains_key(&tn.qualified()) {
+                tn.qualified()
+            } else {
+                tn.name.name.clone()
+            };
             // The base must resolve to a real class (directly or after one
             // typedef hop, e.g. `this_type` -> `Wrapper`).
             let base = if self.module.classes.contains_key(&base) {
@@ -3047,6 +3083,14 @@ impl Simulator {
         }
     }
 
+    /// §12.7.3: the width and signedness of a `foreach` variable over the
+    /// collection `name`: the index type of an associative array, else `int`.
+    /// Unsigned, `i - 1 < 0` was never true in a loop over a class's array.
+    pub(super) fn foreach_key_type(&self, name: &str) -> (u32, bool) {
+        self.assoc_index_width_for(name)
+            .unwrap_or_else(|| (32, !self.is_associative_array(name)))
+    }
+
     /// Resolve the declared INDEX (key) width + signedness for an
     /// associative array, whether it lives at module scope (`name` in
     /// `module.assoc_index_widths`) or as a per-instance class property
@@ -3154,6 +3198,16 @@ impl Simulator {
     }
 
     pub(super) fn assoc_key_str(&self, name: &str, idx_val: &Value) -> String {
+        let converted;
+        let idx_val = if idx_val.has_xz() && !self.is_string_keyed_array(name) {
+            let Some(v) = self.convert_unknown_index(name, idx_val) else {
+                return idx_val.to_hex();
+            };
+            converted = v;
+            &converted
+        } else {
+            idx_val
+        };
         if self.is_string_keyed_array(name) {
             encode_name_key(&idx_val.to_sv_string()).into_owned()
         } else if idx_val.width > 64 {
@@ -3704,6 +3758,13 @@ impl Simulator {
         None
     }
 
+    /// Is the bare name `name` a variable of the top module, read by one of
+    /// its own processes?
+    fn names_top_variable(&self, name: &str) -> bool {
+        self.activation_scope.borrow().as_deref() == Some("")
+            && self.signal_name_to_id.contains_key(name)
+    }
+
     pub(super) fn get_signal_value_by_name(&self, name: &str) -> Option<Value> {
         if self.name_stats_on {
             self.name_stats[0].set(self.name_stats[0].get() + 1);
@@ -3750,7 +3811,10 @@ impl Simulator {
                 }
             }
         }
-        if !name.contains('.') {
+        // §23.9: in a process of the top module its own variables are the bare
+        // names; the hint may name a scope an earlier hierarchical reference
+        // of the process entered (`ar[0].a = a.x`).
+        if !name.contains('.') && !self.names_top_variable(name) {
             // Every undotted read under a scope hint probed `<hint>.<name>`
             // through a fresh String; reuse one buffer instead.
             let hinted: Option<usize> = {
@@ -4069,6 +4133,11 @@ impl Simulator {
                 return;
             }
         }
+        // §7.4.6: a cell that does not exist yet and lies outside its fixed
+        // array's declared range is no element: the write is ignored.
+        if name.contains('[') && !self.sig_contains_key(name) && self.outside_fixed_array(name) {
+            return;
+        }
         // A queue/dynamic-array ELEMENT (or element member) lives only in the
         // runtime map — mark the queue's `.size` comb proxy dirty so readers
         // re-fire (see Simulator::new).
@@ -4122,6 +4191,43 @@ impl Simulator {
             return;
         }
         self.sig_insert(name.to_string(), val);
+    }
+
+    /// The array and the label that the first select of the cell name `name`
+    /// gives (`1#sa[3].f`: `1#sa`, 3). The key of a specialization can hold a
+    /// `[` itself (`P#logic [7:0]::S[1]`).
+    fn cell_array_label(name: &str) -> Option<(&str, i64)> {
+        let scope = name.rfind("::").unwrap_or(0);
+        let open = scope + name[scope..].find('[')?;
+        let close = open + name[open..].find(']')?;
+        Some((&name[..open], name[open + 1..close].parse().ok()?))
+    }
+
+    /// §7.4.6: whether the cell `name` (`a[5]`, `a[5].f`) lies outside the
+    /// declared range of a one-dimensional fixed array.
+    pub(super) fn outside_fixed_array(&self, name: &str) -> bool {
+        let Some((base, label)) = Self::cell_array_label(name) else {
+            return false;
+        };
+        self.array_bounds_opt(base)
+            .is_some_and(|(lo, hi, _)| !(lo.min(hi)..=lo.max(hi)).contains(&label))
+            // These report a placeholder range.
+            && !self.has_dynamic_array(base)
+            && !self.has_queue_var(base)
+            && !self.has_assoc_entry(base)
+    }
+
+    /// §7.4.6, §7.10.1: whether the element member `name` (`q[5].f`) belongs
+    /// to an element that its queue, dynamic or fixed array does not have.
+    pub(super) fn member_of_missing_elem(&self, name: &str) -> bool {
+        let Some((base, label)) = Self::cell_array_label(name) else {
+            return false;
+        };
+        if self.has_dynamic_array(base) || self.has_queue_var(base) {
+            return self.initializing_queue.as_deref() != Some(base)
+                && (label < 0 || label as u64 >= self.get_queue_size(base));
+        }
+        self.outside_fixed_array(name)
     }
 
     /// §9.2.2.2: a changed table signal named `name` that is an element of a
@@ -4230,6 +4336,7 @@ impl Simulator {
         }
         let id = *self.signal_name_to_id.get(name)?;
         if !name.contains('.')
+            && !self.names_top_variable(name)
             && let Some(hint) = self.name_resolve_hint.borrow().as_deref()
         {
             // An undotted read tries the hinted scope's `<hint>.<name>`
@@ -4389,25 +4496,28 @@ impl Simulator {
             self.warn_invalid_queue_write(name, i, size);
             return None;
         }
-        // §7.5.1, §7.4.6: a negative index names no element of a dynamic
-        // array, and the write is ignored. Returned, it wrote the element its
-        // bits name unsigned (`d[k] = v` with `k = -1` of `logic signed [1:0]
-        // k` wrote `d[3]`). A fixed array can have negative labels (a class's
-        // `int g[-2:2]`), so its stores go on.
-        if i.is_some_and(|i| i < 0) {
-            let dynamic = match self.coll_shape_at(name) {
-                Some((shape, depth)) => matches!(shape.dims.get(depth), Some(Dim::Dyn)),
-                None => self.has_dynamic_array(name),
-            };
-            if dynamic {
-                return None;
-            }
+        // §7.4.6, §7.5: element writes never allocate a dynamic array.
+        // Only a queue may append at its current size (§7.10.1).
+        if self.has_dynamic_array(name) {
+            return None;
         }
         // Other sequence stores retain their existing assignment behavior.
         if let Some(i) = i && i >= 0 {
             self.set_queue_size(name, i as u64 + 1);
         }
         i
+    }
+
+    /// §7.4.6: whether `label` is inside the declared range of the fixed-size
+    /// array `name`; `None` when `name` is not a one-dimensional fixed array.
+    /// Queues and dynamic arrays report a placeholder range, so they are
+    /// excluded here and checked by `prepare_sequence_write`.
+    pub(super) fn fixed_array_has_label(&self, name: &str, label: i64) -> Option<bool> {
+        let (lo, hi, _) = self.array_bounds_opt(name)?;
+        if self.has_dynamic_array(name) || self.has_queue_var(name) {
+            return None;
+        }
+        Some((lo.min(hi)..=lo.max(hi)).contains(&label))
     }
 
     pub(super) fn is_queue_store(&self, name: &str) -> bool {
@@ -4543,13 +4653,13 @@ impl Simulator {
     pub(super) fn touch_queue(&mut self, obj_name: &str) {
         let key = Self::name_with_suffix(obj_name, ".size");
         if let Some(&id) = self.signal_name_to_id.get(key.as_str()) {
-            self.mark_dirty_id(id);
+            self.mark_proxy_dirty(id);
             self.dirty_any = true;
         }
         if let Some((root, _)) = obj_name.split_once('[') {
             let rkey = Self::name_with_suffix(root, ".size");
             if let Some(&id) = self.signal_name_to_id.get(rkey.as_str()) {
-                self.mark_dirty_id(id);
+                self.mark_proxy_dirty(id);
                 self.dirty_any = true;
             }
         }
@@ -4667,16 +4777,14 @@ impl Simulator {
     ///      stream (`srandom`/`set_randstate` was called on it). Its sequence is
     ///      therefore independent of the calling thread's — reseeding a thread
     ///      must not perturb an object's stream (§18.14.1);
-    ///   2. the CURRENT PROCESS, if it owns a private stream. This backs
+    ///   2. the CURRENT PROCESS, with its own stream. This backs
     ///      `$urandom`, `$urandom_range`, `shuffle()` and the randcase /
     ///      randsequence draws, so a `process::self().srandom(s)` makes the
     ///      thread's whole subsequent sequence a function of `s` alone,
     ///      independent of the scheduling order of sibling threads;
-    ///   3. otherwise the simulator-wide default stream (historical behaviour:
-    ///      entropy-seeded, or `+seed=<n>`).
     ///
     /// An object with NO private stream draws from the CURRENT PROCESS's stream
-    /// (priority 2, else 3): `process::self().srandom(s)` therefore makes a
+    /// (priority 2): `process::self().srandom(s)` therefore makes a
     /// fresh, otherwise-unseeded object's subsequent `randomize()` reproducible
     /// from `s` alone, exactly as an unseeded object's draw is attributed to its
     /// calling thread (§18.14.1). Only an object with its OWN stream is immune
@@ -4697,11 +4805,11 @@ impl Simulator {
             return self.obj_rng.get_mut(&h).unwrap();
         }
         // No private stream — fall through to the calling process's stream.
-        let pid = self.current_pid;
-        if self.proc_rng.contains_key(&pid) {
-            return self.proc_rng.get_mut(&pid).unwrap();
-        }
-        &mut self.rng
+        self.process_rng(self.current_pid)
+    }
+
+    pub(super) fn process_rng(&mut self, pid: usize) -> &mut SvRng {
+        self.proc_rng.entry(pid).or_insert_with(|| self.rng.process_stream(pid))
     }
 
     /// §18.5.4, §18.13: the `dist` schedules of an object are dealt from its
@@ -4756,7 +4864,7 @@ impl Simulator {
                     self.obj_rng.get(&key).copied()
                 };
                 let stream = existing.unwrap_or_else(|| {
-                    if is_process { self.rng } else { *self.cur_rng() }
+                    if is_process { *self.process_rng(key) } else { *self.cur_rng() }
                 });
                 let state = if is_process {
                     stream.to_state_string()
@@ -5029,7 +5137,7 @@ impl Simulator {
             Dim::Assoc(KeyKind::String) => (self.assoc_top_level_keys(prefix), None),
             Dim::Assoc(k) => {
                 let ty = match k {
-                    KeyKind::Integral { width, signed } => (*width, *signed),
+                    KeyKind::Integral { width, signed, .. } => (*width, *signed),
                     _ => (32, false),
                 };
                 let mut keys = self.assoc_top_level_keys(prefix);
@@ -5601,7 +5709,7 @@ impl Simulator {
             } else {
                 None
             };
-            let kw = self.assoc_index_width_for(&an).unwrap_or((32, false));
+            let kw = self.foreach_key_type(&an);
             let store = self.is_associative_array(&an).then(|| an.clone());
             return Some((keys, is_str, None, live, kw, store));
         }
@@ -5874,6 +5982,17 @@ impl Simulator {
         key: &str,
         dims: &[crate::ast::types::UnpackedDimension],
     ) {
+        // §13.5.1, §7.10.1: a copied queue formal retains its append
+        // semantics and bound even though its storage is per call.
+        if let Some(crate::ast::types::UnpackedDimension::Queue { max_size, .. }) = dims.first() {
+            class_metadata!(self.module.queue_vars, insert(key.to_string()));
+            if let Some(capacity) = max_size.as_ref()
+                .and_then(|b| self.eval_expr(b).to_i64())
+                .and_then(Self::bounded_queue_capacity)
+            {
+                class_metadata!(self.module.queue_max_sizes, insert(key.to_string(), capacity));
+            }
+        }
         if dims.len() < 2 {
             return;
         }
@@ -6084,6 +6203,7 @@ impl Simulator {
         class_metadata!(self.module.assoc_defaults, remove(key));
         class_metadata!(self.class_assoc_defaults, remove(key));
         class_metadata!(self.module.wildcard_assoc_arrays, remove(key));
+        class_metadata!(self.module.assoc_two_state_keys, remove(key));
         class_metadata!(self.assoc_tables, remove(key));
         class_metadata!(self.queue_elem_ids, remove(key));
         class_metadata!(self.module.queue_max_sizes, remove(key));
@@ -6161,6 +6281,7 @@ impl Simulator {
             signals.push((size_key.clone(), v.clone()));
         }
         self.queue_key_scratch = size_key;
+        let (shape, rows) = self.member_rows_save(name, &signals);
         let save = if take {
             QueueLocalSave {
                 signals,
@@ -6172,6 +6293,8 @@ impl Simulator {
                 assoc_entry: class_metadata!(self.module.associative_arrays, remove(name)),
                 width_only: false,
                 assoc_table: class_metadata!(self.assoc_tables, remove(name)),
+                shape,
+                rows,
             }
         } else {
             QueueLocalSave {
@@ -6184,6 +6307,8 @@ impl Simulator {
                 assoc_entry: self.module.associative_arrays.get(name).copied(),
                 width_only: false,
                 assoc_table: self.assoc_tables.get(name).cloned(),
+                shape,
+                rows,
             }
         };
         let mut key = self.queue_name_pool.pop().unwrap_or_default();
@@ -6191,6 +6316,57 @@ impl Simulator {
         key.push_str(name);
         self.queue_frame_saves.last_mut().unwrap().push((key, save));
         true
+    }
+
+    /// §7.4.5: the shape and rows `save_queue_local` keeps for a struct member
+    /// that is a queue or dynamic array of others.
+    fn member_rows_save(
+        &self,
+        name: &str,
+        signals: &[(String, Value)],
+    ) -> (Option<CollShape>, Vec<(String, (i64, i64, u32), bool)>) {
+        if !self.has_coll_rows || !name.contains('.') {
+            return (None, Vec::new());
+        }
+        let Some(shape) = self.module.coll_shapes.get(name).cloned() else {
+            return (None, Vec::new());
+        };
+        let rows = signals
+            .iter()
+            .filter_map(|(k, _)| k.strip_suffix("].size"))
+            .map(|k| format!("{k}]"))
+            .filter(|r| self.module.dynamic_arrays.contains(r))
+            .map(|r| {
+                let bounds = self.array_bounds_opt(&r).unwrap_or((0, 63, 32));
+                let is_queue = self.has_queue_var(&r);
+                (r, bounds, is_queue)
+            })
+            .collect();
+        (Some(shape), rows)
+    }
+
+    /// Put back what `member_rows_save` kept, in place of the callee's.
+    fn restore_member_rows(
+        &mut self,
+        name: &str,
+        shape: Option<CollShape>,
+        rows: Vec<(String, (i64, i64, u32), bool)>,
+    ) {
+        match shape {
+            Some(s) => {
+                class_metadata!(self.module.coll_shapes, insert(name.to_string(), s));
+            }
+            None => {
+                class_metadata!(self.module.coll_shapes, remove(name));
+            }
+        }
+        for (row, bounds, is_queue) in rows {
+            class_metadata!(self.module.dynamic_arrays, insert(row.clone()));
+            class_metadata!(self.module.arrays, insert(row.clone(), bounds));
+            if is_queue {
+                class_metadata!(self.module.queue_vars, insert(row));
+            }
+        }
     }
 
     /// A fresh local declaration shadows any prior global-scoped collection
@@ -6339,6 +6515,9 @@ impl Simulator {
             size_key.clear();
             size_key.push_str(&name);
             size_key.push_str(".size");
+            if self.has_coll_rows && name.contains('.') {
+                self.drop_seq_rows(&name);
+            }
             for k in self.sig_elem_keys(&name) {
                 self.sig_remove(&k);
             }
@@ -6358,7 +6537,12 @@ impl Simulator {
                 assoc_entry,
                 width_only: _,
                 assoc_table,
+                shape,
+                rows,
             } = save;
+            if self.has_coll_rows && name.contains('.') {
+                self.restore_member_rows(&name, shape, rows);
+            }
             for (k, v) in signals {
                 self.sig_insert(k, v);
             }

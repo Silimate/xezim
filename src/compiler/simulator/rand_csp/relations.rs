@@ -298,10 +298,10 @@ impl Simulator {
     /// a constant right-hand side. Returns None when the shape does not apply,
     /// leaving the caller's normal affine path untouched.
     ///
-    /// Restricted to UNSIGNED `a` and the logical `>>`. For a signed value
-    /// `>>` still zero-fills (only `>>>` sign-fills), so the
-    /// `a >> k == floor(a / 2**k)` identity this relies on does not hold once
-    /// `a` can be negative.
+    /// The division form is restricted to UNSIGNED `a`: a signed one
+    /// truncates toward zero (`csp_dividend_split`). The logical `>>` of a
+    /// signed value zero-fills (§11.4.10), so there the interval is one of
+    /// the bit patterns of `a`, which are `a + 2**w` for a negative `a`.
     #[allow(clippy::too_many_arguments)]
     fn csp_shr_rel(
         &mut self,
@@ -366,13 +366,21 @@ impl Simulator {
             }
             1i128 << k
         };
-        let c = i128::from(self.csp_const(other, env)?.to_i64()?);
+        let other = self.csp_const(other, env)?;
+        let c = i128::from(other.to_i64()?);
         if c < 0 {
             return None;
         }
         let a = self.csp_ae(csp, base, env)?;
-        let (w, sg) = Self::csp_ws(&a);
-        if sg || w == 0 || w > 64 {
+        let (mut w, sg) = Self::csp_ws(&a);
+        if sg && *operation == BinaryOp::ShiftRight && other.is_signed {
+            // §11.6.1: the operand is extended to the width of the relation
+            // before it is shifted.
+            w = w.max(other.width);
+        } else if sg {
+            return None;
+        }
+        if w == 0 || w > 64 {
             return None;
         }
         let (_, amax) = ws_range(w, false);
@@ -394,16 +402,29 @@ impl Simulator {
         let inv = matches!(op, BinaryOp::Neq | BinaryOp::CaseNeq) != neg;
         let mut fits = Vec::new();
         let mut cx = LinCx::new(csp);
-        let lin = Self::csp_lin(&a, w, false, &mut fits, &mut cx)?;
+        let lin = Self::csp_lin(&a, w, sg, &mut fits, &mut cx)?;
         let carries = cx.take();
         self.csp_add_carries(csp, carries);
+        let (rlo, rhi) = ws_range(w, sg);
         fits.push(Fit {
             lin: lin.clone(),
-            lo: 0,
-            hi: amax,
+            lo: rlo,
+            hi: rhi,
             modw: 0,
         });
-        let set: Dom = if lo > hi { Vec::new() } else { vec![(lo, hi)] };
+        let set: Dom = if lo > hi {
+            Vec::new()
+        } else if hi <= rhi {
+            vec![(lo, hi)]
+        } else {
+            // The patterns past `rhi` are the negative values.
+            let m = 1i128 << w;
+            let mut set = vec![(lo.max(rhi + 1) - m, hi - m)];
+            if lo <= rhi {
+                set.push((lo, rhi));
+            }
+            set
+        };
         let mut deps: Vec<usize> = lin.t.iter().map(|t| t.0).collect();
         for f in &fits {
             deps.extend(f.lin.t.iter().map(|t| t.0));
@@ -786,8 +807,9 @@ impl Simulator {
     /// `left op right` (§11.6.1: both sides extended to the context width
     /// and signedness).
     #[allow(clippy::too_many_arguments)]
-    /// Two equal-width packed ranges in `(a & b) == 0`. Any sign extension
-    /// merely repeats the high-bit pair, so the low bits decide the result.
+    /// Two equal-width packed ranges in `(a & b) == 0` or `(x & ~y) == 0`.
+    /// Any sign extension merely repeats the high-bit pair, so the low bits
+    /// decide the result.
     pub(super) fn csp_disjoint_ranges(
         &mut self,
         csp: &Csp,
@@ -795,7 +817,17 @@ impl Simulator {
         right: &Expression,
         env: &Env,
         konst: &mut dyn FnMut(&mut Self, &Expression) -> Option<i64>,
-    ) -> Option<[(usize, u32, u32); 2]> {
+    ) -> Option<[(usize, u32, u32, bool); 2]> {
+        let split_complement = |e: &Expression| {
+            let e = Self::unparen(e);
+            match &e.kind {
+                ExprKind::Unary {
+                    op: crate::ast::expr::UnaryOp::BitNot,
+                    operand,
+                } => ((**operand).clone(), true),
+                _ => (e.clone(), false),
+            }
+        };
         for (bits, zero) in [(left, right), (right, left)] {
             let ExprKind::Binary {
                 op: BinaryOp::BitAnd,
@@ -812,10 +844,15 @@ impl Simulator {
             if zero.is_real || zero.is_nonzero() != Some(false) {
                 continue;
             }
-            let (a, al, aw, _) = self.csp_slice_base_k(csp, a, konst)?;
-            let (b, bl, bw, _) = self.csp_slice_base_k(csp, b, konst)?;
+            let (a, ac) = split_complement(a);
+            let (b, bc) = split_complement(b);
+            if ac && bc {
+                continue;
+            }
+            let (a, al, aw, _) = self.csp_slice_base_k(csp, &a, konst)?;
+            let (b, bl, bw, _) = self.csp_slice_base_k(csp, &b, konst)?;
             if aw > 0 && aw == bw && aw as usize <= MAX_VARS {
-                return Some([(a, al, aw), (b, bl, bw)]);
+                return Some([(a, al, aw, ac), (b, bl, bw, bc)]);
             }
         }
         None
@@ -838,7 +875,7 @@ impl Simulator {
             }
             me.csp_const(e, env)?.to_i64()
         };
-        let [(a, al, w), (b, bl, _)] =
+        let [(a, al, w, ac), (b, bl, _, bc)] =
             self.csp_disjoint_ranges(csp, left, right, env, &mut konst)?;
         let bit_vars = |v: usize, lo: u32| -> Option<Vec<usize>> {
             if csp.vars[v].width == 1 {
@@ -853,9 +890,17 @@ impl Simulator {
         let a = bit_vars(a, al)?;
         let b = bit_vars(b, bl)?;
         let nodes = a.into_iter().zip(b).map(|(a, b)| {
-            let minus_b = Lin { t: vec![(b, -1)], k: 0 };
-            let (limit, rel) = if neg { (2, Rel::Eq) } else { (1, Rel::Le) };
-            self.csp_wide_lin(csp, &Lin::var(a), &minus_b, -limit, rel)
+            if ac || bc {
+                // `(x & ~y) == 0` means every `x` bit implies the matching
+                // `y` bit: x_i - y_i <= 0. Its negation is x_i - y_i == 1.
+                let (ordinary, complement) = if ac { (b, a) } else { (a, b) };
+                let (offset, rel) = if neg { (-1, Rel::Eq) } else { (0, Rel::Le) };
+                self.csp_wide_lin(csp, &Lin::var(ordinary), &Lin::var(complement), offset, rel)
+            } else {
+                let minus_b = Lin { t: vec![(b, -1)], k: 0 };
+                let (limit, rel) = if neg { (2, Rel::Eq) } else { (1, Rel::Le) };
+                self.csp_wide_lin(csp, &Lin::var(a), &minus_b, -limit, rel)
+            }
         }).collect();
         Some(if neg { Self::csp_wide_or(nodes) } else { Self::csp_wide_and(nodes) })
     }
@@ -1002,8 +1047,36 @@ impl Simulator {
             operand
         };
         let (a, b) = (widen_const(left, a, wl), widen_const(right, b, wr));
+        // §11.8.2: multiplication is modulo 2^w. A nonzero factor
+        // can be discarded in a comparison to zero only if no nonzero
+        // product can wrap to zero. Use the full operand domains, so the
+        // reduction remains valid under implication and backtracking.
+        let reduce = |product: Ae, target: &Ae| {
+            let bounds = |factor: &Ae| {
+                let mut cx = LinCx::new(csp);
+                let mut fits = Vec::new();
+                let lin = Self::csp_lin(factor, w, s, &mut fits, &mut cx)?;
+                if !fits.is_empty() { return None; }
+                cx.range(&lin)
+            };
+            if matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                && matches!(target, Ae::Const(v) if v.to_u64() == Some(0))
+                && let Ae::Mul(x, y) = &product
+                && let (Some((xl, xh)), Some((yl, yh))) = (bounds(x), bounds(y))
+                && xl.unsigned_abs().max(xh.unsigned_abs())
+                    .checked_mul(yl.unsigned_abs().max(yh.unsigned_abs()))
+                    .is_some_and(|limit| limit < (1u128 << w))
+            {
+                if yl > 0 || yh < 0 { return (**x).clone(); }
+                if xl > 0 || xh < 0 { return (**y).clone(); }
+            }
+            product
+        };
+        let a = reduce(a, &b);
+        let b = reduce(b, &a);
         let mut fits = Vec::new();
         let mut cx = LinCx::new(csp);
+        cx.dividend_neg.clone_from(&env.dividend_neg);
         // Keep affine product equalities on the functional path so an
         // ordered output does not count as an independent solution choice.
         cx.allow_affine_products = matches!(
@@ -1014,9 +1087,17 @@ impl Simulator {
             Self::csp_lin(&a, w, s, &mut fits, &mut cx),
             Self::csp_lin(&b, w, s, &mut fits, &mut cx),
         ) else {
+            if let Some(dividend) = cx.split_on.take()
+                && env.dividend_neg.len() < DIVIDEND_SPLIT_MAX
+                && let Some(n) =
+                    self.csp_dividend_split(csp, whole, op, left, right, &dividend, (w, s), env, neg)
+            {
+                return Some(n);
+            }
             return fallback(self, csp);
         };
         let carries = cx.take();
+        let assumed = std::mem::take(&mut cx.assumed);
         let (rlo, rhi) = ws_range(w, s);
         let nleaf = fits.len();
         fits.push(Fit {
@@ -1071,14 +1152,122 @@ impl Simulator {
             1
         };
         let wrap = Some(Wrap { w, s, n: nleaf, sg });
-        Some(Node::Lin {
+        let mut arm = vec![Node::Lin {
             lin,
             rel,
             fits,
             src,
             sneg: neg,
             wrap,
-        })
+        }];
+        // What the assumed sign of a dividend says about its quotient holds
+        // in this arm alone; with it the arm can be refuted by itself.
+        for a in assumed {
+            let link = Lin {
+                t: vec![(a.r, -1), (a.q, -a.divisor)],
+                k: 0,
+            }
+            .plus(&a.acc, 1)?;
+            for (lin, rel) in [(Lin::var(a.q).scale(-1)?, Rel::Le), (link, Rel::Eq)] {
+                let mut deps: Vec<usize> = lin.t.iter().map(|t| t.0).collect();
+                deps.sort_unstable();
+                let one = Self::literal_of(&Value::from_u64(1, 1), whole.span);
+                let src = self.csp_src(csp, SrcItem::Expr(one), &Env::default(), deps);
+                arm.push(Node::Lin {
+                    lin,
+                    rel,
+                    fits: Vec::new(),
+                    src,
+                    sneg: false,
+                    wrap: None,
+                });
+            }
+        }
+        Some(Self::csp_and(arm))
+    }
+
+    /// §11.4.3: a relation on a signed quotient or remainder, `a / 8 == 5`
+    /// with an `int a`. Division truncates toward zero, so it is linear only
+    /// once the sign of its dividend is known: `if (a < 0)` the relation on
+    /// the quotient of `-a`, else the one on that of `a`. Left to the
+    /// evaluator, the relation was judged only once `a` was fixed, and the
+    /// search ran out of its budget. `dividend` is the one whose sign the
+    /// translation missed; None when it is not the dividend of a division
+    /// written in the relation.
+    #[allow(clippy::too_many_arguments)]
+    fn csp_dividend_split(
+        &mut self,
+        csp: &mut Csp,
+        whole: &Expression,
+        op: BinaryOp,
+        left: &Expression,
+        right: &Expression,
+        dividend: &Lin,
+        (w, s): (u32, bool),
+        env: &Env,
+        neg: bool,
+    ) -> Option<Node> {
+        fn dividends<'a>(e: &'a Expression, out: &mut Vec<&'a Expression>) {
+            match &e.kind {
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => dividends(x, out),
+                ExprKind::Binary { op, left, right } => {
+                    dividends(left, out);
+                    if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                        out.push(left);
+                    }
+                    dividends(right, out);
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        dividends(left, &mut found);
+        dividends(right, &mut found);
+        let base = found.into_iter().find(|x| {
+            self.csp_ae(csp, x, env).is_some_and(|a| {
+                let mut cx = LinCx::new(csp);
+                let Some(acc) = Self::csp_lin(&a, w, s, &mut Vec::new(), &mut cx) else {
+                    return false;
+                };
+                // The dividend wraps at the width of the division.
+                match cx.carry(&acc, w, s) {
+                    Some(v) => Lin::var(v) == *dividend,
+                    None => acc == *dividend,
+                }
+            })
+        })?;
+        let zero = Expression::new(
+            ExprKind::Number(Box::new(crate::ast::expr::NumberLiteral::Integer {
+                size: Some(w),
+                signed: true,
+                base: crate::ast::expr::NumberBase::Decimal,
+                value: "0".to_string(),
+                cached_val: Default::default(),
+            })),
+            whole.span,
+        );
+        let cond = Expression::new(
+            ExprKind::Binary {
+                op: BinaryOp::Lt,
+                left: Box::new(base.clone()),
+                right: Box::new(zero),
+            },
+            whole.span,
+        );
+        let base_env = &env.optional_mask();
+        let mut arm = |me: &mut Self, dividend_neg: bool| {
+            let mut e = base_env.clone().into_owned();
+            e.dividend_neg.push((dividend.clone(), dividend_neg));
+            let sign = me.csp_bool(csp, &cond, base_env, !dividend_neg)?;
+            let rel = me.csp_rel(csp, whole, op, left, right, &e, neg)?;
+            Some(match sign {
+                Node::True => rel,
+                sign => Node::And(vec![sign, rel]),
+            })
+        };
+        let below = arm(self, true)?;
+        let above = arm(self, false)?;
+        Some(Node::Or(vec![below, above]))
     }
 
     /// §11.4.11: a relation with a conditional operand whose condition reads
@@ -1257,7 +1446,11 @@ impl Simulator {
                 self.csp_free(csp, lo, env) && self.csp_free(csp, hi, env)
             }
         });
-        if !ranges_free && !neg {
+        // A signed quotient is linear in each arm of `csp_dividend_split`
+        // only, which a relation makes and a set does not.
+        let divides = ranges_free
+            && self.csp_ae(csp, expr, env).is_some_and(|a| Self::csp_ws(&a).1 && a.divides());
+        if divides || !ranges_free && !neg {
             // §11.4.13: a bound that reads a rand variable (`dst inside
             // {[BASE : TOP - size*4]}`) makes each range the pair of
             // relations `lo <= expr <= hi` (a value: `expr == v`), and the
@@ -1284,7 +1477,7 @@ impl Simulator {
                         {
                             return self.csp_eval_node(csp, whole, env, neg);
                         }
-                        self.csp_bool(csp, &rel(BinaryOp::Eq, expr, v), env, false)?
+                        self.csp_bool(csp, &rel(BinaryOp::Eq, expr, v), env, neg)?
                     }
                     ConstraintRange::Range { lo, hi } => {
                         if matches!(lo.kind, ExprKind::Dollar)
@@ -1292,15 +1485,16 @@ impl Simulator {
                         {
                             return self.csp_eval_node(csp, whole, env, neg);
                         }
-                        let a = self.csp_bool(csp, &rel(BinaryOp::Leq, lo, expr), env, false)?;
-                        let b = self.csp_bool(csp, &rel(BinaryOp::Leq, expr, hi), env, false)?;
-                        Node::And(vec![a, b])
+                        let a = self.csp_bool(csp, &rel(BinaryOp::Leq, lo, expr), env, neg)?;
+                        let b = self.csp_bool(csp, &rel(BinaryOp::Leq, expr, hi), env, neg)?;
+                        if neg { Node::Or(vec![a, b]) } else { Node::And(vec![a, b]) }
                     }
                 };
                 alts.push(n);
             }
             return Some(match alts.len() {
                 1 => alts.pop().unwrap(),
+                _ if neg => Node::And(alts),
                 _ => Node::Or(alts),
             });
         }

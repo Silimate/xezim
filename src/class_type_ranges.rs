@@ -4,6 +4,7 @@
 //! parameter can change are read back from the parsed classes before those are
 //! dropped.
 
+mod arguments;
 mod bounds;
 mod calls;
 mod reader;
@@ -19,7 +20,10 @@ use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 pub(crate) use unread::{Unread, scopes_of};
 use xezim_core::ast::Span;
-use xezim_core::ast::decl::{ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem};
+use xezim_core::ast::decl::{
+    ClassDeclaration, ClassItem, ClassMethod, ClassMethodKind, ImportItem, PackageItem, ParamValue,
+    ParameterKind,
+};
 use xezim_core::ast::expr::{ExprKind, Expression};
 use xezim_core::ast::types::{
     DataType, IntegerVectorType, PackedDimension, Signing, SimpleType, UnpackedDimension,
@@ -52,7 +56,17 @@ struct Source<'a> {
     typedefs: OnceCell<TypedefKeys>,
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    /// Add the bounds of a range that the class `c` writes, which a generate block has
+    /// when `in_block`.
+    fn add(&mut self, c: &'a ClassDeclaration, bounds: [&'a Expression; 2], in_block: bool) {
+        let at = (c.name.name.as_str(), place(bounds[0].span, bounds[1].span));
+        let range = self.ranges.entry(at);
+        range
+            .and_modify(|r| *r = None)
+            .or_insert(Some((bounds, in_block)));
+    }
+
     fn keys(&self, elab: &ElaboratedModule) -> &TypedefKeys {
         self.typedefs.get_or_init(|| TypedefKeys::new(elab))
     }
@@ -65,8 +79,8 @@ impl Source<'_> {
 /// Put the packed ranges that `$bits` of a type of the class sizes back into
 /// the property types and typedefs of the class table, as written, where a
 /// parameter of the class can change them. Also those of a vector class argument
-/// with an element or a member of a constant, which elaboration left a number
-/// for.
+/// or default with an element or a member of a constant, or with another width or
+/// sign than 64 bits, which elaboration left a number for.
 pub fn record_class_type_ranges<'a>(
     definitions: &'a HashMap<String, SourceDefinition>,
     elab: &mut ElaboratedModule,
@@ -82,6 +96,24 @@ pub fn record_class_type_ranges<'a>(
         ..Default::default()
     };
     for_each_class(definitions, &mut |_, c, in_block| {
+        let params = c.params.iter().flat_map(|p| match &p.kind {
+            ParameterKind::Type { assignments } => &assignments[..],
+            ParameterKind::Data { .. } => &[],
+        });
+        let base = c.extends.iter().flat_map(|base| &base.args);
+        let base = base.filter_map(|arg| match arg {
+            ParamValue::Type(dt) => Some(dt),
+            ParamValue::Expr(e) => vector_arg(e),
+        });
+        for dt in params.filter_map(|p| p.init.as_ref()).chain(base) {
+            if matches!(dt, DataType::IntegerVector { .. }) {
+                each_range(dt, &mut |left, right| {
+                    if !is_number(left) || !is_number(right) {
+                        source.add(c, [left, right], in_block);
+                    }
+                });
+            }
+        }
         for item in &c.items {
             let dt = match item {
                 ClassItem::Property(p) => {
@@ -93,16 +125,9 @@ pub fn record_class_type_ranges<'a>(
                 ClassItem::Typedef(td) => &td.data_type,
                 _ => continue,
             };
-            let mut record = |left: &'a Expression, right: &'a Expression| {
-                let at = (c.name.name.as_str(), place(left.span, right.span));
-                let range = source.ranges.entry(at);
-                range
-                    .and_modify(|r| *r = None)
-                    .or_insert(Some(([left, right], in_block)));
-            };
             each_range(dt, &mut |left, right| {
                 if reads_type([left, right], &|_| true) {
-                    record(left, right);
+                    source.add(c, [left, right], in_block);
                 }
             });
             if let DataType::TypeReference { type_args, .. } = dt {
@@ -112,16 +137,13 @@ pub fn record_class_type_ranges<'a>(
                             .into_iter()
                             .any(|e| needs_source(e) || reads_part(e) || reads_name(e, &|_| true))
                         {
-                            record(left, right);
+                            source.add(c, [left, right], in_block);
                         }
                     });
                 }
             }
         }
     });
-    if source.ranges.is_empty() {
-        return;
-    }
     for def in definitions.values() {
         if let SourceDefinition::Package(p) = def {
             let exports = p.items.iter().filter_map(|item| match item {
@@ -133,11 +155,18 @@ pub fn record_class_type_ranges<'a>(
                 .insert(&p.name.name, exports.flatten().collect());
         }
     }
+    arguments::evaluate(definitions, elab, &source);
+    if source.ranges.is_empty() {
+        return;
+    }
     let sized: HashSet<&str> = source.ranges.keys().map(|(class, _)| *class).collect();
     let classes = elab.classes.iter();
     let classes = classes.filter(|(_, cd)| sized.contains(declared_name(cd)));
     let mut keys: Vec<String> = classes.map(|(key, _)| key.clone()).collect();
     keys.sort_unstable();
+    for key in &keys {
+        restore_header(elab, key, &source);
+    }
     // A typedef put back can size others, also those of a derived class.
     while (keys.iter()).fold(false, |any, key| restore_ranges(elab, key, &source) | any) {}
 }
@@ -161,7 +190,6 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
     let (found, changed) = (Cell::new(false), Cell::new(false));
     let restore = |left: &mut Expression, right: &mut Expression, is_arg: bool| {
         let at = (declared_name(cd), place(left.span, right.span));
-        let is_value = |e: &Expression| matches!(e.kind, ExprKind::Number(_));
         if is_arg
             && let Some(Some((bounds, _))) = source.ranges.get(&at)
             && bounds
@@ -191,7 +219,7 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
                 bounds.map(|bound| in_scope(elab, source, &chain, (*in_block, is_arg), bound))
         {
             // Elaboration leaves a range that it can't evaluate as written.
-            changed.set(changed.get() || is_value(left) && is_value(right));
+            changed.set(changed.get() || is_number(left) && is_number(right));
             found.set(true);
             (*left, *right) = (l, r);
         }
@@ -231,6 +259,128 @@ fn restore_ranges(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) -
         cd.property_type_args = property_args;
     }
     changed
+}
+
+/// §6.20.3, §11.6.1: put the bounds of the vectors that are the defaults of the type
+/// parameters of the class `key`, or arguments of its base, back where elaboration has a
+/// number for them. It evaluates them with 64 bits, whatever the widths and the signs of
+/// the constants are.
+fn restore_header(elab: &mut ElaboratedModule, key: &str, source: &Source<'_>) {
+    let cd = &elab.classes[key];
+    let chain = classes_seen(elab, cd);
+    // Whether the vector `dt` changes.
+    let restore = |dt: &mut DataType| {
+        let mut is_new = false;
+        each_range_mut(dt, &mut |left, right| {
+            let at = (declared_name(cd), place(left.span, right.span));
+            if let Some(Some((bounds, in_block))) = source.ranges.get(&at)
+                && let Some([l, r]) = refolded(
+                    elab,
+                    source,
+                    [left, right],
+                    *bounds,
+                    &|bound| in_scope(elab, source, &chain, (*in_block, true), bound),
+                    &|| scopes_of(elab, cd),
+                )
+            {
+                is_new = true;
+                (*left, *right) = (l, r);
+            }
+        });
+        is_new
+    };
+    let mut defaults = cd.type_param_default_types.clone();
+    let mut texts = cd.type_param_defaults.clone();
+    let mut is_new = false;
+    for (name, dt) in &mut defaults {
+        let mut new = dt.clone();
+        // §8.25: the text of the default names the specialization.
+        if matches!(dt, DataType::IntegerVector { .. })
+            && restore(&mut new)
+            && let Some(text) = data_type_to_spec_fragment(&new)
+        {
+            is_new = true;
+            *dt = new;
+            if let Some(entry) = texts.iter_mut().find(|(n, _)| n == name) {
+                entry.1 = text;
+            }
+        }
+    }
+    let mut base = cd.extends_param_values.clone();
+    let mut base_texts = cd.extends_type_args.clone();
+    for (arg, text) in base.iter_mut().zip(&mut base_texts) {
+        let mut label = None;
+        let dt = match arg {
+            ParamValue::Type(dt) if matches!(dt, DataType::IntegerVector { .. }) => dt,
+            ParamValue::Type(_) => continue,
+            ParamValue::Expr(e) => {
+                if let ExprKind::NamedArg(named) = &e.kind {
+                    label = Some(named.name.name.clone());
+                }
+                match vector_arg_mut(e) {
+                    Some(dt) => dt,
+                    None => continue,
+                }
+            }
+        };
+        let mut new = dt.clone();
+        if restore(&mut new)
+            && let Some(of_type) = data_type_to_spec_fragment(&new)
+        {
+            is_new = true;
+            *dt = new;
+            *text = match label {
+                Some(label) => format!(".{label}({of_type})"),
+                None => of_type,
+            };
+        }
+    }
+    if is_new && let Some(cd) = elab.classes.get_mut(key) {
+        let cd = Arc::make_mut(cd);
+        (cd.type_param_default_types, cd.type_param_defaults) = (defaults, texts);
+        let values = base.iter().filter_map(|arg| match arg {
+            ParamValue::Expr(e) => Some(e.clone()),
+            ParamValue::Type(_) => None,
+        });
+        cd.extends_args = values.collect();
+        (cd.extends_param_values, cd.extends_type_args) = (base, base_texts);
+    }
+}
+
+/// The range `now` of a vector argument or default with the bounds that its source `bounds`
+/// have, where elaboration put a number for one of those. `value` evaluates a bound, and
+/// `scopes` has the scopes that a name in it is looked up in. The bounds stay as written
+/// where elaboration misreads a constant in them: a run doesn't take a width from those.
+/// None when elaboration left the range as it is, or when a bound has no known value.
+fn refolded<'n>(
+    elab: &ElaboratedModule,
+    source: &Source<'_>,
+    now: [&Expression; 2],
+    bounds: [&Expression; 2],
+    value: &dyn Fn(&Expression) -> Option<Expression>,
+    scopes: &dyn Fn() -> Vec<&'n str>,
+) -> Option<[Expression; 2]> {
+    let is_folded = |(now, bound): (&Expression, &Expression)| {
+        needs_source(now) || is_number(now) && !is_number(bound)
+    };
+    if !now.into_iter().zip(bounds).any(is_folded) {
+        return None;
+    }
+    let is_misread = |bound: &Expression| {
+        source.unread.is_in(scopes, bound) || source.selects(elab).have_offset(bound)
+    };
+    if bounds.into_iter().any(is_misread) {
+        return Some(bounds.map(Expression::clone));
+    }
+    match bounds.map(value) {
+        [Some(left), Some(right)] => Some([left, right]),
+        _ => None,
+    }
+}
+
+/// Whether `e` is a literal number.
+fn is_number(e: &Expression) -> bool {
+    matches!(e.kind, ExprKind::Number(_))
 }
 
 /// The class `cd`, its bases and the classes around them, inner scopes first.
@@ -276,16 +426,64 @@ fn sized_names(classes: &[&ElaboratedClass]) -> HashSet<String> {
     }
 }
 
-/// §23.9: `bound`, written in the first of `classes`, with the values of the
-/// constants around the class, and in a type query with their types. A name
-/// that is no constant stays. None when the name could read a wrong value. What else
-/// isn't known gives None in an argument, which has 64 bits then, but not in the
-/// range of a property, which would be one of another type.
+/// What has a bound, outside of all classes: names in it are looked up from there.
+#[derive(Clone, Copy)]
+struct Around<'a> {
+    /// The outermost class, or the variable, with the path of its scope before it.
+    name: &'a str,
+    module: Option<&'a str>,
+    package: Option<&'a str>,
+    /// Whether a generate block has the class. Which one isn't known.
+    in_block: bool,
+}
+
+impl<'a> Around<'a> {
+    /// The place of the outermost class around `cd`. None when elaboration doesn't have
+    /// that one.
+    fn of_class(
+        elab: &'a ElaboratedModule,
+        cd: &'a ElaboratedClass,
+        in_block: bool,
+    ) -> Option<Self> {
+        let mut cd = cd;
+        while let Some(outer) = cd.enclosing.as_ref() {
+            cd = elab.classes.get(outer)?;
+        }
+        Some(Self {
+            name: &cd.name,
+            module: cd.declaring_module.as_deref(),
+            package: elab
+                .class_decl_pkg
+                .get(declared_name(cd))
+                .map(String::as_str),
+            in_block,
+        })
+    }
+}
+
+/// `in_place` for a bound written in the first of `classes`, which a generate block has
+/// when `in_block`.
 fn in_scope(
     elab: &ElaboratedModule,
     source: &Source<'_>,
     classes: &[&ElaboratedClass],
     (in_block, is_arg): (bool, bool),
+    bound: &Expression,
+) -> Option<Expression> {
+    let around = Around::of_class(elab, classes[0], in_block)?;
+    in_place(elab, source, classes, (around, is_arg), bound)
+}
+
+/// §23.9: `bound`, written in the first of `classes` or `around` them, with the values of
+/// the constants around the class, and in a type query with their types. A name
+/// that is no constant stays. None when the name could read a wrong value. What else
+/// isn't known gives None in an argument, which has 64 bits then, but not in the
+/// range of a property, which would be one of another type.
+fn in_place(
+    elab: &ElaboratedModule,
+    source: &Source<'_>,
+    classes: &[&ElaboratedClass],
+    (around, is_arg): (Around<'_>, bool),
     bound: &Expression,
 ) -> Option<Expression> {
     let mut called: HashSet<String> = HashSet::default();
@@ -325,10 +523,6 @@ fn in_scope(
             && !type_names(dt, &hidden))
         .then_some(dt)
     };
-    let mut around = classes[0];
-    while let Some(outer) = around.enclosing.as_ref() {
-        around = elab.classes.get(outer)?;
-    }
     let itself = |_: &str, v: &Value| Some(v.clone());
     let mut result = bound.clone();
     let text_of = |name: Named<'_>| {
@@ -340,7 +534,7 @@ fn in_scope(
             return param_text(elab, cd, name);
         }
         let mut text = Cell::new(Text::Open(None));
-        constant_around(elab, source, around, in_block, name, &|key, v| {
+        constant_around(elab, source, around, name, &|key, v| {
             text.set(constant_text(elab, key));
             Some(v.clone())
         });
@@ -357,7 +551,7 @@ fn in_scope(
         if stays(first) && !name.contains("::") {
             return None;
         }
-        let value = constant_around(elab, source, around, in_block, name, read);
+        let value = constant_around(elab, source, around, name, read);
         if in_query && !name.contains("::") && property(first).is_some() {
             is_known &= value == Some(None);
             return None;
@@ -384,7 +578,7 @@ fn in_scope(
         if query == "$bits"
             && let Some(name) = plain_name(whole)
             && !classes.iter().any(|cd| is_member(cd, name))
-            && let Some(bits) = typedef_bits(elab, source.keys(elab), &around.name, name)
+            && let Some(bits) = typedef_bits(elab, source.keys(elab), around.name, name)
             && (is_arg || bits.is_some())
         {
             has_sizes &= bits.is_some();
@@ -625,18 +819,18 @@ pub(crate) fn text_of(
 }
 
 /// The vector with the width and sign of the integral typedef `name`, which the
-/// design has where the class `cd` is.
+/// design has `around` a class.
 fn integral_typedef(
     elab: &ElaboratedModule,
     source: &Source<'_>,
-    (cd, is_arg): (&ElaboratedClass, bool),
+    (around, is_arg): (Around<'_>, bool),
     name: &str,
 ) -> Option<DataType> {
-    let key = match typedef_key(elab, source.keys(elab), &cd.name, name) {
+    let key = match typedef_key(elab, source.keys(elab), around.name, name) {
         Some(Some(key)) => key,
         _ if is_arg => return None,
         _ => {
-            let instance = cd.name.rsplit_once('.');
+            let instance = around.name.rsplit_once('.');
             let own = instance.map(|(path, _)| format!("{path}.{name}"));
             own.filter(|key| elab.typedef_types.contains_key(key))
                 .unwrap_or_else(|| name.to_string())
@@ -1053,15 +1247,13 @@ pub(crate) fn names_type(e: &Expression, is_other: &dyn Fn(&str) -> bool) -> boo
 /// What to read of the constant with a key and a value.
 type Read<'r> = &'r dyn Fn(&str, &Value) -> Option<Value>;
 
-/// What `read` gives for the constant `name` of the class `cd`, which a generate
-/// block has when `in_block`: that of the module instance, package or compilation
-/// unit around it, or an imported one. Some(None) when it is no constant, and
-/// None when the value isn't known.
+/// What `read` gives for the constant `name` that `around` sees: that of the generate
+/// block, module instance, package or compilation unit around it, or an imported one.
+/// Some(None) when it is no constant, and None when the value isn't known.
 fn constant_around(
     elab: &ElaboratedModule,
     source: &Source<'_>,
-    cd: &ElaboratedClass,
-    in_block: bool,
+    around: Around<'_>,
     name: &str,
     read: Read<'_>,
 ) -> Option<Option<Value>> {
@@ -1081,17 +1273,25 @@ fn constant_around(
     let mut found = Vec::new();
     if name.contains("::") {
         found.extend(constant(name));
-    } else if let Some(package) = elab.class_decl_pkg.get(declared_name(cd)) {
+    } else if let Some(package) = around.package {
         let own = constant(&format!("{package}::{name}"));
         found.extend(own.or_else(|| imported(package)).or_else(of_unit));
-    } else if let Some(module) = &cd.declaring_module {
-        let scope = match cd.name.rsplit_once('.') {
-            Some((instance, _)) => format!("{instance}."),
-            None => String::new(),
+    } else if let Some(module) = around.module {
+        // The generate blocks around a variable, then the module instance.
+        let mut path = around.name;
+        let (own, scope) = loop {
+            path = path.rsplit_once('.').map_or("", |(outer, _)| outer);
+            let scope = match path {
+                "" => String::new(),
+                path => format!("{path}."),
+            };
+            let own = constant(&format!("{scope}{name}"));
+            if own.is_some() || path.is_empty() || source.keys(elab).instances.contains(path) {
+                break (own, scope);
+            }
         };
-        let own = constant(&format!("{scope}{name}"));
         found.extend(own.or_else(|| imported(module)));
-        if in_block {
+        if around.in_block {
             // Which block has the class isn't known.
             let blocks = elab.parameters.iter().filter(|(key, _)| {
                 let rest = key.strip_prefix(&scope).and_then(|k| k.strip_suffix(name));
@@ -1118,7 +1318,7 @@ fn constant_around(
         // A genvar, or a name that a run would look for in other scopes.
         None if name.contains('.') => None,
         None if name.contains("::") => Some(None),
-        None if in_block => None,
+        None if around.in_block => None,
         None => {
             let mut constants = elab.parameters.keys();
             (!constants.any(|key| leaf(key) == name)).then_some(None)

@@ -476,3 +476,88 @@ fn each_operand_is_compiled_once() {
         "{text}\n{off}"
     );
 }
+
+/// Named properties used twice in one scope with different `$past` gates
+/// (§16.9.3), and `a8`, whose `$past` is written out. The two uses share one
+/// history, and each evaluation of the call sets the gate of the next sample.
+/// That is not what §16.9.3 asks for, where each use has a gate of its own; it
+/// is what the interpreter does, and the compiled booleans and gates must do
+/// the same. The enable of the second use is off at some ticks, so either gate
+/// can be the last one set: `a1`'s by its antecedent, and `a6`'s and `a7`'s by
+/// the `&&` that then never gets to the `$past`. The gate is the formal itself
+/// in `gated` and `skipped`; `!gg` in `inverted` and `gg & 1'b1` in `masked`
+/// have the same span in both uses but other contents.
+const SHARED_GATES: &str = "`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic [7:0] a = 0;
+  logic e1 = 0, e2 = 0, g = 0;
+  int pc [9], fc [9];
+  always @(negedge clk) begin
+    a <= a + 1;
+    e1 <= a[0];
+    e2 <= a[1];
+    g <= a[2];
+  end
+  property gated(x, gg, en); @(posedge clk) en |-> $past(x, 1, gg) + 8'd3 > a; endproperty
+  property inverted(gg, d, en); @(posedge clk) en |-> $past(a, 1, !gg) + d > a; endproperty
+  property masked(gg, d, en); @(posedge clk) en |-> $past(a, 1, gg & 1'b1) + d > a; endproperty
+  property skipped(en, gg); @(posedge clk) !(en && $past(a, 1, gg) + 8'd3 > a); endproperty
+  a0: assert property (gated(a, e1, 1'b1)) pc[0]++; else fc[0]++;
+  a1: assert property (gated(a, e2, g)) pc[1]++; else fc[1]++;
+  a2: assert property (inverted(e1, 8'd2, 1'b1)) pc[2]++; else fc[2]++;
+  a3: assert property (inverted(g, 8'd3, e2)) pc[3]++; else fc[3]++;
+  a4: assert property (masked(e2, 8'd2, 1'b1)) pc[4]++; else fc[4]++;
+  a5: assert property (masked(g, 8'd4, a[1])) pc[5]++; else fc[5]++;
+  a6: assert property (skipped(e1, e2)) pc[6]++; else fc[6]++;
+  a7: assert property (skipped(a[3], g)) pc[7]++; else fc[7]++;
+  a8: assert property (@(posedge clk) $past(a, 2, e1) + 8'd4 > a) pc[8]++; else fc[8]++;
+  initial #1998 begin
+    for (int i = 0; i < 9; i++) $display(\"T %0d pass %0d fail %0d\", i, pc[i], fc[i]);
+    $finish;
+  end
+endmodule
+";
+
+/// A `$past` gate that changes from one use to the next gives the counts of
+/// the run that compiles nothing, in every mode. No operand or gate is
+/// compiled more than once: the nine `$past` have at most nine operands and
+/// nine gates, fewer while two uses share a history. What is left to the
+/// interpreter is left because a gate changed (`gate_changed`); if each use
+/// had a history of its own, nothing would be.
+#[test]
+fn a_gate_that_changes_between_uses_is_the_interpreters() {
+    let dir = design_dir("shared_gates", SHARED_GATES);
+    for env in MODES {
+        let mut off = env.to_vec();
+        off.push(("XEZIM_PURE_EXPRS", "0"));
+        let off = run_in(&dir, &off, &[]);
+        let want = t_lines(&off);
+        assert_eq!(want.len(), 9, "{env:?}:\n{off}");
+        assert!(want.iter().any(|l| !l.contains(" pass 0 ")), "{off}");
+        assert!(want.iter().any(|l| !l.ends_with(" fail 0")), "{off}");
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), want, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            let compiled = counter(&text, "compiled=");
+            assert!((1..=18).contains(&compiled), "{env:?}:\n{text}");
+            for kind in ["sampled_operand", "sva_leaf"] {
+                assert!(
+                    counter_of(&text, kind, "evals_compiled=") > 0,
+                    "{env:?}:\n{text}"
+                );
+                for (why, n, _) in refused_of(&text, kind) {
+                    assert_eq!((why.as_str(), n), ("gate_changed", 0), "{env:?}:\n{text}");
+                }
+            }
+            assert_evals_add_up(&text, &format!("{env:?}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

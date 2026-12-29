@@ -775,11 +775,21 @@ impl Simulator {
                 ident.clear();
             }
         };
+        // §5.9: the text of a string literal names nothing. A `\"` does not end it.
+        let mut in_string = false;
+        let mut is_escaped = false;
         for ch in args.chars() {
+            if in_string {
+                in_string = is_escaped || ch != '"';
+                is_escaped = !is_escaped && ch == '\\';
+                out.push(ch);
+                continue;
+            }
             if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
                 ident.push(ch);
                 continue;
             }
+            in_string = ch == '"';
             if !ident.is_empty() {
                 flush(&mut out, &mut ident, before);
                 before = 'a';

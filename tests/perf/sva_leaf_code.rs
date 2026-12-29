@@ -23,13 +23,13 @@
 //! Booleans that mix signed and unsigned operands of different widths
 //! (§11.8.1) are checked against the same expressions in an `always` block.
 //! A signed literal that `===` or `!==` compares with a wider operand not
-//! known to be signed, which the interpreter extends by its sign, stays
-//! with the interpreter; the forms both readings agree on compile. So do a
-//! fill literal that a cast, a sign conversion or a replication gives its own
-//! width (§5.7.1), a select of a 2-state variable whose index can leave the
-//! range or have x bits, which reads 0 there (§11.5.1), a part select or
-//! one with negative labels whose index can wrap below 0, which reads x, and
-//! a part select of rows whose bit offset can wrap, which reads x too.
+//! known to be signed, which the interpreter extends by its sign, stays with
+//! the interpreter; the forms both readings agree on compile. So do a fill
+//! literal that a cast, a sign conversion or a replication gives its own
+//! width (§5.7.1), a select with a constant index out of the range or one
+//! wider than 32 bits, one whose declared width or sign the compiler does
+//! not find, and any other select at the ticks where its index has x bits or
+//! is out of the range (§11.5.1).
 //!
 //! xezim gave the same counts before the booleans were compiled.
 use std::path::{Path, PathBuf};
@@ -225,10 +225,16 @@ module top;
   logic [7:0] w = 0;
   logic [2:0] q = 0;
   logic i = 0;
-  int p [10], e [10];
+  logic signed [3:0][3:0] sr = 0;
+  logic signed [3:0] su [0:3] = '{default: 0};
+  struct packed { logic signed [3:0] a; logic u; } ss = 0;
+  logic [1:0] k = 0;
+  int p [20], e [20];
   always @(negedge clk) begin
     r = {r[30:0], r[31] ^ r[21] ^ r[1] ^ r[0]};
     {i, q, sa, u, sb, w} <= r[23:0];
+    {k, sr, ss} <= r[30:8];
+    foreach (su[j]) su[j] <= r[4 * j + 9 +: 4];
   end
   m0: assert property (@(posedge clk) (sa | u) < w) p[0]++;
   m1: assert property (@(posedge clk) sa + w > 8'd100) p[1]++;
@@ -240,6 +246,19 @@ module top;
   m7: assert property (@(posedge clk) (i ? sa : u) + q > 4'd7) p[7]++;
   m8: assert property (@(posedge clk) (sa + sb) > $signed(w)) p[8]++;
   m9: assert property (@(posedge clk) ((sb ^ sa) & 8'hff) > 8'd20) p[9]++;
+  // Selects (§7.4.1, §11.8.1): a row of a signed packed array and a part
+  // select are unsigned, also over the full width; an element of an unpacked
+  // array and a member have their type's sign.
+  m10: assert property (@(posedge clk) sr[k] < sb) p[10]++;
+  m11: assert property (@(posedge clk) su[k] < sb) p[11]++;
+  m12: assert property (@(posedge clk) (su[k] >>> 1) < sb) p[12]++;
+  m13: assert property (@(posedge clk) su[k] / 3'sd2 < sb) p[13]++;
+  m14: assert property (@(posedge clk) su[k] === sb) p[14]++;
+  m15: assert property (@(posedge clk) ss.a < sb) p[15]++;
+  m16: assert property (@(posedge clk) ss.a[3:0] < sb) p[16]++;
+  m17: assert property (@(posedge clk) sb[4:0] < su[k]) p[17]++;
+  m18: assert property (@(posedge clk) (sr[k][3:1] >>> 1) + sa < sb) p[18]++;
+  m19: assert property (@(posedge clk) {su[k]} + sa < sb) p[19]++;
   always @(posedge clk) begin
     if ((sa | u) < w) e[0]++;
     if (sa + w > 8'd100) e[1]++;
@@ -251,6 +270,16 @@ module top;
     if ((i ? sa : u) + q > 4'd7) e[7]++;
     if ((sa + sb) > $signed(w)) e[8]++;
     if (((sb ^ sa) & 8'hff) > 8'd20) e[9]++;
+    if (sr[k] < sb) e[10]++;
+    if (su[k] < sb) e[11]++;
+    if ((su[k] >>> 1) < sb) e[12]++;
+    if (su[k] / 3'sd2 < sb) e[13]++;
+    if (su[k] === sb) e[14]++;
+    if (ss.a < sb) e[15]++;
+    if (ss.a[3:0] < sb) e[16]++;
+    if (sb[4:0] < su[k]) e[17]++;
+    if ((sr[k][3:1] >>> 1) + sa < sb) e[18]++;
+    if ({su[k]} + sa < sb) e[19]++;
   end
   initial #2003 begin
     foreach (p[k]) $display("T %0d pass %0d always %0d", k, p[k], e[k]);
@@ -260,7 +289,7 @@ endmodule
 "#;
 
 /// The passes of `MIXED`'s assertions and of their `always` twins.
-const MIXED_EXPECTED: [&str; 10] = [
+const MIXED_EXPECTED: [&str; 20] = [
     "T 0 pass 192 always 192",
     "T 1 pass 129 always 129",
     "T 2 pass 199 always 199",
@@ -271,10 +300,20 @@ const MIXED_EXPECTED: [&str; 10] = [
     "T 7 pass 92 always 92",
     "T 8 pass 103 always 103",
     "T 9 pass 66 always 66",
+    "T 10 pass 151 always 151",
+    "T 11 pass 98 always 98",
+    "T 12 pass 95 always 95",
+    "T 13 pass 93 always 93",
+    "T 14 pass 9 always 9",
+    "T 15 pass 93 always 93",
+    "T 16 pass 194 always 194",
+    "T 17 pass 31 always 31",
+    "T 18 pass 165 always 165",
+    "T 19 pass 125 always 125",
 ];
 
 /// Booleans of `MIXED` compiled; none is left to the interpreter.
-const MIXED_COMPILED: u64 = 10;
+const MIXED_COMPILED: u64 = 20;
 
 const LITERALS: &str = r#"
 // Signed literals compared by `===`, `!==` and `==?`, each next to the same
@@ -514,7 +553,7 @@ module top;
     t <= n < 5 ? 2 : 32'sh8000_0000;
     on <= n >= 5;
   end
-  // Left to the interpreter.
+  // 2-state values, which are 0 out of the range, and indices that wrap.
   a0: assert property (@(posedge clk) !v[i]) p[0]++;
   a1: assert property (@(posedge clk) !v[xi]) p[1]++;
   a2: assert property (@(posedge clk) !h[i + 4]) p[2]++;
@@ -539,8 +578,8 @@ module top;
   a21: assert property (@(posedge clk) |o[u - 1 +: 2]) p[21]++;
   a22: assert property (@(posedge clk) g[u - 1]) p[22]++;
   a23: assert property (@(posedge clk) ng[ul - 1] == 4'hf) p[23]++;
-  // Compiled: an index that stays in the range, an element of an unpacked
-  // array, and 4-state values, which read x out of the range.
+  // An index that stays in the range, an element of an unpacked array, and
+  // 4-state values, which are x out of the range.
   a24: assert property (@(posedge clk) !v8[i3] && !v[3]) p[24]++;
   a25: assert property (@(posedge clk) m[i] == 0 && m[xi] == 0) p[25]++;
   a26: assert property (@(posedge clk) !l[i]) p[26]++;
@@ -548,7 +587,7 @@ module top;
   a28: assert property (@(posedge clk) o[u - 1]) p[28]++;
   a29: assert property (@(posedge clk) &o[u * 2 +: 2]) p[29]++;
   a30: assert property (@(posedge clk) g[u]) p[30]++;
-  // Left to the interpreter: rows whose bit offset can wrap in 32 bits.
+  // Rows whose bit offset can wrap in 32 bits.
   a31: assert property (@(posedge clk) on == $isunknown(rn[s1 >> 1 +: 1])) p[31]++;
   a32: assert property (@(posedge clk) on == $isunknown(rn[s1 >> sh -: 1])) p[32]++;
   a33: assert property (@(posedge clk) on == $isunknown(rn[-(s1 >> 1) +: 1])) p[33]++;
@@ -560,7 +599,7 @@ module top;
   a39: assert property (@(posedge clk) on == $isunknown(rn[t +: 1])) p[39]++;
   a40: assert property (@(posedge clk) on -> $isunknown(rn[32'sh4000_0000 +: 1])) p[40]++;
   a41: assert property (@(posedge clk) on -> $isunknown(rn[32'sh4000_0001:32'sh4000_0000])) p[41]++;
-  // Compiled: rows with a narrow index, one row, and a part select of bits.
+  // Rows with a narrow index, one row, and a part select of bits.
   a42: assert property (@(posedge clk) rn[sb +: 1] === 4'hf) p[42]++;
   a43: assert property (@(posedge clk) ra[1][i3 -: 1] === 4'hf) p[43]++;
   a44: assert property (@(posedge clk) on == $isunknown(rn[s1 >> 1])) p[44]++;
@@ -624,16 +663,133 @@ const SELECTS_EXPECTED: [&str; 46] = [
     "T 45 pass 20",
 ];
 
-/// `SELECTS`' booleans compiled, and those left to the interpreter with their
-/// evaluations. The compiler takes no member of a packed structure that mixes
-/// 2-state and 4-state members (`ident_lookup`, `Expr_MemberAccess`); one it
-/// took would need the rule for 2-state selects too.
-const SELECTS_COMPILED: u64 = 11;
-const SELECTS_REFUSED: [(&str, u64, u64); 4] = [
+/// `SELECTS`' booleans compiled, those left to the interpreter with their
+/// evaluations, and the evaluations left to it for the value of an index. The
+/// compiler takes no member of a packed structure that mixes 2-state and
+/// 4-state members (`ident_lookup`, `Expr_MemberAccess`).
+const SELECTS_COMPILED: u64 = 35;
+const SELECTS_REFUSED: [(&str, u64, u64); 5] = [
     ("Expr_MemberAccess", 1, 20),
     ("ident_lookup", 3, 60),
-    ("index_range", 15, 300),
-    ("two_state_select", 16, 320),
+    ("index_range", 6, 120),
+    ("index_value", 0, 361),
+    ("index_width", 1, 20),
+];
+
+const INDEX_VALUES: &str = r#"
+// Indices that become unknown or leave the range after the evaluations the
+// audit checks (§11.5.1). `j` and `q` name an element at the first 8 ticks and
+// at the last 4; `j` has x bits at 4 ticks and is out of the range at the next
+// 4, `q` first is out of it and then has x bits. A row of a packed structure
+// in an array is x as a whole then, and one of a 2-state structure 0. `ia`,
+// `pr` and `st.r` hold 1 in every element, and an element out of the range is
+// 0 or x, so `o[ia[q]]`, whose outer index looks valid at each tick, reads
+// `o[1]` or `o[0]`. `wide` is beyond 64 bits at 4 ticks and -1 at the next 4.
+// `c` and `i4` make `(c ? i4 : 0) - 1` and `i4 - 1` 32'hffff_ffff at 8 ticks:
+// both are unsigned (§11.8.1). `late` is x at the first 10 ticks, as before a
+// reset. `ln` is 0 and then -3, both labels of `nb`. A row of `q3` is 4'b1110,
+// which is true as 4 bits (§11.6.1). The clock rises at 5, 15, ..., 195.
+`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  initial forever #5 clk = ~clk;
+  typedef struct packed { logic [2:0][3:0] g; logic [7:0] b; } rec_t;
+  typedef struct packed { bit [2:0][3:0] g; bit [7:0] b; } two_t;
+  rec_t ms [0:2] = '{default: '1};
+  rec_t [2:0] ps = '1;
+  two_t mt [0:2] = '{default: '1};
+  bit signed [3:0] sg [0:2] = '{default: -1};
+  logic [2:0][3:0] rw = '1;
+  logic [7:0] o = 8'h02;
+  logic [3:0] ar [0:2] = '{default: '1};
+  int ia [0:3] = '{default: 1};
+  bit [3:0][2:0] pr = {4{3'd1}};
+  struct packed { logic signed [3:0][3:0] r; logic p; } st = {{4{4'sd1}}, 1'b0};
+  logic [4:-3] nb = 8'b0000_1001;
+  logic [1:0][2:0][3:0] q3 = {6{4'b1110}};
+  typedef logic signed [3:0] nib_t;
+  nib_t [1:0] sp [0:2] = '{default: '1};
+  logic [1:0] j = 1, late;
+  logic [2:0] q = 1;
+  logic signed [79:0] wide = 1;
+  longint ln = 0;
+  bit c = 1;
+  bit [3:0] i4 = 2;
+  int n = 0, p [21];
+  always @(negedge clk) begin
+    n++;
+    case (n)
+      8: begin j <= 2'b0x; q <= 5; wide <= 80'd1 << 70; c <= 0; i4 <= 0; ln <= -3; end
+      10: late <= 1;
+      12: begin j <= 3; q <= 3'bx01; wide <= -80'sd1; c <= 1; end
+      16: begin j <= 2; q <= 1; wide <= 2; i4 <= 3; end
+      default: ;
+    endcase
+  end
+  b0: assert property (@(posedge clk) ms[0].g[j] === 4'bxxxx) p[0]++;
+  b1: assert property (@(posedge clk) ms[j].g[j] === 4'bxxxx) p[1]++;
+  b2: assert property (@(posedge clk) ps[j].g[1] === 4'bxxxx) p[2]++;
+  b3: assert property (@(posedge clk) ps[2].g[j] === 4'bxxxx) p[3]++;
+  b4: assert property (@(posedge clk) {ms[0].g[j], 1'b1} === 5'bxxxx1) p[4]++;
+  b5: assert property (@(posedge clk) mt[1].g[j] == 0) p[5]++;
+  b6: assert property (@(posedge clk) sg[j] < 0) p[6]++;
+  b7: assert property (@(posedge clk) mt[j].b[j] === 1'b1) p[7]++;
+  b8: assert property (@(posedge clk) o[ia[q]]) p[8]++;
+  b9: assert property (@(posedge clk) !o[pr[q]]) p[9]++;
+  b10: assert property (@(posedge clk) o[st.r[q]]) p[10]++;
+  b11: assert property (@(posedge clk) ar[ar[j][0] + 1] == 4'hf) p[11]++;
+  b12: assert property (@(posedge clk) o[(c ? i4 : 0) - 1]) p[12]++;
+  b13: assert property (@(posedge clk) o[i4 - 1] === 1'b1) p[13]++;
+  b14: assert property (@(posedge clk) rw[late] == 4'hf) p[14]++;
+  b15: assert property (@(posedge clk) rw[late][j] && nb[-3 + j]) p[15]++;
+  // Left to the interpreter: an index wider than 32 bits.
+  b16: assert property (@(posedge clk) $isunknown(ar[wide])) p[16]++;
+  b17: assert property (@(posedge clk) $isunknown(rw[wide])) p[17]++;
+  b18: assert property (@(posedge clk) nb[ln]) p[18]++;
+  // Left to the interpreter: a select the compiler takes for one bit, and one
+  // whose sign, that of `nib_t` (§7.4.1), it does not know.
+  b19: assert property (@(posedge clk) n < 8 ? 1'b1 : q3[1][2]) p[19]++;
+  b20: assert property (@(posedge clk) sp[1][1] === 4'hf) p[20]++;
+  initial #200 begin
+    foreach (p[k]) $display("T %0d pass %0d", k, p[k]);
+    $finish;
+  end
+endmodule
+"#;
+
+/// The passes of `INDEX_VALUES`' assertions: 8 for one that wants an unknown
+/// or outside index and 12 for one that wants an element, but 10 for the
+/// ticks at which `late` is known, and 4 of these at which `-3 + j`, which is
+/// unsigned, is a label of `nb` (0).
+const INDEX_VALUES_EXPECTED: [&str; 21] = [
+    "T 0 pass 8",
+    "T 1 pass 8",
+    "T 2 pass 8",
+    "T 3 pass 8",
+    "T 4 pass 8",
+    "T 5 pass 8",
+    "T 6 pass 12",
+    "T 7 pass 12",
+    "T 8 pass 12",
+    "T 9 pass 8",
+    "T 10 pass 12",
+    "T 11 pass 12",
+    "T 12 pass 8",
+    "T 13 pass 8",
+    "T 14 pass 10",
+    "T 15 pass 4",
+    "T 16 pass 8",
+    "T 17 pass 8",
+    "T 18 pass 20",
+    "T 19 pass 20",
+    "T 20 pass 20",
+];
+const INDEX_VALUES_COMPILED: u64 = 16;
+const INDEX_VALUES_REFUSED: [(&str, u64, u64); 4] = [
+    ("index_value", 0, 138),
+    ("index_width", 3, 60),
+    ("select_sign", 1, 20),
+    ("select_width", 1, 20),
 ];
 
 /// A fresh directory holding `design.sv`.
@@ -911,16 +1067,15 @@ fn a_fill_literal_with_its_own_width_stays_with_the_interpreter() {
     assert_eq!(t_lines(&interpreted), FILLS_EXPECTED, "{interpreted}");
 }
 
-/// A bit or row select of a 2-state variable stays with the interpreter when
-/// its index can leave the range or have x bits, where it reads 0. So do a
-/// part select and a select from a range with negative labels when the index
-/// can wrap below 0, and a part select of rows when the bit offset can wrap,
-/// where they read x. The indices do so only after the evaluations the audit
-/// checks by default. The other selects compile. The
-/// counts are the same in every mode, with every evaluation checked and with
-/// nothing compiled.
+/// A select goes to the interpreter at the ticks where its index is out of
+/// the range or has x bits, for a 2-state value, which is 0 there, for a
+/// part select, a range with negative labels and rows, whose index or bit
+/// offset can wrap, and for any other. The indices do so only after the
+/// evaluations the audit checks by default. A constant index out of the
+/// range leaves the boolean to the interpreter. The counts are the same in
+/// every mode, with every evaluation checked and with nothing compiled.
 #[test]
-fn a_select_the_program_misreads_out_of_range_stays_with_the_interpreter() {
+fn a_select_out_of_range_goes_to_the_interpreter() {
     let dir = design_dir("selects", SELECTS);
     let want: Vec<(String, u64, u64)> = SELECTS_REFUSED
         .iter()
@@ -947,6 +1102,50 @@ fn a_select_the_program_misreads_out_of_range_stays_with_the_interpreter() {
     let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(t_lines(&interpreted), SELECTS_EXPECTED, "{interpreted}");
+}
+
+/// An index that is unknown or out of the range for some ticks sends the
+/// boolean to the interpreter at these ticks only, also when it is an
+/// expression or the index of another index. The counts are the same in every
+/// mode, with every evaluation checked, with nothing compiled and after a
+/// restore.
+#[test]
+fn an_index_with_x_bits_goes_to_the_interpreter() {
+    let dir = design_dir("index_values", INDEX_VALUES);
+    let want: Vec<(String, u64, u64)> = INDEX_VALUES_REFUSED
+        .iter()
+        .map(|&(w, n, e)| (w.to_string(), n, e))
+        .collect();
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), INDEX_VALUES_EXPECTED, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            assert_eq!(
+                counter(&text, "compiled="),
+                INDEX_VALUES_COMPILED,
+                "{env:?}:\n{text}"
+            );
+            assert_eq!(refused(&text), want, "{env:?}:\n{text}");
+            assert_evals_add_up(&text, &format!("{env:?}"));
+        }
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    assert_eq!(
+        t_lines(&interpreted),
+        INDEX_VALUES_EXPECTED,
+        "{interpreted}"
+    );
+    run_in(&dir, MODES[0], &["--save-at", "97ps,index.ckpt"]);
+    let restored = run_in(&dir, MODES[0], &["--restore", "index.ckpt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(restored.contains("restored"), "{restored}");
+    assert_eq!(t_lines(&restored), INDEX_VALUES_EXPECTED, "{restored}");
+    assert_no_divergence(&restored, "restored");
 }
 
 /// A narrow signed index turns negative at the fifth tick, after the

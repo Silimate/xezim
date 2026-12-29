@@ -4351,3 +4351,86 @@ fn class_type_param_bits_negative_bounds() {
     assert_eq!(compiled_t_lines(src), expected);
     assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
 }
+
+/// §8.8, §8.25: `T ch = new` in a class that extends its parameter `T` builds an
+/// object of the type given for it: a variable, a property, a static one, an
+/// element of an array, and one of an object that a module has. The values agree
+/// with Verilator 5.046.
+#[test]
+fn class_type_param_bits_object_types() {
+    let expected = [
+        "T|0 0: 77 77 77 77 77 77 77 77 77 20 pl 4 34",
+        "T|0 1: 124 124 124 124 124 124 124 124 124 30 mid 6 35",
+        "T|0 2: 60 60 60 60 60 60 60 60 60 40 six 8 36",
+        "T|0 3: 10 10 10 10 10 10 10 10 10 10 o 2 33",
+        "T|0 4: 154 154 154 154 154 154 154 154 154 60 mid 12 38",
+        "T|0 5: 154 154 154 154 154 154 154 154 154 60 mid 12 38",
+        "T|0 6: 124 124 124 124 124 124 124 124 124 30 mid 6 35",
+        "T|0 7: 124 124 124 124 124 124 124 124 124 30 mid 6 35",
+        "T|0 8: 77 77 77 77 77 77 77 77 77 80 pl 16 40",
+        "T|0 9: 77 77 77 77 77 77 77 77 77 30 pl 6 35",
+        "T|0 10: 64 64 64 64 64 64 64 64 64 60 mid 12 38",
+        "T|0 11: 77 124",
+        "T|0 12: 77 124 77",
+        "T|0 13: 124 124 77, 77 77 124, 77",
+        "T|40 0: 77 77 77 77 77 77 77 77 77 20 pl 4 34",
+        "T|40 1: 124 124 124 124 124 124 124 124 124 30 mid 6 35",
+        "T|40 2: 60 60 60 60 60 60 60 60 60 40 six 8 36",
+        "T|40 3: 10 10 10 10 10 10 10 10 10 10 o 2 33",
+        "T|40 4: 154 154 154 154 154 154 154 154 154 60 mid 12 38",
+        "T|40 5: 154 154 154 154 154 154 154 154 154 60 mid 12 38",
+        "T|40 6: 124 124 124 124 124 124 124 124 124 30 mid 6 35",
+        "T|40 7: 124 124 124 124 124 124 124 124 124 30 mid 6 35",
+        "T|40 8: 77 77 77 77 77 77 77 77 77 80 pl 16 40",
+        "T|40 9: 77 77 77 77 77 77 77 77 77 30 pl 6 35",
+        "T|40 10: 64 64 64 64 64 64 64 64 64 60 mid 12 38",
+        "T|40 11: 77 124",
+        "T|40 12: 77 124 77",
+        "T|40 13: 124 124 77, 77 77 124, 77",
+        "T|mod 77 124 77 77 124",
+    ];
+    let src = include_str!("class_type_param_bits_object_types.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §8.13, §8.25: a base that is several `extends T` below the class of the
+/// object has the parameters given for it, also from an `extends X #(G #(A + 1))`.
+/// So do its constants, properties and their initial values. The values agree
+/// with Verilator 5.046.
+#[test]
+fn class_type_param_bits_base_levels() {
+    let expected = [
+        "T|0: 60 6 18 6 6|a a 16 1.00,3,4|6 6 6 1",
+        "T|1: 70 7 21 7 7|b b 32 3.00,3,4,5|7 7 7 1",
+        "T|2: 80 8 24 8 8|c c 64 3.00,3|8 8 8 1",
+        "T|3: 30 3 9 3 3|g g 8 3.00,1,1|3 3 3 1",
+        "T|4: 90 9 27 9 9|d d 32 5.00,1,1|9 9 9 1",
+        "T|5: 50 5 15 5 5|y y 16 3.00,2,1|5 5 5 1",
+        "T|6: 110 11 33 11 11|k k 32 3.00,10|11 11 11 1",
+        "T|7: 220 22 66 22 22|l l 16 3.00,-20,-10|22 22 22 1",
+        "T|8: 120 12 36 12 12|nn nn 8 3.00,12,12|12 12 12 1",
+        "T|9: 160 16 48 16 16|k k 6 3.00,15|16 16 16 1",
+        "T|10: 5 6 6 6 1|20 21 21 21 1",
+        "T|11: 60 6 18 6 6|a a 16 1.00|4",
+        "T|0: 60 6 18 6 6|a a 16 1.00,3,4|6 6 6 1",
+        "T|1: 70 7 21 7 7|b b 32 3.00,3,4,5|7 7 7 1",
+        "T|2: 80 8 24 8 8|c c 64 3.00,3|8 8 8 1",
+        "T|3: 30 3 9 3 3|g g 8 3.00,1,1|3 3 3 1",
+        "T|4: 90 9 27 9 9|d d 32 5.00,1,1|9 9 9 1",
+        "T|5: 50 5 15 5 5|y y 16 3.00,2,1|5 5 5 1",
+        "T|6: 110 11 33 11 11|k k 32 3.00,10|11 11 11 1",
+        "T|7: 220 22 66 22 22|l l 16 3.00,-20,-10|22 22 22 1",
+        "T|8: 120 12 36 12 12|nn nn 8 3.00,12,12|12 12 12 1",
+        "T|9: 160 16 48 16 16|k k 6 3.00,15|16 16 16 1",
+        "T|10: 5 6 6 6 1|20 21 21 21 1",
+        "T|11: 60 6 18 6 6|a a 16 1.00|4",
+    ];
+    let src = include_str!("class_type_param_bits_base_levels.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}

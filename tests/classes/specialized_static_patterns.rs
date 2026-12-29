@@ -1721,3 +1721,33 @@ endmodule
         &["wrong 0 0 0 0 0 0 0", "last 6 100 7 3 abab 121"],
     );
 }
+
+/// §23.9: a local struct, a struct formal or a local array of structs hides
+/// the object's own collection of its name, also when a variable outside the
+/// class has that name.
+#[test]
+fn struct_locals_that_hide_an_objects_collection() {
+    check(
+        r#"typedef struct {int a; int b;} st_t;
+int s[]; int q[$]; int m[string];
+class C;
+  int s[]; int q[$]; int m[string];
+  function int members(); st_t s; s.a = 3; s.b = 4; return s.a * 10 + s.b; endfunction
+  function int formal(st_t m); m.a = m.b; return m.a * 10 + m.b; endfunction
+  function int rows(); st_t s[2]; s[1].a = 7; s[0] = '{1, 2}; return s[1].a * 100 + s[0].a * 10 + s[0].b; endfunction
+  function void fill(); s = '{8, 9}; q.push_back(4); m["k"] = 2; endfunction
+endclass
+module top;
+  C c = new; st_t v;
+  initial begin
+    v = '{1, 2}; s = '{1, 2, 3}; c.fill();
+    $display("T|%0d %0d %0d", c.members(), c.formal(v), c.rows());
+    $display("T|own %p %p %0d", c.s, c.q, c.m["k"]);
+    $display("T|outside %p %0d %0d", s, q.size(), m.num());
+    $finish;
+  end
+endmodule
+"#,
+        &["34 22 712", "own '{8, 9} '{4} 2", "outside '{1, 2, 3} 0 0"],
+    );
+}

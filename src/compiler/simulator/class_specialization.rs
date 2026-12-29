@@ -1726,6 +1726,7 @@ impl Simulator {
     /// of their constants. None if that type is not known, or if its width is
     /// not the store's because a range or a member still names a parameter.
     fn spec_store_elem_type(&mut self, key: &str, member: &str, width: u32) -> Option<DataType> {
+        use crate::ast::types::{IntegerAtomType, IntegerVectorType, PackedDimension, Signing};
         if self.static_elem_type_unknown(key, member) {
             return None;
         }
@@ -1733,13 +1734,58 @@ impl Simulator {
         let params = self.class_type_env(&dt);
         let dt = Self::fold_packed_dims_with_params(&dt, &self.spec_param_env(&params));
         let sized = Self::integral_dt(self.resolve_dt_ref(&dt));
-        (!sized
-            || super::elaborate::resolve_type_width(
+        if sized
+            && super::elaborate::resolve_type_width(
                 &dt,
                 Some(&self.module.parameters),
                 Some(&self.module.typedefs),
-            ) == width)
-            .then_some(dt)
+            ) != width
+        {
+            return None;
+        }
+        // §6.22.1: `byte unsigned` and `bit [7:0]` are one type, and the name of
+        // the specialization does not tell which one was written. An argument
+        // of exactly that form counts as the integer type, which `%p` prints in
+        // decimal. `bit [0:7]` and `logic [7:0]` are other types and stay.
+        let kind = match width {
+            8 => IntegerAtomType::Byte,
+            16 => IntegerAtomType::ShortInt,
+            32 => IntegerAtomType::Int,
+            64 => IntegerAtomType::LongInt,
+            _ => return Some(dt),
+        };
+        if let DataType::IntegerVector {
+            kind: IntegerVectorType::Bit,
+            signing: None | Some(Signing::Unsigned),
+            dimensions,
+            span,
+        } = &dt
+            && let [PackedDimension::Range { left, right, .. }] = dimensions.as_slice()
+            && self.eval_expr(left).to_i64() == Some(i64::from(width) - 1)
+            && self.eval_expr(right).to_i64() == Some(0)
+            && self.declared_as_type_param(key, member)
+        {
+            return Some(DataType::IntegerAtom {
+                kind,
+                signing: Some(Signing::Unsigned),
+                span: *span,
+            });
+        }
+        Some(dt)
+    }
+
+    /// Whether the static `member` stored at `key` of a specialization is
+    /// declared with a bare type parameter of its class (`static T s[$];`).
+    fn declared_as_type_param(&self, key: &str, member: &str) -> bool {
+        self.static_array_store_spec(key)
+            .and_then(|(class, _)| self.module.classes.get(&class))
+            .is_some_and(|cd| {
+                matches!(self.class_prop_decl_type(cd, member),
+                    Some(DataType::TypeReference { name, dimensions, .. })
+                        if dimensions.is_empty()
+                            && !name.has_scope()
+                            && cd.type_param_names.iter().any(|t| *t == name.name.name))
+            })
     }
 
     pub(super) fn run_one_spec_statics(&mut self, base: &str, sig: &str) {

@@ -4269,3 +4269,85 @@ fn class_type_param_bits_compiled_methods() {
     assert_eq!(compiled_t_lines(src), expected);
     assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
 }
+
+/// §8.15, §8.20, §8.25: `super` in an `L #(L #(B0))` is the inner `L`, also
+/// where that is the default specialization, which has the plain name of the
+/// class. So are the calls `m()` and `this.m()` in the methods of the inner one.
+/// The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_nested_super() {
+    let expected = [
+        "T|run 202 303 202 202",
+        "T|bare 50 60 70 50",
+        "T|this 50 60 70",
+        "T|up 4100 5120 6140 4100",
+        "T|all 121250",
+        "T|run 202 303 202 202",
+        "T|bare 50 60 70 50",
+        "T|this 50 60 70",
+        "T|up 4100 5120 6140 4100",
+        "T|all 121250",
+        "T|top 202 303, 4100 5120, 222 2222, 7 15",
+    ];
+    let src = include_str!("class_type_param_bits_nested_super.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §8.13, §8.25: in an `L #(L #(L #(B0, 2), 3), 4)` each `L` has its own
+/// parameters, types, constants and static properties. The values agree with
+/// Verilator 5.046.
+#[test]
+fn class_type_param_bits_nested_values() {
+    let expected = [
+        "T|17 123 1234 1234 115, 123 1234 1234 115, 8 1632 163264 808, 14 406 40608 210, d xy xyz dd, 3332 2464",
+        "T|17 123 1234 1234 115, 123 1234 1234 115, 8 1632 163264 808, 14 406 40608 210, d xy xyz dd, 3332 2464",
+    ];
+    let src = include_str!("class_type_param_bits_nested_values.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §8.13, §8.25, §23.9: a method of a base class reads its own parameter where a
+/// class below declares a parameter, a constant or a property of that name. The
+/// values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_hidden_params() {
+    let expected = [
+        "T|32 48 3216 16 12 1805, 477 664 12, 30 108 6412, 33016 13006",
+        "T|arg own 5.00 9.25 1ffffffa2, base plain 3.00 7.50 fffffffe",
+        "T|32 48 3216 16 12 1805, 477 664 12, 30 108 6412, 33016 13006",
+        "T|arg own 5.00 9.25 1ffffffa2, base plain 3.00 7.50 fffffffe",
+    ];
+    let src = include_str!("class_type_param_bits_hidden_params.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §6.9.1, §11.6.1: the bound `W - 1` of an unsigned `W` of 0 is -1, in the
+/// arguments of a variable, a property, a typedef, a base class and a default.
+/// The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_negative_bounds() {
+    let expected = [
+        "T|top 2 2, 3 3, 2 2, 2 2, 5 5, 3 3",
+        "T|property 2 2, 4 4, 9 9",
+        "T|sub 0: 2 2, 3 3, 2 2, 2 2, 2 2",
+        "T|loop 0 2 2",
+        "T|loop 0 1 1",
+        "T|sub 10: 10 10, 4 4, 10 10, 10 10, 5 5",
+        "T|loop 10 2 2",
+        "T|loop 10 1 1",
+    ];
+    let src = include_str!("class_type_param_bits_negative_bounds.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}

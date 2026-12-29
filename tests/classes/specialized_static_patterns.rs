@@ -1908,6 +1908,50 @@ endmodule
     );
 }
 
+/// §7.6, §26.3: two packages can each have a class of the same name whose
+/// collection has the same name. Each keeps the direction of its own rows.
+#[test]
+fn rows_of_classes_with_one_name_in_two_packages() {
+    check(
+        r#"package p1; class C; static int q [$][2:0]; static int m [int][2:0]; endclass endpackage
+package p2; class C; static int q [$][0:2]; static int m [int][0:2]; endclass endpackage
+module top;
+  int z [2:0], w [0:2];
+  function automatic void down(); int x [2:0];
+    x = p1::C::q[0]; $display("T|p1 q %0d%0d%0d %0d", x[2], x[1], x[0], x == p1::C::q[0]);
+    x = p1::C::m[4]; $display("T|p1 m %0d%0d%0d", x[2], x[1], x[0]);
+    x = p2::C::q[0]; $display("T|p2 q %0d%0d%0d %0d", x[2], x[1], x[0], x == p2::C::q[0]);
+    x = p2::C::m[4]; $display("T|p2 m %0d%0d%0d", x[2], x[1], x[0]);
+  endfunction
+  function automatic void up(); int x [0:2];
+    x = p2::C::q[0]; $display("T|p2 q %0d%0d%0d %0d", x[0], x[1], x[2], x == p2::C::q[0]);
+    x = p2::C::m[4]; $display("T|p2 m %0d%0d%0d", x[0], x[1], x[2]);
+  endfunction
+  initial begin
+    p1::C::q.push_back(z); p1::C::q[0][2] = 1; p1::C::q[0][1] = 2; p1::C::q[0][0] = 3;
+    p1::C::m[4][2] = 1; p1::C::m[4][1] = 3; p1::C::m[4][0] = 5;
+    p2::C::q.push_back(w); p2::C::q[0][0] = 4; p2::C::q[0][1] = 5; p2::C::q[0][2] = 6;
+    p2::C::m[4][0] = 4; p2::C::m[4][1] = 6; p2::C::m[4][2] = 8;
+    repeat (2) down(); up();
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "p1 q 123 1",
+            "p1 m 135",
+            "p2 q 456 1",
+            "p2 m 468",
+            "p1 q 123 1",
+            "p1 m 135",
+            "p2 q 456 1",
+            "p2 m 468",
+            "p2 q 456 1",
+            "p2 m 468",
+        ],
+    );
+}
+
 /// §8.13, §8.25: in a module's function, `E::m[i]` of a class that inherits
 /// from a specialization is the element that the methods of that one use.
 #[test]

@@ -93,6 +93,7 @@ def sbom(version, binary, cdx, metadata, out, notices):
         crates.append((c, p, owned(p, home) if p else []))
     # For a crate that ships no text: the terms of these two licenses are the same
     # for every crate. xezim's copyright follows the terms in its own LICENSE.
+    # An entry whose text isn't found stays empty, and its crates count as missing.
     mpl = next((f[0] for _, p, f in crates if f and p.get("license") == "MPL-2.0"), None)
     terms, end, _ = read("LICENSE").partition("END OF TERMS AND CONDITIONS")
     shared = {"Apache-2.0": end and terms + end, "MPL-2.0": mpl and read(mpl)}
@@ -101,6 +102,8 @@ def sbom(version, binary, cdx, metadata, out, notices):
         base = os.path.dirname(p["manifest_path"]) if p else ""
         parts = [(os.path.relpath(path, base), read(path)) for path in files]
         if p and not parts:
+            # "MIT/Apache-2.0" is the old form of "MIT OR Apache-2.0", and either
+            # license will do: take the first one with shared terms.
             choices = (p.get("license") or "").replace("/", " OR ").split(" OR ")
             parts = [(x, shared[x]) for x in choices if shared.get(x)][:1]
         if not parts:

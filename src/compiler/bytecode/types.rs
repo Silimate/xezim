@@ -105,11 +105,34 @@ impl<'a> BytecodeCompiler<'a> {
     /// §8.25: neither may a method's own `bit [N-1:0]` whose bound names a
     /// class value parameter the compiler cannot fold; its width would fall
     /// to the 32-bit default instead of the receiver's specialization.
+    /// §7.2.1: a packed structure is as open as its members.
     pub(super) fn class_alias_dynamic_width(&self, dt: &crate::ast::types::DataType) -> bool {
+        self.has_dynamic_width(dt, None, false, &mut Vec::new())
+    }
+
+    /// Whether `key`, a name in the type tables (`C::T`), is a type parameter of a class.
+    fn is_class_type_param(&self, key: &str) -> bool {
+        key.rsplit_once("::").is_some_and(|(class, name)| {
+            let class = self.classes.and_then(|classes| classes.get(class));
+            class.is_some_and(|cd| cd.type_param_names.iter().any(|t| t == name))
+        })
+    }
+
+    /// `class_alias_dynamic_width` for `dt`, written in the type `owner`. `in_struct`: it is
+    /// that of a member of a structure that a class typedef names, where a type parameter is
+    /// open too: `decl_width` takes the members from the design's types, which don't have
+    /// it. `seen` has the typedefs that were looked at.
+    fn has_dynamic_width<'b>(
+        &'b self,
+        dt: &'b crate::ast::types::DataType,
+        owner: Option<&'b str>,
+        in_struct: bool,
+        seen: &mut Vec<&'b String>,
+    ) -> bool {
         use crate::ast::types::{DataType as D, PackedDimension as P};
         let mut cur = dt;
-        let mut owner = None;
-        let mut class_alias = false;
+        let mut owner = owner;
+        let mut class_alias = in_struct;
         for _ in 0..64 {
             match cur {
                 D::TypeReference {
@@ -125,8 +148,15 @@ impl<'a> BytecodeCompiler<'a> {
                         return false;
                     }
                     let Some((key, next)) = self.typedef_type_entry(name, owner) else {
-                        return false;
+                        return in_struct && self.runtime_type_param(name, owner);
                     };
+                    if in_struct && self.is_class_type_param(key) {
+                        return true;
+                    }
+                    if seen.contains(&key) {
+                        return false;
+                    }
+                    seen.push(key);
                     class_alias |= self.local_typedef_types.contains_key(key);
                     cur = next;
                     owner = Some(key);
@@ -150,6 +180,11 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                         P::Unsized(_) => true,
                     });
+                }
+                D::Struct(st) if st.packed && class_alias => {
+                    let mut members = st.members.iter();
+                    return members
+                        .any(|m| self.has_dynamic_width(&m.data_type, owner, true, seen));
                 }
                 _ => return false,
             }

@@ -171,15 +171,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   first 32 calls, read that of `C`. `this.W`, an element or a method of it
   (`W[1]`, `S.len()`), the width of a property (`logic [W-1:0] v;`) and a
   constraint of the base still read that of `C`. In an `L #(L #(B, 2), 3)` each
-  `L` has its own parameters, and `super` is the inner one. A method of `G`
-  called on a `G #(G #(P))` through a handle of type `G #(P)` runs with the
-  base of the object's class. `G #(C #(7))::J`, for a `J` that the base
-  declares, and a static method of the base (`g.sf()`) that a module calls, are
-  still those of the default type. `C::p` names the static of the class `C`
-  also where a variable `C` is visible (§6.19, §6.20.3, §6.20.4, §6.24.1,
-  §20.6.2, §20.7, §23.9, §8.7, §8.9, §8.10, §8.13, §8.20, §8.23, §8.25,
-  §11.2.1, §11.6.1, §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4,
-  §35.5.6).
+  `L` has its own parameters, and `super` is the inner one. A base several
+  levels up has its own too: that of an `L #(L #(G #(6)))` and of an `extends L
+  #(G #(A + 1))` had the default of `G`. `T h = new;` in a class that extends
+  its `T` builds an object of the type it was given. A method of `G` called on
+  a `G #(G #(P))` through a handle of type `G #(P)` runs with the base of the
+  object's class. `G #(C #(7))::J`, for a `J` that the base declares, and a
+  static method of the base (`g.sf()`) that a module calls, are still those of
+  the default type. `C::p` names the static of the class `C` also where a
+  variable `C` is visible (§6.19, §6.20.3, §6.20.4, §6.24.1, §20.6.2, §20.7,
+  §23.9, §8.7, §8.9, §8.10, §8.13, §8.20, §8.23, §8.25, §11.2.1, §11.6.1,
+  §11.8.2, §13.4.1, §13.4.3, §13.5, §18.5, §26.3, §27.4, §35.5.6).
   (Silimate/xezim#619)
 * In a design with a clocking block, a concurrent assertion reads a member of
   a packed structure that arrives through a port. It read the whole structure

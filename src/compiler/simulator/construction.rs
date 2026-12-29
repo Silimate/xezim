@@ -5246,13 +5246,14 @@ impl Simulator {
                     if let Some((p, k)) = Self::spec_projection(frag) {
                         // `BASE#[k]`: argument k of the child's binding of its
                         // base type parameter (`wrap_c #(pbase#(8))`).
-                        if let Some(v) = self
+                        let arg = self
                             .child_type_binding(&class_name_owned, class_def, child, p, type_args)
-                            .and_then(|b| Self::project_spec_arg(&b, k))
-                            .and_then(|f| self.spec_number_i64(&f))
-                        {
-                            binds.insert(pname.clone(), Self::signed_i64_value(v));
-                        }
+                            .and_then(|b| Self::project_spec_arg(&b, k));
+                        let value = arg.and_then(|arg| {
+                            let number = self.spec_number_i64(&arg).map(Self::signed_i64_value);
+                            number.or_else(|| self.literal_spec_arg(&arg))
+                        });
+                        binds.extend(value.map(|v| (pname.clone(), v)));
                         continue;
                     }
                     // §8.25/§6.20.2: a STRING value parameter bound by the

@@ -672,10 +672,13 @@ impl Simulator {
         let child_sig = if child.name == leaf.name {
             leaf_sig?
         } else {
-            match leaf_sig {
-                Some(ls) => self.ancestor_spec(origin, &ls, &child.name)?,
-                None => self.static_receiver_spec(&leaf.name, &child.name)?.1,
-            }
+            // The base of a `G #(type T) extends T` can be another `G`.
+            let (base, sig) = match leaf_sig {
+                Some(sig) => (origin.to_string(), sig),
+                None => self.static_receiver_spec(&leaf.name, self.class_origin(&child.name))?,
+            };
+            self.entry_spec(&base, &sig, &child.name)
+                .or_else(|| self.ancestor_spec(&base, &sig, &child.name))?
         };
         let j = child.param_order.iter().position(|x| x == p)?;
         Self::spec_arg_at(&child_sig, j)
@@ -1490,6 +1493,8 @@ impl Simulator {
             self.place_nested_named_spec_args(cname);
             self.fold_scoped_type_extends_args(cname);
         }
+        // An argument above can have asked for the names before the bases were linked.
+        self.class_member_names_cell = std::cell::OnceCell::new();
         // §25.9: a property typed by a TYPEDEF of a virtual interface
         // (`typedef virtual bus_if vif_t; vif_t vif;`) is a virtual-interface
         // property exactly like the spelled-out `virtual bus_if vif;` — but
@@ -2195,7 +2200,12 @@ impl Simulator {
     /// `leaf_class` with `leaf_sig` is or extends. In an `L #(L #(B, 2), 3)` of a class `L
     /// #(type T, int K) extends T`, those of the entry `L` are `B,2`, where `ancestor_spec`
     /// takes the outer `L`. None when the chain has no such entry.
-    fn entry_spec(&self, leaf_class: &str, leaf_sig: &str, entry: &str) -> Option<String> {
+    pub(super) fn entry_spec(
+        &self,
+        leaf_class: &str,
+        leaf_sig: &str,
+        entry: &str,
+    ) -> Option<String> {
         if self.spec_entry_cow(leaf_class, leaf_sig) == entry {
             return Some(leaf_sig.to_string());
         }
@@ -2282,6 +2292,17 @@ impl Simulator {
                 }
                 nm.to_string()
             };
+            // §8.25: the `G #(A + 1)` in `extends X #(G #(A + 1))` with the value of `A`. The
+            // running method can have an `A` of its own, so no name of this class stays.
+            let bind_nested = |text: &str| -> String {
+                let value = |p: &String| match name_arg(p) {
+                    v if v.starts_with('-') => format!("({v})"),
+                    v => v,
+                };
+                let params = cd.param_order.iter().map(|p| (p.clone(), value(p)));
+                let bound = Self::carry_spec_arg_names(text, &params.collect());
+                self.canonicalize_spec_frag(&bound)
+            };
             let names = cd.param_order.iter().filter(|_| fit);
             let args: Vec<String> = names.map(|p| name_arg(p)).collect();
             fit = fit && self.args_fit(cd, &args);
@@ -2299,6 +2320,9 @@ impl Simulator {
                                 if h.path.len() == 1 && h.path[0].selects.is_empty() {
                                     return name_arg(&h.path[0].name.name);
                                 }
+                            }
+                            if text.contains("#(") {
+                                return bind_nested(text);
                             }
                             // An EXPRESSION extends-arg (`extends Base#(N * 3)`)
                             // must be evaluated with this class's bindings — the
@@ -2347,6 +2371,8 @@ impl Simulator {
                             && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                         v.push(if is_name {
                             name_arg(t)
+                        } else if t.contains("#(") {
+                            bind_nested(t)
                         } else {
                             // A parametric type or value fragment: `logic[(W-1):0]`
                             // or `(W*2)` in an `extends` clause. Substitute this
@@ -3145,14 +3171,22 @@ impl Simulator {
         let args = Self::split_spec_args(&args);
         let argument = index.and_then(|index| args.get(index));
         match argument.map(|argument| argument.trim()) {
-            Some(arg) if arg.starts_with('"') => self.eval_spec_arg_fragment(arg, None),
-            Some(arg) if arg.contains('.') => arg.parse().ok().map(Value::from_f64),
             Some("") | None => {
                 let mut defaults = definition.param_defaults.iter();
                 let default = defaults.find(|(n, _)| n == name)?.1.as_ref()?;
                 matches!(default.kind, ExprKind::StringLiteral(_)).then(|| self.eval_expr(default))
             }
-            Some(_) => None,
+            Some(arg) => self.literal_spec_arg(arg),
+        }
+    }
+
+    /// §6.12, §6.16: the value of the specialization argument `arg` when that is a string or
+    /// a real number. None for any other.
+    pub(super) fn literal_spec_arg(&mut self, arg: &str) -> Option<Value> {
+        match arg.starts_with('"') {
+            true => self.eval_spec_arg_fragment(arg, None),
+            false if arg.contains('.') => arg.parse().ok().map(Value::from_f64),
+            false => None,
         }
     }
 

@@ -23,7 +23,11 @@ impl Simulator {
                 })
         });
         let signature = spec
-            .and_then(|(base, sig)| self.ancestor_spec(&base, &sig, class))
+            .and_then(|(base, sig)| {
+                // The base of a `G #(type T) extends T` can be another `G`.
+                self.entry_spec(&base, &sig, class)
+                    .or_else(|| self.ancestor_spec(&base, &sig, class))
+            })
             .unwrap_or_else(|| self.canonicalize_spec_sig(class, ""));
         let saved_spec = self.current_spec.replace((class.to_string(), signature));
         self.this_stack.push(Some(handle));

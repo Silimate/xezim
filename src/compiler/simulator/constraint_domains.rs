@@ -5740,7 +5740,7 @@ impl Simulator {
         skip: &HashSet<String>,
     ) {
         match item {
-            ConstraintItem::Expr(e) => self.scope_qualify_expr(e, scope, skip),
+            ConstraintItem::Expr(e) | ConstraintItem::DisableSoft { expr: e, .. } => self.scope_qualify_expr(e, scope, skip),
             ConstraintItem::Inside { expr, range, .. } => {
                 self.scope_qualify_expr(expr, scope, skip);
                 for r in range {
@@ -6221,6 +6221,7 @@ impl Simulator {
 
     pub(super) fn constraint_unmodeled(item: &ConstraintItem) -> bool {
         match item {
+            ConstraintItem::DisableSoft { .. } => false,
             ConstraintItem::Foreach { .. }
             | ConstraintItem::Solve { .. }
             // `unique {arr}` is enforced by its solve_forced arm; the
@@ -6641,34 +6642,5 @@ impl Simulator {
                 idx[k] = dims[k].0;
             }
         }
-    }
-
-    /// IEEE 1800-2017 §8.15: the class a `super.m(...)` call resolves
-    /// against — the PARENT of the class LEXICALLY containing the call, not
-    /// the parent of the object's dynamic type. During method execution
-    /// `class_context_stack` holds the DEFINING class of the running method
-    /// (`exec_method_in_class_hierarchy` pushes the class where the body was
-    /// found while walking the extends chain, not the receiver's class), so
-    /// an inherited method's `super` chain correctly starts from its own
-    /// defining class's parent (e.g. Grand::sup2's `super.get()` binds to
-    /// Derived::get even on a Grand object).
-    /// Does class `class_name`'s own `new` body call `super.new(...)`
-    /// explicitly? (§8.7 — the first statement, but scan a few nesting levels
-    /// to be safe.) Used to decide whether an IMPLICIT super.new must be
-    /// injected; explicit chains are left untouched.
-    pub(super) fn constructor_calls_super_new(&self, class_name: &str) -> bool {
-        use crate::ast::decl::ClassMethodKind;
-        let Some(cd) = self.module.classes.get(class_name) else {
-            return false;
-        };
-        let Some(m) = cd.methods.get("new") else {
-            return false;
-        };
-        let items = match &m.kind {
-            ClassMethodKind::Function(f) => &f.items,
-            ClassMethodKind::Task(t) => &t.items,
-            _ => return false,
-        };
-        Self::stmts_call_super_new(items)
     }
 }

@@ -45,12 +45,6 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   does, so a flop on a `#0` copy of a clock samples what the blocks on the clock
   itself have just written (§4.7, §10.3.3). `XEZIM_LATE_ZERO_DELAYS=0` turns it
   off.
-* A signed index narrower than 32 bits selects by its value: with
-  `logic signed [1:0] k = -1`, `mem[k]` is out of range, not `mem[3]`
-  (§7.4.6, §11.5.1). (aionhw/xezim#2921, not merged there yet)
-* The variable of a `foreach` over a class's fixed array, dynamic array or queue
-  is an `int`, so `i - 1 < 0` holds at index 0 and negative labels are written
-  (§12.7.3). (aionhw/xezim#2922, not merged there yet)
 * `$coverage_control`, `$coverage_get`, `$coverage_get_max`, `$coverage_save` and
   `$coverage_merge` act on the fork's FSM states and leave out what a constant
   condition rules out. A stop also stops the per-instance counts of
@@ -231,6 +225,49 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased
 
+- **Performance** — Signal reads in RTL and memory models skip redundant
+  function and class parameter lookups. Unqualified names still resolve
+  in the active instance (§23.8).
+
+- **Performance** — Repeated class construction reuses property width and
+  base constructor checks. Classes without a base or property initializers
+  avoid building an initialization list for every object (§8.7).
+
+- **Performance** — Loops that write indexed bits of packed struct fields
+  can stay in bytecode. Out-of-range writes leave adjacent fields unchanged
+  (§7.4.6). The constraint solver uses each object's class parameters to
+  resolve multidimensional array indices such as `a[0][N-1]` (§8.25, §18.4).
+
+- **Performance** — Bytecode handles more class struct copies, indexed packed fields, dynamic
+  array allocation, queue appends and package array accesses. Compiled
+  `foreach` respects descending class array bounds (§12.7.3). Scalar
+  `case inside` evaluates the selector once and tests items in order (§12.5.4).
+  Compiled methods also handle nested collection loops, typed fixed-array
+  writes, scalar struct accessors and scoped clock formatting. Whole-array
+  copies preserve real values and unpacked struct members (§7.6). Class
+  member nonblocking assignments retain scheduled updates (§10.4.2).
+
+- Compiled class methods follow indexed virtual interface bindings, copy
+  and rebind handles, and read or update interface signals (§25.9). Packed
+  element writes, literal array slice assignments, real accumulators and
+  bare `randomize()` calls also stay in bytecode for supported shapes.
+
+- Associative arrays preserve nested struct defaults, copy associative
+  members by value and share storage between union fields. Wide indices
+  retain their high bits, and X/Z conversion follows the declared index
+  type (#2911).
+- A timed process stays compiled when it calls a function whose `ref`
+  actual is the caller's own `ref` or `inout` formal or a block local, or
+  an automatic function that writes module variables; such calls inline
+  instead of running on the interpreter (§13.4, §13.5.2). A nested
+  random-number helper of this shape runs about 12x faster.
+- A process state machine whose `$display` reads a block local no longer
+  runs the statements before it a second time on the two-state executor.
+- `$rtoi`, `$itor`, `$shortrealtobits` and `$bitstoshortreal` compile to
+  bytecode instead of calling the interpreter on every evaluation (§20.5).
+  `$bitstoreal` and `$realtobits` on the two-state executor read and write
+  the bit pattern; they converted it to and from a real value.
+
 - `foreach` checks use the nearest declaration for array dimensions and
   read-only indices. Inner blocks can reuse index names. Jump checks cover
   nested classes and distinguish sequence exits from loop control.
@@ -267,6 +304,54 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+- Clocking blocks honor event lists and guards. Edge-skewed output drives
+  follow the original clock. Concurrent assertions can use a block or its
+  sampled inputs as clocks (§14.3, §14.4, §16.13).
+- Sampled-value functions retain explicit clock guards and event lists
+  (§16.9.3). A disabled assertion or procedure drops its pending deferred
+  reports (§16.4.4). `wait_order` checks events triggered earlier in the
+  current time slot (§15.5.4).
+- Class specializations resolve type and value arguments in the caller's
+  scope (§8.25). A class using a later class as a property type needs a
+  forward declaration (§8.27). Virtual interface collection arguments
+  passed by reference update the bound instance (§13.5.2, §25.9).
+- Packed member port connections retain the parent scope, and interface
+  arrays of packed structs retain their declared index direction. Selecting
+  a signed element in native code preserves its width (§7.4.1, §23.3.3).
+- Nested arrays inside unpacked structs preserve row sizes across assignments
+  and calls (§7.6). An explicit argument direction starts a new implicit type
+  (§13.5). Integral `$fgets` destinations consume only the bytes they can
+  hold (§21.3.4.2).
+- The constraint solver handles disjoint masks containing complemented
+  operands. Calls through `process::self` accept omitted argument lists.
+- Connected capacitive nets share charge according to their declared sizes
+  (§6.6.4.1). Annotating a net delay leaves unrelated vector assignments
+  eligible for compilation (§32.9).
+- Power-aware simulation restores retained state after an uncontrolled
+  power cycle and invalidates a copy saved while power is off. Power-up
+  reevaluates level-sensitive logic without clocking flip-flops
+  (IEEE 1801-2024 §6.49, §9.6.7, §9.7).
+
+
+- An enum coverpoint's automatic bins are one per named constant (§19.5.3):
+  sampling one of three values reports 33.33% (not 64 bins over the base
+  type's width), `option.auto_bin_max` no longer caps an enum coverpoint,
+  and a crossed enum variable's implicit coverpoint bins by cardinality too.
+- Disabling a procedural concurrent assertion by label, or the outermost
+  scope of its procedure, now clears its pending instances from the
+  procedural assertion queue (§16.14.6.2, §16.14.6.4); matured instances
+  are unaffected.
+- An embedded covergroup samples on its clocking event: a member signal
+  (`@m_z`), an edge of a member (`@(posedge clk)`), a member event
+  (`@m_e`), a member object's event (`@(o.ev)`), and a `ref event`
+  formal used as the event (`@(e)`) all sample without a manual
+  `sample()` (§19.3, §19.4). They previously recorded nothing, or
+  sampled on an unrelated same-named module signal.
+- A `string` member of an unpacked-struct formal keeps the length of a
+  longer text written to it in the interpreter (`x.kind = "ZZ"` read back
+  `"Z"` when the actual's member was one character). This applies to input,
+  output, inout and ref formals of class methods and of module tasks and
+  functions, including nested and array members (§6.16, §7.2, §13.5.1).
 - Static class queues, arrays and structs of unpacked structs keep the member
   values of their initializers, in plain and parameterized classes, and of
   patterns assigned to them later (§7.2, §8.9, §8.25, §10.9.1, §10.10).
@@ -274,11 +359,29 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 - Native coverage databases preserve branch, condition, expression and FSM
   transition counts. Full loads validate the counter layout before changing
   live counts and accept older files without these groups.
+- A module path condition is evaluated at its own width, so `if (~b)`
+  disables the path while `b` is 1 (§11.6.1, §30.4.4.1).
+- An assignment pattern for a class member with three or more unpacked
+  dimensions (`int n[][][]`) keeps its innermost rows, which were stored
+  empty and rejected later writes. Items and rows copied from whole arrays
+  (`c.n = '{z, z}`, `c.n[0] = z`) keep their rows too (§7.5, §7.6, §10.9.1).
 - `$typename` uses the declared class specialization for packed property
   ranges and type arguments, even on null handles. Associative properties
   retain their integral key types (§8.25, §20.6.1).
+- A class's own queue, dynamic or associative array is used when a variable
+  outside the class has the same name. Methods and handles could read or
+  overwrite that variable (§8.4, §8.6, §8.9, §23.9).
+- `$sdf_annotate` delays a net that a compiled continuous assignment or
+  part-select drives, as `--sdf` does (§32.4.4, §32.9).
 - Deleted queue and dynamic array elements return their struct members'
   type defaults. Member writes leave the collection empty (§7.4.6, §7.10.1).
+- Bits of an SDF-delayed net that have drivers of their own each take the
+  rise or fall delay of their own transition (§28.16, §32.4.4).
+- Static class collections of arrays (`static int q[$][$]`) keep every row
+  and its elements, from initializers, patterns, pushes and `new[]`. `%p` of
+  a static collection named bare in a method prints it instead of `null`.
+  Copying one member collection of arrays to another copies the rows
+  (§7.4.5, §7.6, §8.9).
 - UPF isolation with `-isolation_supply {}` checks the primary rails at
   the cell location, including `-location parent` (IEEE 1801 §6.48).
   Cyclic supply handle references now produce a diagnostic.
@@ -307,9 +410,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   sequences and procedural readings, with local variables flowing out of
   the application (§16.9.11, §16.10, §16.13.5, §16.13.6). Checkpoints
   from older builds must be regenerated.
+- `$` in a select of a nested queue or dynamic array of a class object
+  (`q[$][1]`, `q[0][$]`, `obj.q[$]`) is the last index of the collection it
+  selects from. Such reads returned 0 or an empty row (§7.10.1).
 - `wait_order` resolves hierarchical event names with constant indices and distinguishes triggers in
   the same time slot (§15.5.4). Static properties in assertions and
   `$sampled` keep their value before the first write in each slot (§16.5.1).
+- `push_back`, `push_front` and `insert` on a queue of arrays copy a row or
+  queue of a class object, which gave an empty row, and read their argument
+  before the rows move or a row is popped (§7.10.2, §13.5.1).
 - Static handles use the owning specialization for construction and
   member access through typedefs (§8.25). `%p` quotes string results
   from built-in methods, conditional expressions and formatting calls.
@@ -915,6 +1024,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+- Annotate an SDF file from its parsed cells, which share the ports, delay
+  lists and limits that they repeat. Every entry was copied into a second
+  table first (§32.4, §32.9).
 - Compile a class method whose formal is a type parameter bound to an
   unpacked struct (`uvm_analysis_port#(T)::write(T t)`,
   `uvm_analysis_imp::write`) when the body only passes the formal whole to

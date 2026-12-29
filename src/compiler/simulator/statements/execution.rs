@@ -1751,6 +1751,12 @@ impl Simulator {
                 if self.disable_deferred_assertion(target) {
                     return;
                 }
+                // §16.14.6.4: `disable <assertion-label>` clears that
+                // procedural assertion's pending instances and nothing
+                // else; it does not unwind the enclosing block.
+                if self.disable_procedural_assertion(target) {
+                    return;
+                }
                 let fork_target = self.named_fork_target(target);
                 // §38.36.1 cbDisable, reported once the disable took effect.
                 if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_DISABLE) != 0 {
@@ -1776,6 +1782,9 @@ impl Simulator {
                     // The disabling process may itself be one of them (a child
                     // or deeper descendant disabling its own fork block): it
                     // is terminated with its siblings and unwinds to its end.
+                    // §16.4.4: the terminated processes' pending deferred
+                    // reports are flushed with them.
+                    self.flush_deferred_pids(&to_kill);
                     let self_doomed = to_kill.contains(&self.current_pid);
                     if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_END_OF_THREAD) != 0 {
                         self.vpi_threads_ended(to_kill.iter().copied());
@@ -1827,6 +1836,18 @@ impl Simulator {
                     && self.m_scope_stack.iter().any(|n| n == name);
                 if let Some(pid) = self.disable_label_pid(target).filter(|_| !own) {
                     if pid != self.current_pid {
+                        // §16.14.6.4: disabling another procedure's
+                        // outermost scope flushes its pending
+                        // procedural assertion queue (and its fork
+                        // descendants', terminated with it). Matured
+                        // instances are unaffected.
+                        let mut pids: HashSet<usize> = HashSet::default();
+                        pids.insert(pid);
+                        pids.extend(self.collect_fork_descendants(pid));
+                        self.flush_proc_pending_pids(&pids);
+                        // §16.4.4: the same disable flushes the deferred
+                        // assertion report queue.
+                        self.flush_deferred_pids(&pids);
                         self.proc_kill(pid);
                         return;
                     }
@@ -1909,6 +1930,20 @@ impl Simulator {
                 // around it (`#5 begin disable lab.sub; ... end`). A path
                 // names the block's process by its head (`lab.sub`).
                 if !self.disable_may_be_own(target) {
+                    // §16.14.6.4: disabling another procedure's outermost
+                    // scope flushes its pending procedural assertion
+                    // queue, even when that procedure is not currently
+                    // executing (its queue holds this time step's
+                    // instances). A nested block or task name flushes
+                    // nothing (`flush_proc_pending_outermost`).
+                    self.flush_proc_pending_outermost(target);
+                    // §16.4.4: disabling another procedure's outermost
+                    // scope flushes its deferred assertion report queue,
+                    // even when that procedure is not currently executing
+                    // (its queue holds this time step's reports). A nested
+                    // block or task name flushes nothing
+                    // (`flush_deferred_outermost`).
+                    self.flush_deferred_outermost(target);
                     let only = if target.path.len() > 1 {
                         let mut head = target.clone();
                         head.path.pop();
@@ -1918,6 +1953,30 @@ impl Simulator {
                     };
                     self.disable_remote_block_of(name, only);
                     return;
+                }
+                // §16.14.6.2/§16.14.6.4: disabling this procedure's own
+                // outermost scope is a flush point for its pending
+                // procedural instances; a nested block is not. The
+                // outermost named block heads the `%m` chain, or is the
+                // process's top-level label when that block was
+                // flattened into the process frame.
+                // §16.4.4: the same flush applies to the deferred
+                // assertion report queue.
+                if self.is_process_top_label(self.current_pid, name)
+                    || (self.m_scope_stack.first().is_some_and(|n| n == name)
+                        && self
+                            .process_m_label
+                            .get(&self.current_pid)
+                            .is_none_or(|l| l == name))
+                {
+                    self.flush_proc_pending_outermost(target);
+                    if !self.sva_proc_pending.is_empty() {
+                        let pid = self.current_pid;
+                        self.sva_proc_pending.retain(|p| p.1 != pid);
+                    }
+                    self.flush_deferred_outermost(target);
+                    let pid = self.current_pid;
+                    self.flush_deferred_reports(pid);
                 }
                 // Otherwise unwind this process to the end of the named block
                 // (or the named task): the SeqBlock / task-call arm clears the

@@ -1,5 +1,15 @@
 //! Integration-test group: scheduling.
 
+fn clocking_lines(src: &str) -> Vec<String> {
+    xezim::simulate(src, 100_000)
+        .expect("simulate clocking block")
+        .output
+        .iter()
+        .filter_map(|o| o.message.strip_prefix("T|"))
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
 mod concurrent_struct_formal_geometry;
 mod always_comb_mutual_default_settle;
 mod static_local_init_call_hoisted;
@@ -56,6 +66,7 @@ mod compiled_time_reads;
 mod dead_clock_watchdog;
 mod decl_init_time_literal_scaling;
 mod assertion_control;
+mod assertion_clocking_block_clock;
 mod deferred_immediate_assertions;
 mod deferred_assertion_actions;
 mod procedural_assert_after_delay;
@@ -96,6 +107,7 @@ mod intra_assignment_array_capture;
 mod intra_assignment_delay;
 mod intra_assignment_event_identifier;
 mod intra_event_list_multiterm;
+mod event_formal_actuals;
 mod intra_delay_assignment_pattern;
 mod intra_delay_unpacked_array_shapes;
 mod issue_237_mixed_clock_configs;
@@ -103,6 +115,7 @@ mod ivtest_always_cluster;
 mod large_array_element_events;
 mod local_arrays_and_edge_always;
 mod loop_control_and_oob_index;
+mod property_operator_precedence;
 mod lrm_disable;
 mod lrm_name_collapse_and_delay;
 mod mailbox_blocking_processes;
@@ -156,6 +169,7 @@ mod wait_fork_immediate_children;
 mod wait_in_foreach_blocks;
 mod wait_named_event_retrigger;
 mod wait_satisfaction_order;
+mod wait_order_triggered_entry;
 mod waiter_edge_ordering;
 mod xtrace_conformance;
 mod zero_delay_inactive_region;
@@ -275,6 +289,9 @@ mod armed_edge_dynamic_offset_read;
 mod clocking_output_clockvar_read;
 mod comb_sensitivity_591_592;
 mod one_step_delay_615;
+mod clocking_array_inputs;
+mod clocking_first_clock_level;
+mod clocking_input_clocks;
 mod clocking_select_clockvars;
 
 mod always_property;
@@ -452,6 +469,7 @@ mod ch9_blocks;
 mod cont_assign_delayed_1875;
 mod cont_assign_untyped_patterns_1875;
 mod net_array_delay;
+mod wait_order_hierarchical_events;
 mod proc_assign_concat_lhs;
 mod proc_assign_concat_lhs_tracking;
 mod proc_assign_force_constant_fastpath;

@@ -45,6 +45,7 @@ mod clocked_loop_case_nest_compiled;
 mod code_coverage;
 mod coverage_rules;
 mod assertion_instances;
+mod macro_argument_escapes;
 mod extended_vcd;
 mod fsm_coverage;
 mod ucis_export;
@@ -52,6 +53,7 @@ mod comb_regvar_loop_fallback;
 mod compiled_delayed_nba;
 #[cfg(feature = "jit")]
 mod jit_real_blocks;
+mod compiled_real_conversions;
 mod compiled_realtime_expr;
 mod compiled_timed_loop;
 mod compiled_write_path_gates;
@@ -94,6 +96,7 @@ mod ifu_ibuf_casez_dispatch_c910;
 mod ifu_ibuf_create_ptr_rotate;
 mod ifu_ibuf_entry_pop_c910;
 mod ifu_precode_c910_pc710;
+mod implicit_scalar_formals;
 mod implicit_static_diagnostic;
 mod include_path_from_function_macro;
 mod init_reg_seed;
@@ -406,12 +409,15 @@ mod declaration_order_snapshots;
 
 mod shared_procedural_bodies;
 mod deferred_assertion_counts;
+mod procedural_assertion_flush_disable;
+mod deferred_assertion_disable_flush;
 
 mod stringify_macro_chain;
 
 mod default_nettype_1635;
 
 mod ferror_status;
+mod fgets_destination_capacity;
 
 mod power_negative_exp;
 mod string_line_cont;
@@ -460,6 +466,8 @@ mod scoped_timescale_wakes;
 mod two_state_integer_delay_loop;
 mod two_state_negative_const;
 mod jit_shared_bodies;
+#[cfg(feature = "jit")]
+mod jit_signed_select;
 mod ts_native_bodies;
 mod ts_journaled_arrays;
 mod two_state_real;

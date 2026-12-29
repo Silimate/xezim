@@ -116,9 +116,15 @@ use serde::ser::{SerializeSeq, Serializer};
 // §13.5.2: PreboundCompiledMethod::frame_leaves.
 // Pending assertion scopes, delayed bit samples and sequence endpoint windows.
 // §10.4.2: pending class writes carry their scheduling specialization.
+// §7.8.4, §7.9.11: associative key state domains and compound defaults.
+// §19.3/§19.4: Simulator::cg_member_waiters and ::cg_member_polling.
+// §19.5.1.2: per-instance bin set values.
+// Virtual interface declarations in the method admission table.
+// Struct cells, formatted output operands and method admission layouts.
+// Clock event lists, sampled sites and the original clock for output skew.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xab";
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xb5";
 
 #[derive(Default)]
 struct Session {
@@ -1240,6 +1246,8 @@ impl Simulator {
                     *plan = CombPlan::Unresolved;
                 }
             }
+            // This run's native code has no annotated net delays (§32.9).
+            self.drop_annotated_plans();
             self.refill_inline_bits(inline_bits)?;
             refill_in_place(&mut self.signal_has_xz, has_xz, "signal_has_xz")?;
             #[cfg(feature = "jit")]
@@ -1585,6 +1593,8 @@ checkpoint_state!(
     cg_event_waiters,
     cg_heap,
     cg_instance_event_waiters,
+    cg_member_waiters,
+    cg_member_polling,
     cg_named_event_waiters,
     cg_tree_roots_buf,
     cg_type_options,
@@ -2167,6 +2177,7 @@ checkpoint_state!(
     module.unpacked_decl_dims,
     module.var_decl_types,
     module.wildcard_assoc_arrays,
+    module.assoc_two_state_keys,
 );
 
 /// `XEZIM_CKPT_AUDIT=<file>`: the digest of each field of the simulator,

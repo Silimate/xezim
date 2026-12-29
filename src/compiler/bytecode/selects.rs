@@ -896,7 +896,7 @@ impl<'a> BytecodeCompiler<'a> {
         self.emit(Insn::Add(hi, lo, ewm1));
         self.emit(Insn::Resize(hi, 32));
         self.emit(Insn::RangeSelect(RangeSelectData::boxed(
-            dest, value, hi, lo,
+            dest, value, hi, lo, ew,
         )));
         self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
         Some(dest)
@@ -996,7 +996,38 @@ impl<'a> BytecodeCompiler<'a> {
         Some(dest)
     }
 
+    pub(super) fn class_packed_element(
+        &self,
+        h: &HierarchicalIdentifier,
+    ) -> Option<(u32, (i64, i64))> {
+        if !self.method_mode
+            || !self.inlining_stack.is_empty()
+            || h.root.is_some()
+            || h.module_scoped
+            || h.path.len() != 1
+            || !h.path[0].selects.is_empty()
+        {
+            return None;
+        }
+        let n = &h.path[0].name.name;
+        if self.local_var_regs.contains_key(n)
+            || self.local_array_regs.contains_key(n)
+            || self.local_var_array.contains_key(n)
+            || self.local_coll_names.contains(n)
+            || self.method_frame_formal_names.contains(n)
+        {
+            return None;
+        }
+        Some((
+            *self.indexed_fields.get(n)?,
+            *self.class_foreach_bounds.get(n)?.first()?,
+        ))
+    }
+
     pub(super) fn packed_elem_width_of(&self, hier: &HierarchicalIdentifier) -> Option<u32> {
+        if let Some((ew, _)) = self.class_packed_element(hier) {
+            return Some(ew);
+        }
         if self.names_inlined_local(hier) {
             return None;
         }
@@ -1101,7 +1132,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// `logic signed [1:0] k` stored to `v[4:-1]`, where only `v[0]` may
     /// change. A signed base below 64 bits is widened to 64 bits first, and
     /// rebased with a signed 64-bit label, so both bounds keep their signed
-    /// values. A 32-bit base into a vector whose low label is 0 needs neither.
+    /// values, including a negative int indexing a zero-based vector.
     pub(super) fn rebased_part_base(
         &mut self,
         hier: &HierarchicalIdentifier,
@@ -1112,7 +1143,6 @@ impl<'a> BytecodeCompiler<'a> {
         if self.expr_signedness(base) != Some(true)
             || w == 0
             || w >= 64
-            || (w == 32 && self.declared_low_bound(hier) == 0)
         {
             return self.emit_rebased_index(hier, idx_reg);
         }
@@ -1995,6 +2025,23 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(h) = &cur.kind else {
             return None;
         };
+        // §7.4.3: the next dimension of a packed class property selects
+        // elements too. Its shape belongs to the object, not the signal map.
+        if layers != 0
+            && let Some((outer_width, _)) = self.class_packed_element(h)
+        {
+            let dims = self.class_foreach_bounds.get(&h.path[0].name.name)?;
+            let dim = *dims.get(layers)?;
+            let mut stride = outer_width;
+            for &(left, right) in &dims[1..=layers] {
+                let count = u32::try_from(left.abs_diff(right)).ok()?.checked_add(1)?;
+                if stride % count != 0 {
+                    return None;
+                }
+                stride /= count;
+            }
+            return (stride > 1).then_some((dim, stride));
+        }
         let local = self.local_array_elem(h).map(|(_, w)| w);
         if local.is_none()
             && (self.formal_struct_member(cur).is_some()

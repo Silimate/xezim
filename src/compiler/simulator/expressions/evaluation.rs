@@ -333,6 +333,18 @@ impl Simulator {
         ctx_width: u32,
         unsigned_context: bool,
     ) -> Value {
+        // §14.3: an element of an unpacked-array clockvar (`cb.sig[i]`), or a
+        // member of one, reads the element's sample (`tick_clocking_blocks`).
+        if !self.clocking_array_leaves.is_empty() {
+            let sampled = match &expr.kind {
+                ExprKind::Index { expr: base, index } => self.clocking_array_elem_read(base, index),
+                ExprKind::MemberAccess(_) => self.clocking_array_member_read(expr),
+                _ => None,
+            };
+            if let Some(v) = sampled {
+                return v;
+            }
+        }
         // §8.25.1: an element (or element field) of a package-qualified
         // class's static collection (`p::lib::seqs[i]`,
         // `p::lib::grid[i][j]`, `p::lib::seqs[i].field`). Rebuild the
@@ -424,7 +436,9 @@ impl Simulator {
                 {
                     return value;
                 }
-                if let Some(v) = self.plain_ident_read(h) {
+                if (!self.local_stack.is_empty() || self.this_stack.last().copied().flatten().is_some())
+                    && let Some(v) = self.plain_ident_read(h)
+                {
                     return v;
                 }
                 // §23.6: `$root.top.u.s.m` reads exactly like the absolute
@@ -520,6 +534,11 @@ impl Simulator {
                 }
                 if let Some(frozen) = self.freeze_member_read_selects(expr) {
                     return self.eval_expr_ctx_inner(&frozen, ctx_width, unsigned_context);
+                }
+                if self.has_any_assoc_arrays()
+                    && let Some(value) = self.read_assoc_field(base, member)
+                {
+                    return value;
                 }
                 if !self.local_stack.is_empty()
                     && let Some(v) = self.frame_handle_path_read(expr)
@@ -870,6 +889,23 @@ impl Simulator {
             // aggregate (no object holds it): the aggregate arm below read the
             // object's own cell, and the later arms a 32-bit 0.
             // No object need exist: a static is reachable through its class.
+            // §23.8. After reference, interface and static-local rewrites,
+            // a registered single-segment RTL signal does not need another
+            // walk through class, aggregate and zero-argument call lookup.
+            if let ExprKind::Ident(h) = &expr.kind
+                && let [seg] = h.path.as_slice()
+                && h.root.is_none()
+                && seg.selects.is_empty()
+                && self.module.classes.is_empty()
+                && !self.ref_redirect_possible()
+                && self.clocking_array_leaves.is_empty()
+                && !self.any_events_possible()
+                && !self.name_stats_on
+                && (h.module_scoped || self.local_stack.last().is_none_or(|f| !f.contains_key(&seg.name.name)))
+                && let Some(v) = self.registered_leaf_read(h, &seg.name.name)
+            {
+                return v;
+            }
             if let Some(v) = self.static_packed_member_value(expr) {
                 return v;
             }
@@ -1042,6 +1078,11 @@ impl Simulator {
                     if let Some(v) = self.clocking_array_elem_read(&base, sel) {
                         return v;
                     }
+                }
+                if !self.clocking_array_leaves.is_empty()
+                    && let Some(v) = self.clocking_array_member_read(expr)
+                {
+                    return v;
                 }
                 // §13.5.2: a selected read through a `ref` formal reads the
                 // caller's actual (see `ref_formal_redirect_hier`).
@@ -2437,9 +2478,9 @@ impl Simulator {
                 if hier.path.iter().all(|seg| seg.selects.is_empty()) {
                     if hier.path.len() == 1 {
                         let name = hier.path[0].name.name.as_str();
-                        if self.get_signal_value_by_name(name).is_none()
-                            && (self.module.functions.contains_key(name)
-                                || self.module.lets.contains_key(name))
+                        if (self.module.functions.contains_key(name)
+                            || self.module.lets.contains_key(name))
+                            && self.get_signal_value_by_name(name).is_none()
                         {
                             return self.eval_call(expr, &[]);
                         }
@@ -3844,11 +3885,6 @@ impl Simulator {
                         }
                     }
                 }
-                // §14.3: `cb.sig[i]` on an unpacked-array clockvar reads the
-                // element's sample (see `tick_clocking_blocks`).
-                if let Some(v) = self.clocking_array_elem_read(expr, index) {
-                    return v;
-                }
                 // §14.13 (#1850): packed element/bit select of a clocking-block
                 // input (`cb.pc[1]`, `cb.pc[1][12]`, `cb.asc[1]`) inside a
                 // module process or task/function body.
@@ -4361,7 +4397,7 @@ impl Simulator {
                 if let Some(row) = first_coll_row.as_deref() {
                     if self.has_dynamic_array(row) {
                         // §7.4.6: an x/z index reads the element default.
-                        let j = self.eval_expr(index).to_i64().unwrap_or(-1);
+                        let j = self.eval_coll_index(row, index).to_i64().unwrap_or(-1);
                         // §7.10.1: past the row's size the element does not
                         // exist; a shrink leaves the old cells in the store.
                         if self
@@ -4411,7 +4447,7 @@ impl Simulator {
                         return self.assoc_read_expr(&cn, &cn, index, ctx_width);
                     }
                     // §11.5.1: an x/z index reads x.
-                    let Some(i) = self.eval_expr(index).to_index() else {
+                    let Some(i) = self.eval_coll_index(&cn, index).to_index() else {
                         return Value::new(ctx_width.max(1));
                     };
                     return self

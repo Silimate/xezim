@@ -364,12 +364,26 @@ thread_local! {}
 // `int'(x)` as an operand of a shift has the width of its target type (§6.24.1).
 // 5f54: selects of members and class properties take their declared ranges, widths and signs, and a
 // local or a formal hides a design signal of its name (§7.4.1, §8.5, §11.8.1, §13.4).
+// 5f55: a class collection named like a variable outside the class resolves to its own store (§8.6).
+// 5f56: static collections of arrays have a recorded shape and element type, which decides whether
+// methods naming them compile (§7.4.5, §8.9).
+// 5f57: a narrow signed index is widened before it addresses an element or bit (§7.4.6, §11.5.1).
+// 5f58: the variable of a `foreach` over a class's queue or dynamic array is an `int` (§12.7.3).
+// 5f59: a call whose `ref` actual is a register-backed local or formal inlines, a body passing its
+// own name to a pure callee's `ref` formal is pure, and a call that runs once inlines a function with
+// effects before delegating it (§13.4, §13.5.2).
+// 5f7a: `$rtoi`, `$itor`, `$shortrealtobits` and `$bitstoshortreal` compile to `Insn::RealMath`
+// (§20.5).
+// 5f7b: widen signed int bases before computing indexed store bounds.
+// 5f7c: compiled virtual interface signal reads.
+// 5f80: struct cells, class ranges, collection operations and formatted output.
+// Collection projections, fixed cells and class-member NBA operands.
+// 5f82: scale class member slices, preserve select widths and restart type inheritance at explicit directions.
+// 5f83: use declared field bounds for indexed packed stores (§7.4.6).
 // Downstream scheduling, coverage and collection behavior merged with the above; the `a...` range
 // is downstream's.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
-// A narrow signed index is widened before it addresses an element or bit (§7.4.6, §11.5.1).
-// The variable of a `foreach` over a class's queue or dynamic array is an `int` (§12.7.3).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a240;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a250;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -456,6 +470,9 @@ const ASSERT_DEFAULT_ERROR: &str = "Assertion error.";
 /// Internal task a waiter resumes to report that a wait made from the
 /// nested (C-called) path is over; see `run_nested_until`.
 const SYNC_WAKE_MARKER: &str = "$__xz_sync_wake";
+/// IEEE 1801-2024 §9.6.7: the UPF power-up glue calls this with a released
+/// variable to re-run the level-sensitive blocks that write it.
+const UPF_REEVAL_TASK: &str = "$__xz_upf_reeval";
 
 /// §21.2.1.7 `%m` bookkeeping: an `m_scope_stack` entry starting with
 /// `M_ROOT_MARK` carries the absolute declaring path of the running
@@ -938,11 +955,17 @@ macro_rules! write_sig {
 // the top-level instance it sits in.
 // §11.5.1: a part-select target whose bounds do not fold is not compiled.
 // §7.4.1, §11.8.1: a member reached through an element select has its declared range, width and sign.
+// §7.4.6, §11.5.1: a narrow signed index is widened before it addresses an element or bit.
+// §13.5.2: a function passing its own formal or local to a pure callee's `ref` formal inlines.
+// §20.5: `$rtoi`, `$itor`, `$shortrealtobits` and `$bitstoshortreal` compile to `Insn::RealMath`,
+// and the two-state lowering reads the bit conversions' operands as bits.
+// §14.13, §7.4: a block that reads an element of an array clocking input depends on its sample.
+// RangeSelect carries the declared element width (§11.5.1).
+// §7.4.6: keep indexed packed stores within the selected field.
 // Downstream scheduling, coverage and collection behavior merged with the above; a lower-case
 // letter marks downstream's formats.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
-// §7.4.6, §11.5.1: a narrow signed index is widened before it addresses an element or bit.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs24";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs25";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1929,6 +1952,13 @@ pub struct Simulator {
     /// slot's edge detection, and the next iteration's snapshot would
     /// otherwise absorb the change and swallow the `@(cb.sig)` event.
     clocking_mirror_dirty: bool,
+    /// Whether a concurrent assertion's or sequence's clock reads the hidden
+    /// sample of a clocking input (`@(posedge cb.a)`): such a site ticks
+    /// after `tick_clocking_blocks`.
+    sva_clocked_by_sample: bool,
+    /// The Observed-region pass under way ticks the sites clocked by a
+    /// clocking input, else all the others.
+    sva_tick_samples: bool,
     /// Set when `tick_clocking_blocks` drove an edge-skew output, or a
     /// concurrent assertion's action block ran, so the caller settles and
     /// runs one more edge pass: the write lands after this slot's edge
@@ -2294,9 +2324,9 @@ pub struct Simulator {
     /// cascade may run past `cascade_limit` generations and is only declared a
     /// livelock when the signal state recurs (it is cycling, not progressing).
     cascade_limit_explicit: bool,
-    /// SDF delay annotation (None if no SDF loaded).
+    /// The SDF file to annotate, until its delays and limits are applied.
     #[serde(skip)]
-    pub sdf_annotation: Option<super::sdf::SdfAnnotation>,
+    pub sdf_annotation: Option<super::sdf::ResolvedSdf>,
     preserve_sdf_wiring: bool,
     /// min/typ/max selection from the CLI (--sdf-min/typ/max or the
     /// +mindelays/+typdelays/+maxdelays plusargs). A runtime `$sdf_annotate`
@@ -3379,6 +3409,11 @@ pub struct Simulator {
     /// registration loop). `static_coll_name_collides` used to rescan every
     /// class on every static-collection access.
     colliding_static_colls: HashSet<String>,
+    /// Names of class collections that something else also uses as a storage
+    /// name: a variable outside the class, or another class's static
+    /// collection. A bare use of one in a method is resolved to the class's
+    /// own store before the plain name is tried (§8.6, §23.9).
+    clashing_class_colls: HashSet<String>,
     colliding_static_colls_ready: bool,
     /// Initialization seed for independent static processes (§18.14).
     rng: SvRng,
@@ -4729,6 +4764,12 @@ pub struct Simulator {
     /// Class-embedded covergroups sampled on an event property of their
     /// object, by (object, event name).
     cg_instance_event_waiters: HashMap<(usize, String), Vec<(usize, Option<Expression>)>>,
+    /// Covergroups sampled on a class-property / handle-member clocking
+    /// term (§19.3/§19.4; see `CgMemberWaiter`).
+    cg_member_waiters: Vec<CgMemberWaiter>,
+    /// A `poll_cg_member_waiters` pass is running; a write from inside a
+    /// sample it triggered does not start a nested pass.
+    cg_member_polling: bool,
     /// Reused per tick: the triggered continuations of
     /// `drain_triggered_event_waiters` and the clock generators' tree
     /// roots were fresh Vecs on every tick, and `drain_deferred_comb`
@@ -6306,4 +6347,3 @@ use sva_state::*;
 pub use vpi_entry::*;
 pub(crate) use word_ops::*;
 use write_tracking::*;
-

@@ -4065,9 +4065,33 @@ pub fn lower_two_state(
                     }
                 },
                 Insn::RealMath(d, a, b, op) => {
-                    let fa = fsrc!(*a, s0);
+                    // §20.5: `$bitstoreal` and `$bitstoshortreal` read the
+                    // operand's bits (`Value::to_u64`), which a register
+                    // holds as they are: a real's IEEE 754 pattern, an
+                    // integral value zero-extended. Converting it to real
+                    // first read `64'h3FF0...` as 4.6e18.
+                    let fa = if op.reads_bits() {
+                        let r = *a as usize;
+                        if !rr[r] {
+                            let w = narrow_reg!(rw, r, "wide operand (bit conversion)");
+                            if w == 0 || xc[r].is_some() {
+                                gate!("bit conversion of a folded/empty integral");
+                            }
+                        }
+                        r as u16
+                    } else {
+                        fsrc!(*a, s0)
+                    };
                     let fb = if b == a { fa } else { fsrc!(*b, s1) };
-                    defr!(*d);
+                    // §20.5: `$rtoi`, `$realtobits` and `$shortrealtobits`
+                    // give integral results (`RealMathOp::apply_bits`).
+                    match op.integral_result() {
+                        Some((w, signed)) => {
+                            def!(rw, *d, w);
+                            sg[*d as usize] = signed;
+                        }
+                        None => defr!(*d),
+                    }
                     out.push(TsInsn::FMath {
                         d: *d as u16,
                         a: fa,
@@ -7683,6 +7707,14 @@ pub fn lower_two_state(
                 ts_for_each_reg_def(ins, |d| have_def |= d == r);
             }
         }
+    }
+    // §9.3.1, §21.2.1: a process state machine hands a failed segment back to
+    // the VM, which runs it again from its resume point. The blocking signal
+    // stores ahead of a report's abort are not journaled, so the re-run read
+    // its own stores and ran them a second time (`g = f(g); $display(.., r)`
+    // advanced `g` twice per pass). Such a stream stays on the VM.
+    if has_wait && report_abort {
+        gate!("report abort in a process state machine");
     }
     if track && std::env::var_os("XEZIM_TS_DUMP").is_some() {
         eprintln!("[TS-DUMP] {} insns:", out.len());

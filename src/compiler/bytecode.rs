@@ -12,6 +12,8 @@ mod class_methods;
 mod collections;
 mod const_eval;
 mod expressions;
+mod vif;
+mod struct_cells;
 mod fallbacks;
 mod inlining;
 mod locals;
@@ -101,6 +103,9 @@ const UNTYPED: &str = "\u{0}";
 /// Immutable admission facts shared by all method compiles in one design.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MethodAdmission {
+    /// Non-static virtual interface properties and concrete interface paths.
+    pub vif_types: HashMap<String, HashMap<String, String>>,
+    pub vif_instances: HashMap<String, Vec<String>>,
     /// class-perf writeback: non-input (output/inout/ref) formal positions,
     /// keyed by the class that DECLARES the method. Keying by class (not by
     /// bare method name) stops names that un-related classes share (one
@@ -135,6 +140,9 @@ pub(crate) struct MethodAdmission {
     /// property in this map is an unpacked struct; its member leaf names
     /// carry the dotted `<prop>.<member>` cell key. Each cell maps to its
     /// width and signedness.
+    pub package_cells: HashMap<String, String>,
+    pub struct_parameters: HashSet<(String, String)>,
+    pub struct_shapes: HashMap<String, HashMap<String, StructShape>>,
     pub instance_struct_cell_widths: HashMap<String, HashMap<String, (u32, bool)>>,
     /// Precomputed `ClassLayout` slot index per `(declared_class, field_name)`
     /// for O(1) hinted `LoadClassMember` / `StoreClassMember`.
@@ -179,6 +187,8 @@ pub(crate) struct MethodAdmission {
 pub(crate) struct ClassColls {
     /// §7.4.5: selecting these members once still yields an unpacked row.
     pub row_members: HashSet<String>,
+    /// Fixed arrays admit element access but have no queue builtins.
+    pub fixed_elements: HashSet<String>,
     pub members: HashSet<String>,
     /// Queues and dynamic arrays: a `foreach` index is a plain integer.
     pub dense: HashSet<String>,
@@ -1036,6 +1046,24 @@ pub struct BytecodeCompiler<'a> {
     /// type-parameter properties for the compiled method's own class, avoiding
     /// cloning the design-wide `handle_member_types` map.
     handle_member_types_override: Option<(&'a str, &'a HashMap<String, String>)>,
+    // §8.14: only bare receivers resolve through the VM's lexical class.
+    pub(crate) lexical_collections: HashSet<String>,
+    pub(crate) lexical_elements: HashSet<String>,
+    pub(crate) value_parameters: HashSet<String>,
+    pub(crate) member_sequences: HashMap<String, u32>,
+    // §7.2, §12.7.3: element projections, resolved against the live specialization.
+    pub(crate) root_helper_decls: Option<&'a xezim_core::decl_types::DeclTypeMap>,
+    pub(crate) bound_shapes: HashMap<String, StructShape>,
+    pub(crate) scalar_fields: HashMap<(String, String), (u32, bool, bool)>,
+    pub(crate) fixed_cells: HashMap<String, (String, usize, u32, bool)>,
+    pub(crate) row_pushes: HashMap<String, bool>,
+    pub(crate) matrix_members: HashMap<String, bool>,
+    pub(crate) loop_indices: Vec<(String, RegId)>,
+    pub(crate) loop_fields: HashMap<String, (String, bool, HashSet<String>)>,
+    pub(crate) indexed_fields: HashMap<String, u32>,
+    pub(crate) class_foreach_bounds: HashMap<String, Vec<(i64, i64)>>,
+    pub(crate) vif_registers: HashMap<String, String>,
+    pub(crate) vif_functions: Option<&'a HashMap<String, FunctionDeclaration>>,
     pub(crate) method_admission: Option<std::rc::Rc<MethodAdmission>>,
     /// Per-specialization instance field widths and signedness for `this` when
     /// the class chain has value parameters (where `MethodAdmission` cannot
@@ -1249,6 +1277,10 @@ pub struct BytecodeCompiler<'a> {
     /// A scalarized stand-in for the next `compile_pure_call`'s callee (see
     /// `compile_struct_member_call`); taken at the function-table lookup.
     struct_call_fd: Option<FunctionDeclaration>,
+    /// The next `compile_pure_call` is the inline attempt a delegation
+    /// makes first for a call that runs once (see `impure_inline_ok`);
+    /// taken on entry, so it never reaches a nested call.
+    skip_call_delegation: bool,
     /// §7.2: unpacked-struct variables, by container signal id, with their
     /// member leaves as (member path, leaf signal name); an empty list marks
     /// one whose leaves are not plain signals (see `UnpackedStructLeaves`).
@@ -1600,6 +1632,22 @@ impl<'a> BytecodeCompiler<'a> {
             method_class: None,
             handle_member_types: None,
             handle_member_types_override: None,
+            lexical_collections: HashSet::default(),
+            lexical_elements: HashSet::default(),
+            value_parameters: HashSet::default(),
+            member_sequences: HashMap::default(),
+            root_helper_decls: None,
+            bound_shapes: HashMap::default(),
+            scalar_fields: HashMap::default(),
+            fixed_cells: HashMap::default(),
+            row_pushes: HashMap::default(),
+            matrix_members: HashMap::default(),
+            loop_indices: Vec::new(),
+            loop_fields: HashMap::default(),
+            indexed_fields: HashMap::default(),
+            class_foreach_bounds: HashMap::default(),
+            vif_registers: Default::default(),
+            vif_functions: None,
             method_admission: None,
             this_field_widths: HashMap::default(),
             this_field_signed: HashSet::default(),
@@ -1647,6 +1695,7 @@ impl<'a> BytecodeCompiler<'a> {
             deferred_tasks: None,
             deferred_packages: None,
             struct_call_fd: None,
+            skip_call_delegation: false,
             unpacked_structs: None,
             dpi_import_fds: None,
             inlining_stack: Vec::new(),

@@ -38,6 +38,19 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     pub(super) fn infer_lhs_width(&self, lhs: &Expression) -> u32 {
+        if let Some((width, _)) = self.fixed_element(lhs) {
+            return width;
+        }
+        if let ExprKind::Index { expr, .. } = &lhs.kind
+            && let Some((_, width)) = self.member_sequence(expr)
+        {
+            return width;
+        }
+        if self.method_mode
+            && let Some(cell) = self.struct_leaf(lhs)
+        {
+            return cell.width;
+        }
         // §7.4.2: an element of a two-dimensional local bank.
         if !self.local_array_regs.is_empty()
             && let Some((bank, _, _)) = self.local_bank2_elem(lhs)
@@ -309,6 +322,9 @@ impl<'a> BytecodeCompiler<'a> {
                         return w;
                     }
                 }
+                if let Some(plan) = self.vif_read_plan(expr, &member.name) {
+                    return plan.width;
+                }
                 if self.method_handle_chain_ok(expr)
                     && self.method_instance_field_ok(expr, &member.name)
                 {
@@ -373,6 +389,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// never truncate; a shift/divide OPERAND must take the LRM width or the
     /// dropped carry returns: `(a<<4)>>2` at 8 bits read 0x8c for 0x0c).
     pub(super) fn lrm_self_width(&mut self, e: &Expression) -> u32 {
+        if let Some((width, _)) = self.fixed_element(e) {
+            return width;
+        }
         super::elaborate::expression_self_width(e, self)
     }
 
@@ -478,6 +497,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// shared operator-shape oracle recurses into here (operator shapes are
     /// consumed by the oracle itself and never reach this match).
     pub(super) fn expr_leaf_signedness(&mut self, e: &Expression) -> Option<bool> {
+        if let Some((_, signed)) = self.fixed_element(e) {
+            return Some(signed);
+        }
         if !self.local_array_regs.is_empty()
             && let Some((bank, _, _)) = self.local_bank2_elem(e)
         {
@@ -540,6 +562,13 @@ impl<'a> BytecodeCompiler<'a> {
                 {
                     // §7.2.1: a packed-structure member has its declared type.
                     self.packed_member_signed(&key, &member)
+                } else if self.lookup_signal_id(h).is_none()
+                    && let Some((base, member)) = name.rsplit_once('.')
+                    && let Some(signed) = self.packed_member_signed(base, member)
+                {
+                    // The layout map above omits mixed 2-state/4-state structs,
+                    // so resolve a flattened member's declared sign directly.
+                    Some(signed)
                 } else {
                     self.named_operand_signedness(h)
                 };
@@ -568,6 +597,9 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::MemberAccess(bx_member_access4) if self.method_mode => {let (base, member) = (&bx_member_access4.expr, &bx_member_access4.member);
                 if let Some(v) = self.member_constant(e) {
                     return Some(v.is_signed);
+                }
+                if let Some(plan) = self.vif_read_plan(base, &member.name) {
+                    return Some(plan.signed);
                 }
                 if self.handle_member_width(base, &member.name).is_none() {
                     // Not a class member: a packed member read, which
@@ -837,7 +869,7 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// Method mode: the declared width of the bare instance member `hier`
     /// names (not a local or formal), when it is a fixed-width integral.
-    fn bare_member_width(&self, hier: &HierarchicalIdentifier) -> Option<u32> {
+    pub(super) fn bare_member_width(&self, hier: &HierarchicalIdentifier) -> Option<u32> {
         if !self.method_mode
             || hier.root.is_some()
             || hier.path.len() != 1
@@ -858,6 +890,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// Method mode: the declared width of `base.member` through an admitted
     /// handle chain, when it is a fixed-width integral.
     fn handle_member_width(&self, base: &Expression, member: &str) -> Option<u32> {
+        if let Some(plan) = self.vif_read_plan(base, member) {
+            return Some(plan.width);
+        }
         if !self.method_handle_chain_ok(base) || !self.method_instance_field_ok(base, member) {
             return None;
         }
@@ -1096,6 +1131,9 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     pub(super) fn expr_max_width(&self, expr: &Expression) -> u32 {
+        if let Some((width, _)) = self.fixed_element(expr) {
+            return width;
+        }
         if let Some(q) = self.own_pkg_qualified(expr) {
             return self.expr_max_width(&q);
         }
@@ -1534,6 +1572,9 @@ impl<'a> super::elaborate::TypeEnv for BytecodeCompiler<'a> {
 
     #[inline]
     fn leaf_width(&mut self, e: &Expression) -> u32 {
+        if let Some((width, _)) = self.fixed_element(e) {
+            return width;
+        }
         self.expr_max_width(e)
     }
 }

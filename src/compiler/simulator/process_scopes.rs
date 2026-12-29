@@ -1188,7 +1188,7 @@ impl Simulator {
         fn constraint_exprs(item: &ConstraintItem, f: &mut dyn FnMut(&Expression)) {
             use crate::ast::decl::{ConstraintRange, DistWeight};
             match item {
-                ConstraintItem::Expr(e) => f(e),
+                ConstraintItem::Expr(e) | ConstraintItem::DisableSoft { expr: e, .. } => f(e),
                 ConstraintItem::Inside {
                     expr,
                     range,
@@ -8264,7 +8264,7 @@ impl Simulator {
                 && self.toggled_clock_positions.is_empty()
                 && self.event_waiters.is_empty()
                 && self.event_waiters.early_woken.is_empty()
-                && self.cg_event_waiters.is_empty()
+                && self.cg_event_waiters.is_empty() && self.cg_member_waiters.is_empty()
                 && self.small_edge_pass_ok(&[])
             {
                 if self.edge_pass_depth < super::edges::EDGE_PASS_DEPTH_LIMIT && self.event_measure

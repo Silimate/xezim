@@ -1092,7 +1092,7 @@ impl<'a> BytecodeCompiler<'a> {
             hi
         };
         let dest = self.alloc_reg();
-        self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, root, hi, lo)));
+        self.emit(Insn::RangeSelect(RangeSelectData::boxed(dest, root, hi, lo, width)));
         Some(dest)
     }
 
@@ -1242,6 +1242,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// named by `hier`, if recorded. Same raw / last-segment lookup the
     /// `packed_elem_widths` sites use.
     pub(super) fn packed_outer_dim(&self, hier: &HierarchicalIdentifier) -> Option<(i64, i64)> {
+        if let Some((_, dims)) = self.class_packed_element(hier) {
+            return Some(dims);
+        }
         self.packed_full_dims_of(hier)
             .and_then(|d| d.first().copied())
     }

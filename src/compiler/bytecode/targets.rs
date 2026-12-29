@@ -300,7 +300,15 @@ impl<'a> BytecodeCompiler<'a> {
                 (base_id, off, Some(mw))
             }
         };
-        let dims: Vec<(i64, i64)> = self.packed_full_dims_of(hier)?.to_vec();
+        // §7.2.1: a one-dimensional packed field can have a declared
+        // range without an entry in the multidimensional signal table.
+        let dims = match self.packed_full_dims_of(hier) {
+            Some(dims) if !dims.is_empty() => dims.to_vec(),
+            _ if member_w.is_some() && !self.frame_bound_target(cur) => {
+                self.member_chain_dims(cur)?
+            }
+            _ => return None,
+        };
         if dims.is_empty() || dims.len() < idx_nodes.len() {
             return None;
         }
@@ -356,10 +364,16 @@ impl<'a> BytecodeCompiler<'a> {
                 return None;
             }
             if let Some(k) = self.fold_select_i64(index) {
-                let lsb = Self::packed_elem_lsb(Some(dims[level]), k, elem_w);
-                if lsb < 0 {
-                    return None;
+                // §7.4.6: check the field's own labels before adding its
+                // offset. A bit beyond the field can still be in the carrier.
+                let (left, right) = dims[level];
+                if !(left.min(right)..=left.max(right)).contains(&k) {
+                    // Leave compound paths to the interpreter so that other
+                    // index expressions still run, including side effects.
+                    return (idx_nodes.len() == 1 && tail_range.is_none() && tail_member.is_none())
+                        .then_some((id, PackedPathTarget::Ignore, None));
                 }
+                let lsb = Self::packed_elem_lsb(Some(dims[level]), k, elem_w);
                 const_off = const_off.checked_add(u32::try_from(lsb).ok()?)?;
                 continue;
             }
@@ -1437,6 +1451,29 @@ impl<'a> BytecodeCompiler<'a> {
                 if self.try_packed_path_nba(lhs, val_reg) {
                     return true;
                 }
+                // Only constant subscripts can be carried unchanged into
+                // the scheduler. A computed subscript needs a register snapshot.
+                if !self.method_mode
+                    && !self.comb_block
+                    && self.inlining_stack.is_empty()
+                    && let ExprKind::Index { expr: base, index } = &lhs.kind
+                    && matches!(index.kind, ExprKind::Number(_))
+                    && let ExprKind::Ident(h) = &base.kind
+                    && h.root.is_none()
+                    && h.path.len() >= 2
+                    && h.path
+                        .iter()
+                        .all(|seg| seg.selects.is_empty() && !seg.scoped)
+                    && !self.names_local(&h.path[0].name.name)
+                    && self.is_class_signal(&{
+                        let mut root = h.clone();
+                        root.path.truncate(1);
+                        Expression::new(ExprKind::Ident(root), base.span)
+                    })
+                {
+                    self.emit(Insn::NbaMember(val_reg, Box::new(lhs.clone())));
+                    return true;
+                }
                 self.bail("nba_index_other");
                 false
             }
@@ -1755,7 +1792,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Box::new(Value::from_u64(hi_val as u64, 32)),
                     ));
                     let part_reg = self.alloc_reg();
-                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(part_reg, val_reg, hi_reg, lo_reg)));
+                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(part_reg, val_reg, hi_reg, lo_reg, pw)));
                     self.emit(Insn::Resize(part_reg, pw));
                     if !self.compile_nba_target(p, part_reg, pw) {
                         return false;
@@ -2671,6 +2708,14 @@ impl<'a> BytecodeCompiler<'a> {
         val_reg: RegId,
         width: u32,
     ) -> bool {
+        if self.fixed_element(lhs).is_some() {
+            return self.emit_fixed_element(lhs, Some(val_reg)).is_some();
+        }
+        if self.method_mode
+            && let Some(ok) = self.compile_vif_store(lhs, val_reg)
+        {
+            return ok;
+        }
         // §13.5.2: a frame formal lives in the activation frame only.
         if self.targets_frame_formal(lhs) {
             self.bail("frame_formal_target");
@@ -3014,6 +3059,33 @@ impl<'a> BytecodeCompiler<'a> {
                 return true;
             }
         }
+        // §11.5.1: read the property after evaluating the RHS, then splice
+        // the selected bits and use the ordinary whole-property store.
+        if self.method_mode
+            && self.inlining_stack.is_empty()
+            && let ExprKind::RangeSelect(rs) = &lhs.kind
+            && rs.kind == RangeKind::Constant
+            && let ExprKind::Ident(h) = &rs.expr.kind
+            && let Some(w) = self.bare_member_width(h)
+            && let Some(dims) = self.class_foreach_bounds.get(&h.path[0].name.name)
+            && dims.as_slice() == [(i64::from(w) - 1, 0)]
+            && let Some(l) = self
+                .eval_const_bound(&rs.left)
+                .and_then(|i| u32::try_from(i).ok())
+            && let Some(r) = self
+                .eval_const_bound(&rs.right)
+                .and_then(|i| u32::try_from(i).ok())
+            && r <= l
+            && l < w
+            && let Some(old) = self.compile_expr(&rs.expr, 0)
+        {
+            let field = self.alloc_reg();
+            self.emit(Insn::Move(field, val_reg));
+            self.emit(Insn::Resize(field, l - r + 1));
+            self.emit(Insn::ClearSigned(field));
+            let result = self.emit_const_splice(old, w, r, l - r + 1, field);
+            return self.compile_blocking_target_unchecked(&rs.expr, result, w);
+        }
         if self.frame_bound_target(lhs)
             && !matches!(&lhs.kind, ExprKind::Ident(h) if h.path[0].selects.is_empty())
         {
@@ -3134,7 +3206,7 @@ impl<'a> BytecodeCompiler<'a> {
                     if !self.local_var_regs.contains_key(bare)
                         && self.class_shadow_names.contains(bare)
                     {
-                        if self.member_safe_names.contains(bare) {
+                        if self.member_safe_names.contains(bare) || self.bare_real_property(bare) {
                             self.emit(Insn::StoreClassMember(ClassMemberData::boxed(
                                 self.method_this_reg.expect("this in method_mode"),
                                 val_reg,
@@ -3705,7 +3777,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Box::new(Value::from_u64(hi_val as u64, 32)),
                     ));
                     let part_reg = self.alloc_reg();
-                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(part_reg, val_reg, hi_reg, lo_reg)));
+                    self.emit(Insn::RangeSelect(RangeSelectData::boxed(part_reg, val_reg, hi_reg, lo_reg, pw)));
                     self.emit(Insn::Resize(part_reg, pw));
                     if !self.compile_blocking_target(p, part_reg, pw) {
                         return false;

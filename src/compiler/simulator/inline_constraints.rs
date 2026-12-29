@@ -1297,7 +1297,7 @@ impl Simulator {
             let n = n.to_string();
             return Some(self.eval_assoc_key(&n, idx)?.to_canon_string());
         }
-        let kv = self.eval_expr(idx);
+        let kv = self.eval_coll_index(level, idx);
         if kv.has_xz()
             && self
                 .nested_level_assoc(level, root)
@@ -3785,7 +3785,7 @@ impl Simulator {
         use crate::ast::decl::ConstraintItem as CI;
         use crate::ast::decl::ConstraintRange as CR;
         match item {
-            CI::Expr(e) => self.collect_expr_idents(e, out),
+            CI::Expr(e) | CI::DisableSoft { expr: e, .. } => self.collect_expr_idents(e, out),
             CI::Inside { expr, range, .. } => {
                 self.collect_expr_idents(expr, out);
                 for r in range {

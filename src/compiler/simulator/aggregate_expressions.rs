@@ -1779,7 +1779,9 @@ impl Simulator {
                     }
                 }
                 if let Some(&(width, signed)) = cd.static_assoc_index_props.get(member) {
-                    return KeyKind::Integral { width, signed };
+                    let two_state = cd.assoc_key_decl_types.get(member).is_some_and(|dt|
+                        super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types));
+                    return KeyKind::Integral { width, signed, two_state };
                 }
                 return KeyKind::Unknown;
             }
@@ -5918,6 +5920,7 @@ impl Simulator {
             }
             // `$__tranif(own_self, own_other, ctl, active)` — the value of
             // THIS terminal of a bidirectional switch.
+            "$__tranif_charge" if args.len() == 8 => self.switch_charge(args).0,
             "$__tranif" => {
                 if args.len() < 4 {
                     return Value::new(1);
@@ -6117,7 +6120,8 @@ impl Simulator {
                     .get(1)
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
-                let line = self.sv_read_line(fd, true);
+                let cap = args.first().and_then(|d| self.fgets_dest_capacity(d));
+                let line = self.sv_read_line_capped(fd, true, cap);
                 if !line.is_empty()
                     && let Some(dst) = args.first()
                 {

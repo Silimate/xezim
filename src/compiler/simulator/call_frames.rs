@@ -56,6 +56,8 @@ pub(super) struct MethodCallPlan {
     /// Keeps the method alive, and with it the address the plan is keyed by.
     pub(super) _method: Arc<crate::ast::decl::ClassMethod>,
     pub(super) type_gen: u64,
+    /// §8.7. An explicit super.new suppresses implicit base construction.
+    pub(super) calls_super_new: bool,
     pub(super) ports: Vec<PortPlan>,
     pub(super) ret: Option<RetPlan>,
     /// Every formal has `never_vif == true` (type tables): no formal can
@@ -458,4 +460,8 @@ pub(super) struct QueueLocalSave {
     /// only `self.widths` needs restoring on return.
     pub(super) width_only: bool,
     pub(super) assoc_table: Option<super::assoc_store::AssocTable>,
+    /// §7.4.5: for a struct member that is a queue or dynamic array of others,
+    /// its declared shape and its registered rows: name, bounds, is a queue.
+    pub(super) shape: Option<CollShape>,
+    pub(super) rows: Vec<(String, (i64, i64, u32), bool)>,
 }

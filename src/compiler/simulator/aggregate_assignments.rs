@@ -10051,12 +10051,9 @@ impl Simulator {
                     then_expr,
                     else_expr,
                 } => {
-                    // The sign of a member of a call's result is not known here
-                    // without running the call.
                     let unsigned = source.cast.is_some()
                         && [then_expr, else_expr].iter().any(|arm| {
-                            !matches!(Self::unparen(arm).kind, ExprKind::Call(_))
-                                && !Self::cond_expr_is_effect_free(arm, false)
+                            self.sign_needs_call(arm)
                                 || self.expression_signed_hint(arm) == Some(false)
                         });
                     source.selected = Some(unsigned || source.selected == Some(true));
@@ -10076,6 +10073,46 @@ impl Simulator {
                 }
                 _ => return (Cow::Borrowed(e), source),
             };
+        }
+    }
+
+    /// Whether `expression_signed_hint` could run a call to find the sign of
+    /// `e` (§11.8.1): an operand that gives `e` its sign is a member of a
+    /// call's result, or of an element whose index has a call.
+    fn sign_needs_call(&mut self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(e) | ExprKind::Unary { operand: e, .. } => self.sign_needs_call(e),
+            ExprKind::Binary { op, left, right } => {
+                let left_alone = matches!(
+                    op,
+                    BinaryOp::ShiftLeft
+                        | BinaryOp::ShiftRight
+                        | BinaryOp::ArithShiftLeft
+                        | BinaryOp::ArithShiftRight
+                        | BinaryOp::Power
+                );
+                self.sign_needs_call(left) || !left_alone && self.sign_needs_call(right)
+            }
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => self.sign_needs_call(then_expr) || self.sign_needs_call(else_expr),
+            // §6.24.1: a cast to a size keeps the sign of its operand.
+            ExprKind::SystemCall(cast) if cast.args.len() == 2 => {
+                let to_size = match cast.name.as_str() {
+                    "$__xz_size_cast" => true,
+                    "$__xz_named_cast" => self
+                        .named_cast_key(&cast.args[0])
+                        .is_some_and(|key| self.module.parameters.contains_key(&key)),
+                    _ => false,
+                };
+                to_size && self.sign_needs_call(&cast.args[1])
+            }
+            ExprKind::MemberAccess(_) | ExprKind::Ident(_) => {
+                !Self::cond_expr_is_effect_free(e, false)
+            }
+            _ => false,
         }
     }
 
@@ -10364,9 +10401,17 @@ impl Simulator {
         e: &Expression,
     ) -> bool {
         let width = self.row_elem_width(dt) * suffixes.len() as u32;
+        // An arm as wide as the row depends on the other arm only by the sign of
+        // its operands (§11.8.1).
+        let operator = matches!(
+            e.kind,
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. }
+        );
         let narrow = source.selected.filter(|_| {
-            !matches!(e.kind, ExprKind::Conditional { .. })
-                && self.lrm_self_width(e).is_some_and(|own| own < width)
+            !self.is_row_value(e)
+                && self
+                    .lrm_self_width(e)
+                    .is_some_and(|own| own < width || operator && own == width)
         });
         let mut bits = match narrow {
             // A select has the same bits in any context, and may be one of an array.
@@ -10374,10 +10419,23 @@ impl Simulator {
                 self.uncaptured(|me| me.eval_expr_typed(e, width, unsigned))
             }
             _ => {
+                let mut operand = e.clone();
+                // §7.10: a streaming operator reads 0 for an operand `q[$]`, but the
+                // element for an arm `q[$]` of a conditional.
+                if source.selected.is_some() && Self::indexed_from_end(e) && !self.is_row_value(e) {
+                    let one = Box::new(NumberLiteral::UnbasedUnsized('1'));
+                    let arm = Box::new(operand);
+                    let selected = ExprKind::Conditional {
+                        condition: Box::new(Expression::new(ExprKind::Number(one), e.span)),
+                        then_expr: arm.clone(),
+                        else_expr: arm,
+                    };
+                    operand = Expression::new(selected, e.span);
+                }
                 let stream = Box::new(StreamOpData {
                     left_to_right: false,
                     slice_size: None,
-                    exprs: vec![e.clone()],
+                    exprs: vec![operand],
                 });
                 let stream = Expression::new(ExprKind::StreamOp(stream), e.span);
                 self.uncaptured(|me| me.eval_expr(&stream))
@@ -10387,6 +10445,23 @@ impl Simulator {
             bits = bits.resize(width);
         }
         self.split_row_bits(base, suffixes, dt, source.cast, bits)
+    }
+
+    /// Whether `e` is an element of a queue, or a part of one, whose index has
+    /// a `$` (§7.10).
+    fn indexed_from_end(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(e) => Self::indexed_from_end(e),
+            ExprKind::MemberAccess(member) => Self::indexed_from_end(&member.expr),
+            ExprKind::Index { expr, index } => {
+                Self::expr_contains_dollar(index) || Self::indexed_from_end(expr)
+            }
+            ExprKind::Ident(h) => h
+                .path
+                .iter()
+                .any(|segment| segment.selects.iter().any(Self::expr_contains_dollar)),
+            _ => false,
+        }
     }
 
     /// The width of an element of type `dt`.

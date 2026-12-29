@@ -15,7 +15,9 @@
 //! that does not inline, a system function other than the pure ones below,
 //! an array of the packed memory arena, a signed literal that `===` or `!==`
 //! compares with a wider operand not known to be signed (the interpreter
-//! extends it by its sign, the compiler with zeros), or a name that does not
+//! extends it by its sign, the compiler with zeros), a fill literal that a
+//! cast, `$signed`, `$unsigned` or a replication gives its own width (the
+//! compiler can still fill the operand beside it), or a name that does not
 //! denote the same variable in the flat namespace as in the assertion's scope
 //! leaves the boolean to the interpreter (`[PROF] pure_refused` counts the booleans and
 //! their evaluations by reason). The copy of a boolean that a property with a
@@ -406,6 +408,9 @@ impl Simulator {
                     ))
                 }
                 "$signed" | "$unsigned" => {
+                    if call.args.iter().any(Self::sva_leaf_is_fill) {
+                        return Err("fill_literal");
+                    }
                     for a in call.args.iter_mut() {
                         self.sva_leaf_flat(a, reads)?;
                     }
@@ -413,6 +418,9 @@ impl Simulator {
                 }
                 // The width or type of a cast is read by name.
                 "$__xz_size_cast" | "$__xz_named_cast" | "$__xz_type_cast" => {
+                    if call.args.iter().skip(1).any(Self::sva_leaf_is_fill) {
+                        return Err("fill_literal");
+                    }
                     for a in call.args.iter_mut().skip(1) {
                         self.sva_leaf_flat(a, reads)?;
                     }
@@ -507,6 +515,11 @@ impl Simulator {
                 None
             }
             ExprKind::Replication(r) => {
+                if let [x] = r.exprs.as_slice()
+                    && Self::sva_leaf_is_fill(x)
+                {
+                    return Err("fill_literal");
+                }
                 self.sva_leaf_flat(&mut r.count, reads)?;
                 for x in r.exprs.iter_mut() {
                     self.sva_leaf_flat(x, reads)?;
@@ -572,6 +585,51 @@ impl Simulator {
             }
         }
         false
+    }
+
+    /// Whether the value of `e` can be a fill (§5.7.1), which takes the width
+    /// of the operand beside it: an unbased unsized literal, under any
+    /// parentheses, `+`, `-` and `~`, or an arithmetic or bitwise operator or
+    /// a `?:` of two such operands, or a shift of one. A cast, a sign
+    /// conversion and a replication give their operand its own width
+    /// (§6.24.1, §11.4.12, §11.6.1): the interpreter ends the fill there, and
+    /// a compiled program can keep it (`bit'('1)`, `{1{'1}}`).
+    fn sva_leaf_is_fill(e: &Expression) -> bool {
+        use BinaryOp as B;
+        match &e.kind {
+            ExprKind::Number(n) => matches!(**n, NumberLiteral::UnbasedUnsized(_)),
+            ExprKind::Paren(x)
+            | ExprKind::Unary {
+                op: UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot,
+                operand: x,
+            }
+            | ExprKind::Binary {
+                op: B::ShiftLeft | B::ShiftRight | B::ArithShiftLeft | B::ArithShiftRight,
+                left: x,
+                ..
+            } => Self::sva_leaf_is_fill(x),
+            ExprKind::Binary {
+                op:
+                    B::Add
+                    | B::Sub
+                    | B::Mul
+                    | B::Div
+                    | B::Mod
+                    | B::Power
+                    | B::BitAnd
+                    | B::BitOr
+                    | B::BitXor
+                    | B::BitXnor,
+                left: x,
+                right: y,
+            }
+            | ExprKind::Conditional {
+                then_expr: x,
+                else_expr: y,
+                ..
+            } => Self::sva_leaf_is_fill(x) && Self::sva_leaf_is_fill(y),
+            _ => false,
+        }
     }
 
     /// The name a one-argument `SVA_SIG_MARKER` reads. Err: the marker

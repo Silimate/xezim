@@ -247,7 +247,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   or an array of the packed memory arena, or compares by `===` or `!==` a
   signed literal whose top bit is not 0 with a wider operand not known to be
   signed, which the interpreter extends by its sign and the compiler with
-  zeros (`refused` counts it under `signed_literal`); so does the copy a
+  zeros (`refused` counts it under `signed_literal`), or gives a fill literal
+  its own width by a cast, `$signed`, `$unsigned` or a replication
+  (`bit'('1)`, `{1{'1}}`, §5.7.1; `fill_literal`); so does the copy a
   property with a future sampled-value function makes at each tick. Its
   first four evaluations also run the interpreter; a disagreement leaves the
   boolean there, prints `[PURE-DIVERGE]` and counts in `audit_off`.

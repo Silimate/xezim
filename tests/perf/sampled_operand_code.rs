@@ -520,21 +520,63 @@ module top;
 endmodule
 ";
 
-/// A `$past` gate that changes from one use to the next gives the counts of
-/// the run that compiles nothing, in every mode. No operand or gate is
-/// compiled more than once: the nine `$past` have at most nine operands and
-/// nine gates, fewer while two uses share a history. What is left to the
-/// interpreter is left because a gate changed (`gate_changed`); if each use
-/// had a history of its own, nothing would be.
-#[test]
-fn a_gate_that_changes_between_uses_is_the_interpreters() {
-    let dir = design_dir("shared_gates", SHARED_GATES);
+/// Two more ways in which the uses of a named property meet in one history.
+/// The operand of `nested` is itself a `$past` with a gate. It is read at the
+/// ticks where the outer gate is off, which sets the inner gate, but not at
+/// those where `en` is 0: the interpreter doesn't get to it then. In `signs`
+/// the history holds the signed samples of `s` for both uses, so 2 and 3
+/// index as -2 and -1 (§6.24.1) in `a3` too, whose own operand is unsigned.
+/// Both operands of `signs` are 0 at the first eight ticks, past those the
+/// audit checks.
+const SHARED_HISTORIES: &str = "`timescale 1ps/1ps
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic signed [7:0] s = 0;
+  logic [7:0] u = 0;
+  logic [7:0] a = 0;
+  logic e1 = 0, e2 = 0, g = 0;
+  logic [7:0] m [4] = '{10, 20, 30, 40};
+  int pc [4], fc [4];
+  always @(negedge clk) begin
+    a <= a + 1;
+    e1 <= a[0];
+    e2 <= a[1];
+    g <= a[2];
+    if (a > 7) begin
+      s <= a;
+      u <= a;
+    end
+  end
+  property nested(en, gg); @(posedge clk) !(en && $past($past(a, 1, gg), 1, e1) + 8'd4 > a); endproperty
+  property signs(x); @(posedge clk) m[2'($past(x))] < 100; endproperty
+  a0: assert property (nested(1'b1, g)) pc[0]++; else fc[0]++;
+  a1: assert property (nested(e2, a[3])) pc[1]++; else fc[1]++;
+  a2: assert property (signs(s)) pc[2]++; else fc[2]++;
+  a3: assert property (signs(u)) pc[3]++; else fc[3]++;
+  initial #1998 begin
+    for (int i = 0; i < 4; i++) $display(\"T %0d pass %0d fail %0d\", i, pc[i], fc[i]);
+    $finish;
+  end
+endmodule
+";
+
+/// Runs `design`, whose uses of named properties share histories, in every
+/// mode: it gives the counts of the run that compiles nothing, one line for
+/// each of its `rows` assertions. No operand or gate is compiled more than
+/// once, so there are at most `most` of them, each written `$past` having its
+/// own; there are fewer while two uses share a history. A boolean stays with
+/// the interpreter only for what the uses share (`gate_changed`,
+/// `other_operand`; none would if each use had a history of its own) and at a
+/// tick where an index is out of its range (`index_value`).
+fn assert_shared_as_interpreted(tag: &str, design: &str, rows: usize, most: u64) {
+    let dir = design_dir(tag, design);
     for env in MODES {
         let mut off = env.to_vec();
         off.push(("XEZIM_PURE_EXPRS", "0"));
         let off = run_in(&dir, &off, &[]);
         let want = t_lines(&off);
-        assert_eq!(want.len(), 9, "{env:?}:\n{off}");
+        assert_eq!(want.len(), rows, "{env:?}:\n{off}");
         assert!(want.iter().any(|l| !l.contains(" pass 0 ")), "{off}");
         assert!(want.iter().any(|l| !l.ends_with(" fail 0")), "{off}");
         for verify in [false, true] {
@@ -546,18 +588,34 @@ fn a_gate_that_changes_between_uses_is_the_interpreters() {
             assert_eq!(t_lines(&text), want, "{env:?}:\n{text}");
             assert_no_divergence(&text, &format!("{env:?}"));
             let compiled = counter(&text, "compiled=");
-            assert!((1..=18).contains(&compiled), "{env:?}:\n{text}");
+            assert!((1..=most).contains(&compiled), "{env:?}:\n{text}");
             for kind in ["sampled_operand", "sva_leaf"] {
                 assert!(
                     counter_of(&text, kind, "evals_compiled=") > 0,
                     "{env:?}:\n{text}"
                 );
-                for (why, n, _) in refused_of(&text, kind) {
-                    assert_eq!((why.as_str(), n), ("gate_changed", 0), "{env:?}:\n{text}");
+                for (why, ..) in refused_of(&text, kind) {
+                    assert!(
+                        ["gate_changed", "other_operand", "index_value"].contains(&why.as_str()),
+                        "{env:?}:\n{text}"
+                    );
                 }
             }
             assert_evals_add_up(&text, &format!("{env:?}"));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `$past` gate that changes from one use to the next.
+#[test]
+fn a_gate_that_changes_between_uses_is_the_interpreters() {
+    assert_shared_as_interpreted("shared_gates", SHARED_GATES, 9, 18);
+}
+
+/// The gate of a `$past` in another's operand, and a history with samples of
+/// another sign than the operand's.
+#[test]
+fn a_history_of_another_use_is_read_as_the_interpreter_reads_it() {
+    assert_shared_as_interpreted("shared_histories", SHARED_HISTORIES, 4, 10);
 }

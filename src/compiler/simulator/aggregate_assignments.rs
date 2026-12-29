@@ -9598,14 +9598,7 @@ impl Simulator {
             self.touch_queue(&store);
             return true;
         };
-        // §6.16: a string has the length of its text, not the width that is
-        // reserved for an element of a module's queue.
-        let strings = (self.module.var_decl_types.get(&store)).is_some_and(|dt| {
-            super::elaborate::is_type_string_resolved(
-                &self.leaf_elem_type(dt),
-                &self.module.typedef_types,
-            )
-        });
+        let dt = self.row_elem_type(&store);
         for (k, suffix) in suffixes.iter().enumerate() {
             let from = Self::name_with_index(&source, k as i64);
             let cell = format!("{row}{suffix}");
@@ -9617,14 +9610,26 @@ impl Simulator {
             let value = self
                 .get_signal_value_by_name(&from)
                 .unwrap_or_else(|| Value::zero(32));
-            if strings {
-                self.set_signal_value_by_name(&cell, value);
-            } else {
-                self.write_pattern_leaf(&cell, value);
+            match &dt {
+                Some(dt) => self.write_row_leaf(&cell, dt, value),
+                None => self.write_pattern_leaf(&cell, value),
             }
         }
         self.touch_queue(&store);
         true
+    }
+
+    /// [`Self::write_pattern_leaf`] for an element of type `dt` of a row. §6.16:
+    /// a string has the length of its text, not the width that is reserved for
+    /// an element of a module's queue.
+    fn write_row_leaf(&mut self, cell: &str, dt: &DataType, value: Value) {
+        if self.pattern_nba_leaves.is_none()
+            && super::elaborate::is_type_string_resolved(dt, &self.module.typedef_types)
+        {
+            self.set_signal_value_by_name(cell, value);
+        } else {
+            self.write_pattern_leaf(cell, value);
+        }
     }
 
     /// Whether `call` pops a row of a queue for which `pop_row_operand` finds no
@@ -9655,9 +9660,9 @@ impl Simulator {
                 Some(su) => self.unpacked_struct_leaf_defaults(&cell, su, 0, &mut leaves),
                 None => leaves.push((cell, self.formal_type_default(dt, width), dt.clone())),
             }
-            for (leaf, value, _) in leaves {
+            for (leaf, value, dt) in leaves {
                 if !missing || self.get_signal_value_by_name(&leaf).is_none() {
-                    self.write_pattern_leaf(&leaf, value);
+                    self.write_row_leaf(&leaf, &dt, value);
                 }
             }
             // §7.8.7: the leaves of a struct do not make the row an entry of an
@@ -10165,7 +10170,7 @@ impl Simulator {
             let value = (then_value.zip(else_value))
                 .filter(|(a, b)| a.is_equal(b).is_true())
                 .map_or_else(|| default.clone(), |(a, _)| a);
-            self.write_pattern_leaf(&cell, value);
+            self.write_row_leaf(&cell, dt, value);
         }
     }
 
@@ -10316,7 +10321,7 @@ impl Simulator {
                     .collect();
                 for (suffix, value) in suffixes.iter().zip(values) {
                     let value = self.cast_element(cast.map(|two_state| (dt, two_state)), value);
-                    self.write_pattern_leaf(&format!("{base}{suffix}"), value);
+                    self.write_row_leaf(&format!("{base}{suffix}"), dt, value);
                 }
                 true
             }

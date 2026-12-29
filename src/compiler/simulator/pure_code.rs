@@ -45,14 +45,15 @@
 //! whose `$past` has another gate than its watch holds now: the uses of a
 //! named property in one scope share a watch, and each evaluation of the call
 //! gives it that use's gate. The watch's gate stays with the interpreter from
-//! its first change on. The copy of a boolean that a property with a
-//! future sampled-value function makes for one tick (`sva_fold_edge`) is
-//! evaluated once, so it is not compiled; its evaluations count under
-//! `folded`. The first `COND_AUDIT_EVALS` runs of a program also run the
-//! interpreter. A disagreement leaves that boolean to the interpreter for
-//! good, prints `[PURE-DIVERGE]` and counts in `audit_off` of
-//! `[PROF] pure_exprs`, so a wrong program shows although the run goes on
-//! with the interpreter's value.
+//! its first change on. A `$past` whose watch samples another use's operand
+//! stays there altogether (`other_operand`). The copy of a boolean that a
+//! property with a future sampled-value function makes for one tick
+//! (`sva_fold_edge`) is evaluated once, so it is not compiled; its
+//! evaluations count under `folded`. The first `COND_AUDIT_EVALS` runs of a
+//! program also run the interpreter. A disagreement leaves that boolean to
+//! the interpreter for good, prints `[PURE-DIVERGE]` and counts in
+//! `audit_off` of `[PROF] pure_exprs`, so a wrong program shows although the
+//! run goes on with the interpreter's value.
 //! `XEZIM_PURE_VERIFY=1` checks every evaluation; `XEZIM_PURE_EXPRS=0`
 //! compiles none of them; `XEZIM_PURE_SITES=1` names each refused boolean
 //! and why.
@@ -153,6 +154,10 @@ pub(super) struct SampledInput {
     width: u32,
     /// Whether `$past` is signed (its operand's sign, §16.9.3).
     signed: bool,
+    /// The `$past` calls in the call, itself included: each one's watch and
+    /// gate. Reading the value evaluates those in the operand at a tick where
+    /// the watch has no sample (`sampled_cur_and_past`).
+    gates: Vec<(usize, Option<Expression>)>,
     /// The call, for the interpreter to evaluate when the boolean is
     /// evaluated for another assertion than the one it was compiled for.
     call: Expression,
@@ -166,14 +171,6 @@ impl SampledInput {
             (self.width, self.signed)
         } else {
             (1, false)
-        }
-    }
-
-    /// `$past`'s gate, if it has one.
-    fn gate(&self) -> Option<&Expression> {
-        match &self.call.kind {
-            ExprKind::SystemCall(c) => Simulator::past_gate(&c.args),
-            _ => None,
         }
     }
 }
@@ -429,12 +426,50 @@ impl Simulator {
         }
     }
 
+    /// Whether watch `widx` keeps the history of `operand`. The uses of a
+    /// named property in one scope share a watch, which samples the first
+    /// one's operand; its samples have that operand's width and sign, and the
+    /// interpreter goes by those.
+    fn watch_has_operand(&self, widx: usize, operand: &Expression) -> bool {
+        let cells = self.whole_array_cells(operand);
+        let operand = cells.as_ref().map_or(operand, |(e, _)| e);
+        let kept = &self.sampled_watches[widx].expr;
+        // The first comparison takes one operand for another of the same
+        // text; the second knows every kind of expression.
+        let bytes = |e: &Expression| {
+            bincode::serde::encode_to_vec(e, xezim_core::xez_bincode_config()).ok()
+        };
+        Self::exprs_structurally_eq(kept, operand)
+            || bytes(kept).is_some_and(|k| Some(k) == bytes(operand))
+    }
+
+    /// The `$past` calls in the sampled-value call `call`, itself included,
+    /// as `SampledInput::gates` keeps them.
+    fn past_gates(&mut self, call: &Expression) -> Vec<(usize, Option<Expression>)> {
+        let mut calls = Vec::new();
+        Self::walk_operands(call, &mut |e| {
+            if let ExprKind::SystemCall(c) = &e.kind
+                && c.name == "$past"
+            {
+                calls.push((e.clone(), c.args.clone()));
+            }
+        });
+        calls
+            .iter()
+            .filter_map(|(e, args)| {
+                let (widx, _) = self.sampled_watch_index(e, args, 1)?;
+                Some((widx, Self::past_gate(args).cloned()))
+            })
+            .collect()
+    }
+
     /// Replace each sampled-value function in the boolean `e` by the name
     /// of an input (`SAMPLED_INPUT`), in `$signed` or `$unsigned` for
     /// `$past` as its operand's sign gives, and add it to `out`. Its watch
     /// is looked up as the interpreter looks it up at each evaluation. Err:
-    /// a `$past` of a fill literal or whose number of ticks is not a number,
-    /// or a function with no clock to sample on.
+    /// a `$past` of a fill literal, whose number of ticks is not a number or
+    /// whose history is another operand's, or a function with no clock to
+    /// sample on.
     fn sva_sampled_inputs(
         &mut self,
         e: &mut Expression,
@@ -468,6 +503,10 @@ impl Simulator {
             let (widx, operand) = self
                 .sampled_watch_index(&call, &args, n)
                 .ok_or("sampled_value")?;
+            if name == "$past" && !self.watch_has_operand(widx, &args[0]) {
+                return Err("other_operand");
+            }
+            let gates = self.past_gates(&call);
             let width = args
                 .first()
                 .map(|a| self.infer_width(a))
@@ -492,6 +531,7 @@ impl Simulator {
                 n,
                 width,
                 signed,
+                gates,
                 call,
             });
             *e = input;
@@ -561,18 +601,17 @@ impl Simulator {
     /// The value of `prog` now, or why the interpreter has to evaluate the
     /// expression (an index in `PureStats::reasons`): a select's index has x
     /// or z bits or is out of the range (`SelectCheck`), or the watch of a
-    /// `$past` has the gate of another use of the property it is written in.
+    /// `$past`, one inside another's operand included, has the gate of
+    /// another use of the property it is written in.
     /// The interpreter then gives the watch this `$past`'s gate, but only if
     /// it gets to the call (`a && $past(b, 1, g)`). The first such select
     /// ends the look, so an index's own program meets no select out of its
     /// range.
     fn run_in_range(&mut self, prog: &PureProg) -> Result<Value, u8> {
-        let own_gates = prog.inputs.iter().all(|i| {
-            i.name != "$past"
-                || Self::same_past_gate(self.sampled_watches[i.widx].gate.as_ref(), i.gate())
-        });
-        if !own_gates {
-            return Err(GATE_CHANGED);
+        for (w, gate) in prog.inputs.iter().flat_map(|i| &i.gates) {
+            if !Self::same_past_gate(self.sampled_watches[*w].gate.as_ref(), gate.as_ref()) {
+                return Err(GATE_CHANGED);
+            }
         }
         let inputs: Vec<Value> = prog
             .inputs

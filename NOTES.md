@@ -275,17 +275,19 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   zeros (`refused` counts it under `signed_literal`), or gives a fill literal
   its own width by a cast, `$signed`, `$unsigned`, a replication, a place in a
   select's index or `$past` (`bit'('1)`, `{1{'1}}`, `a['1]`, `$past('1)`,
-  §5.7.1; `fill_literal`), or has a select with a constant index out of the
-  range (`index_range`), an index wider than 32 bits (`index_width`), a
-  variable whose declared range is not known (`select_range`), or a declared
-  width or sign the compiler does not find (`select_width`, `select_sign`); so
-  does the copy a property with a future sampled-value function makes at each
-  tick. At a tick where the index of a select has x or z bits or is out of the
-  range (§11.5.1), the interpreter evaluates the boolean (`index_value`), and
-  at one where a `$past` has another gate than its history does, because
-  another use of the named property set it (`gate_changed`, §16.9.3). The
-  first four runs of a program also run the interpreter; a disagreement leaves
-  the boolean there, prints `[PURE-DIVERGE]` and counts in `audit_off`.
+  §5.7.1; `fill_literal`), or has a `$past` whose history is that of another
+  use of the same named property with another operand (`other_operand`), or has
+  a select with a constant index out of the range (`index_range`), an index
+  wider than 32 bits (`index_width`), a variable whose declared range is not
+  known (`select_range`), or a declared width or sign the compiler does not
+  find (`select_width`, `select_sign`); so does the copy a property with a
+  future sampled-value function makes at each tick. At a tick where the index
+  of a select has x or z bits or is out of the range (§11.5.1), the interpreter
+  evaluates the boolean (`index_value`), and at one where a `$past` has another
+  gate than its history does, because another use of the named property set it
+  (`gate_changed`, §16.9.3). The first four runs of a program also run the
+  interpreter; a disagreement leaves the boolean there, prints `[PURE-DIVERGE]`
+  and counts in `audit_off`.
   `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…
   refused=… evals_compiled=… evals_interpreted=… audit_off=…` and the
   booleans and evaluations left to the interpreter by reason;

@@ -56,6 +56,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   element further or was lost (§7.10.1). (Silimate/xezim#665)
 * The indexes of an `output` actual or a `$sscanf` target are evaluated once.
   `f(q[g()][2])` called `g` three times (§11.4.1). (Silimate/xezim#665)
+* A class method that returns a fixed-size array can assign it to its own name
+  (`foreach (x[i]) twice[i] = 2 * x[i];`), element by element or whole
+  (§13.4.1). The caller got zeros, or kept its old values. An array of two or
+  more dimensions is returned too, also by `return x;`. (Silimate/xezim#665)
 * An array element can be written with an index that is itself a part-select
   (`mem[addr[5:0]] = data`, `h.a[k[0 +: 4]] = v`) while a class object or a
   static class variable exists. The run ended with a stack overflow (§7.4.5,

@@ -1694,7 +1694,8 @@ impl Simulator {
                         || class.is_some()
                         || Self::dt_is_class_handle(rt, &self.module),
                     class,
-                    collection: self.fn_returns_collection(rt),
+                    collection: self.fn_returns_collection(rt)
+                        || self.typedef_fixed_nd_dims(rt).is_some(),
                 })
             }
             _ => None,
@@ -3787,7 +3788,10 @@ impl Simulator {
                     {
                         r.collection
                     }
-                    (ClassMethodKind::Function(f), _) => self.fn_returns_collection(&f.return_type),
+                    (ClassMethodKind::Function(f), _) => {
+                        self.fn_returns_collection(&f.return_type)
+                            || self.typedef_fixed_nd_dims(&f.return_type).is_some()
+                    }
                     _ => false,
                 };
                 self.fn_ret_collection_stack.push(method_ret_collection);
@@ -3828,15 +3832,15 @@ impl Simulator {
                     _ => ReturnPatternType::NotPacked,
                 };
                 self.fn_ret_frames.push(frame);
-                // §13.4.1: a method returning a queue, dynamic or associative
-                // array has a return VARIABLE of that type, which the body may
-                // fill in place (`build[k] = v`); declare it as a collection
-                // local, as for a free function.
+                // §13.4.1: a method returning a queue, dynamic, associative or
+                // fixed-size array has a return VARIABLE of that type, which
+                // the body may fill in place (`build[k] = v`); declare it as a
+                // collection local, as for a free function.
                 let method_ret_coll: Option<crate::ast::decl::FunctionDeclaration> =
                     match &method.kind {
                         ClassMethodKind::Function(f)
                             if fn_ret_name.is_some()
-                                && self.fn_ret_coll_dims(&f.return_type).is_some() =>
+                                && self.method_ret_coll_dims(&f.return_type).is_some() =>
                         {
                             Some(f.clone())
                         }
@@ -4104,8 +4108,10 @@ impl Simulator {
                     _ => None,
                 }
                 .or(ret_bound_su);
+                // An array of structs is not one struct: it is handed over
+                // below.
                 if let (Some(rn), Some(su)) = (fn_ret_name, unpacked_ret_su.as_ref()) {
-                    if self.return_value.is_none() {
+                    if self.return_value.is_none() && method_ret_coll.is_none() {
                         if let Some(v) = self.pack_unpacked_struct(rn, &su.clone()) {
                             self.return_value = Some(v);
                         }
@@ -4133,6 +4139,8 @@ impl Simulator {
                             self.copy_whole_queue(RET_SNAP, &n);
                             self.pending_ret_collection = Some(RET_SNAP.to_string());
                         }
+                        self.return_value = Some(Value::zero(32));
+                    } else if self.snapshot_ret_fixed(&n) {
                         self.return_value = Some(Value::zero(32));
                     }
                 }

@@ -1609,6 +1609,16 @@ impl Simulator {
         .then_some(dims)
     }
 
+    /// [`Self::fn_ret_coll_dims`] for the return type of a class method, which
+    /// can also be a fixed array of two or more dimensions.
+    pub(super) fn method_ret_coll_dims(
+        &self,
+        dt: &DataType,
+    ) -> Option<Vec<crate::ast::types::UnpackedDimension>> {
+        self.fn_ret_coll_dims(dt)
+            .or_else(|| self.typedef_fixed_nd_dims(dt))
+    }
+
     /// §7.4.5, §6.18: the dimensions of a type that names a fixed unpacked
     /// array of two or more dimensions (`typedef int arr_t [2][3];`).
     pub(super) fn typedef_fixed_nd_dims(
@@ -1778,7 +1788,7 @@ impl Simulator {
             if let Some(m) = cd.methods.get(name) {
                 return Some(match &m.kind {
                     Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => {
-                        self.fn_ret_coll_dims(&f.return_type)
+                        self.method_ret_coll_dims(&f.return_type)
                     }
                     Kind::Task(_) => None,
                 });

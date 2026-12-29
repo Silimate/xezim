@@ -3583,7 +3583,7 @@ impl Simulator {
                 Insn::ClassParameter(dest, name) => {
                     use super::bytecode::ParameterRead;
                     self.vm_regs[*dest as usize] = match name.as_ref() {
-                        ParameterRead::Scalar(n) => self.scoped_param_value(n),
+                        ParameterRead::Scalar(n) => self.running_param_value(n),
                         ParameterRead::Field(m) => {
                             self.class_param_struct_member(&m.expr, &m.member)
                         }

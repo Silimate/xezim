@@ -3055,6 +3055,22 @@ impl Simulator {
         hit.then_some(out)
     }
 
+    /// §8.13, §8.25: the value of the class parameter `name` in the running method, as the
+    /// interpreter reads it: the one that the object was built with, which an argument of
+    /// `extends` can have from a function. Without an object, that of the specialization.
+    pub(super) fn running_param_value(&mut self, name: &str) -> Option<Value> {
+        if let Some(Some(handle)) = self.this_stack.last() {
+            let shadowed = self.shadowed_prop_key(name, false);
+            let key = shadowed.as_deref().unwrap_or(name);
+            let object = self.heap.get(*handle).and_then(Option::as_ref);
+            if let Some(v) = object.and_then(|o| o.read_prop(key)) {
+                return Some(v.clone());
+            }
+        }
+        self.scoped_param_value(name)
+            .or_else(|| self.resolve_value_param_from_spec(name))
+    }
+
     /// The parameter value in the executing lexical scope: a class parameter
     /// first, otherwise the module constant resolved through its instance.
     pub(super) fn scoped_param_value(&self, name: &str) -> Option<Value> {

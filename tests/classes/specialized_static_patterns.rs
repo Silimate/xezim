@@ -1751,3 +1751,20 @@ endmodule
         &["34 22 712", "own '{8, 9} '{4} 2", "outside '{1, 2, 3} 0 0"],
     );
 }
+
+/// §21.2.1.7: `%p` prints elements bound to a type parameter as their type has
+/// them: an unsigned integer in decimal, a vector of any other form in hex.
+#[test]
+fn printed_elements_of_a_bound_type() {
+    check(
+        r#"class C #(type T = int); static T q [$]; endclass
+module top;
+  initial begin
+    C#(int unsigned)::q = '{200, 1}; C#(bit [0:7])::q = '{200, 1}; C#(logic [7:0])::q = '{200, 1};
+    $display("T|%p %p %p", C#(int unsigned)::q, C#(bit [0:7])::q, C#(logic [7:0])::q);
+  end
+endmodule
+"#,
+        &["'{200, 1} '{'hc8, 'h1} '{'hc8, 'h1}"],
+    );
+}

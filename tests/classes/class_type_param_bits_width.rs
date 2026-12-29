@@ -4434,3 +4434,85 @@ fn class_type_param_bits_base_levels() {
     assert_eq!(compiled_t_lines(src), expected);
     assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
 }
+
+/// §8.14, §8.25: a class `N` over another `N` has the properties twice in one
+/// object. Each has the parameters of its own level, in the initial value, in a
+/// `new` of a handle and in the constructor's body, and a handle reads and writes
+/// the one of its own type. The values agree with Verilator 5.046.
+#[test]
+fn class_type_param_bits_level_values() {
+    let expected = [
+        "T|0: 6 6 60 s6|6 6 60 s6|6 6 606",
+        "T|1: 5 5 50 s5|5 5",
+        "T|2: 7 7 70 s7|7 7 70 s7|7",
+        "T|3: 6 6 60 s6|6",
+        "T|4: 5 50 5|6 6|506",
+        "T|5: 6 6 60 s6|6 6|5 50 5 5 50 s5|6",
+        "T|6: 6 6|6 606 6|6 5 6 5",
+        "T|7: 13 5",
+        "T|8: 5 5 6|5|5 5 6",
+        "T|9: 5 6 7",
+        "T|0: 6 6 60 s6|6 6 60 s6|6 6 606",
+        "T|1: 5 5 50 s5|5 5",
+        "T|2: 7 7 70 s7|7 7 70 s7|7",
+        "T|3: 6 6 60 s6|6",
+        "T|4: 5 50 5|6 6|506",
+        "T|5: 6 6 60 s6|6 6|5 50 5 5 50 s5|6",
+        "T|6: 6 6|6 606 6|6 5 6 5",
+        "T|7: 13 5",
+        "T|8: 5 5 6|5|5 5 6",
+        "T|9: 5 6 7",
+    ];
+    let src = include_str!("class_type_param_bits_level_values.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}
+
+/// §5.7.2, §5.9, §8.25: an argument for the base stays the same string when a
+/// parameter's name or a comma is in it. A real default with a sign reaches the
+/// base behind a string parameter, and a whole real stays a real. The values agree
+/// with Verilator 5.046, but it takes `W #(2, 3.0)` and `W #(2.0, 3)` as two.
+#[test]
+fn class_type_param_bits_literal_arguments() {
+    let expected = [
+        "T|0: K N K N 2.00 1.00 4",
+        "T|1: K N K N 2.00 1.00 7",
+        "T|2: (N, K) K (N, K) K 5.00 2.50 4",
+        "T|3: (N, K) K (N, K) K 5.00 2.50 9",
+        "T|4: N, K) N, K) 1.50 0.75 4",
+        "T|5: N, K) N, K) 1.50 0.75 6",
+        "T|6: p p -1.00 -0.50 7",
+        "T|7: z z -7.00 -3.50 8",
+        "T|8: w w -1.00 -0.50 7",
+        "T|9: p p -4.00 -2.00 1",
+        "T|10: p p -0.50 -0.25 4",
+        "T|11: p p -3.00 -1.50 1",
+        "T|12: 1.50 2.50 -2.50 1.50 2.50",
+        "T|13: m m -6.00 -3.00 1",
+        "T|14: m m -1.00 -0.50 1",
+        "T|15: 4",
+        "T|0: K N K N 2.00 1.00 4",
+        "T|1: K N K N 2.00 1.00 7",
+        "T|2: (N, K) K (N, K) K 5.00 2.50 4",
+        "T|3: (N, K) K (N, K) K 5.00 2.50 9",
+        "T|4: N, K) N, K) 1.50 0.75 4",
+        "T|5: N, K) N, K) 1.50 0.75 6",
+        "T|6: p p -1.00 -0.50 7",
+        "T|7: z z -7.00 -3.50 8",
+        "T|8: w w -1.00 -0.50 7",
+        "T|9: p p -4.00 -2.00 1",
+        "T|10: p p -0.50 -0.25 4",
+        "T|11: p p -3.00 -1.50 1",
+        "T|12: 1.50 2.50 -2.50 1.50 2.50",
+        "T|13: m m -6.00 -3.00 1",
+        "T|14: m m -1.00 -0.50 1",
+        "T|15: 164",
+    ];
+    let src = include_str!("class_type_param_bits_literal_arguments.sv");
+    assert_eq!(t_lines(src), expected);
+    assert_eq!(interpreted_t_lines(src), expected);
+    assert_eq!(compiled_t_lines(src), expected);
+    assert_eq!(t_lines_with("XEZIM_TWO_STATE", src), expected);
+}

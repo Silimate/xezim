@@ -2106,10 +2106,11 @@ class D;
   function void own(bit c); oq.push_back(log_t'(c ? {w[15:8], n} : 16'h0)); C::cm[7] = log_t'(c ? r4[1:2] : a); endfunction
 endclass
 module top;
-  row_t q [$], m [int], d [], x; log_t l [int], y, lq [$]; bit c; logic u = 1'bx; logic [7:0] h, s [$]; int calls; C o; D e; G #(logic [15:0]) gv; str_t ta, tb, tq [$], td [];
+  row_t q [$], m [int], d [], x; log_t l [int], y, lq [$]; bit c; logic u = 1'bx; logic [7:0] h, s [$]; int calls; C o; D e; G #(logic [15:0]) gv; logic [15:0] wq [$]; str_t ta, tb, tq [$], td [];
   function automatic D get(); calls++; return e; endfunction
   function automatic G #(logic [15:0]) getv(); return gv; endfunction
   function automatic logic cond(logic v); calls++; return v; endfunction
+  function automatic logic signed [15:0] fs(int k); calls++; return 16'(k); endfunction
   function automatic void g(bit c, logic [7:0] h); row_t r [$]; r.push_back(row_t'(c ? h : 16'h0)); m[5] = row_t'(c ? 16'h0 : h); $display("T|function %h%h %h%h", r[0][0], r[0][1], m[5][0], m[5][1]); endfunction
   initial begin
     x = '{8'h55, 8'h66}; y = '{8'h77, 8'h88}; q.push_back(x); d = new[1]; C::cq.push_back(y); lq.push_back(y); lq.push_back('{8'h21, 8'h22}); lq.push_back('{8'h31, 8'h32}); o = new; o.b = 8'h83; c = 1; h = 8'hf1; s.push_back(8'he2);
@@ -2136,6 +2137,11 @@ module top;
     l[0] = log_t'({e.w}); lq[0] = log_t'({4'h1, 12'h234}); lq.push_back(log_t'({e.w})); $display("T|concatenations %h%h %h%h %h%h", l[0][0], l[0][1], lq[0][0], lq[0][1], lq[$][0], lq[$][1]);
     l[0] = log_t'(c ? {4'h1, 12'h235} : 16'h0); lq[0] = log_t'(!c ? 16'h0 : {e.w}); lq.push_back(log_t'(cond(1) ? {4'h1, 12'h236} : 16'h0)); $display("T|concatenations %h%h %h%h %h%h", l[0][0], l[0][1], lq[0][0], lq[0][1], lq[$][0], lq[$][1]);
     l[0] = log_t'({h, 8'h34}); l[1] = log_t'(c ? {h, 8'h35} : 16'h0); lq.push_back(log_t'({h, 8'h36})); $display("T|elements %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1]);
+    l[0] = log_t'(c ? o.b + 16'sh0 : 16'h0); l[1] = log_t'(!c ? 16'h0 : o.b + 16'sh0); lq.push_back(log_t'(c ? o.b + 16'sh0 : 16'sh0)); $display("T|full width %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1]);
+    l[0] = log_t'(c ? (u ? 8'h12 : 8'h13) : 16'h0); l[1] = log_t'(!c ? 16'sh0 : (u ? o.b : o.b)); lq.push_back(log_t'(!c ? 16'h0 : (u ? h : 8'hf0))); $display("T|x in an arm %h%b %h%h %h%b", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1]);
+    calls = 0; l[0] = log_t'(c ? o.b : fs(3) + 16'sd1); l[1] = log_t'(!c ? -fs(3) : o.b); lq.push_back(log_t'(c ? o.b : 16'(fs(3)))); $display("T|calls in an arm %h%h %h%h %h%h %0d", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1], calls);
+    l[0] = log_t'(c ? 8'(fs(-3)) - 8'sd1 : 16'sh0); lq.push_back(log_t'(!c ? 16'sh0 : 8'(fs(-3)) - 8'sd1)); $display("T|calls in an arm %h%h %h%h %0d", l[0][0], l[0][1], lq[$][0], lq[$][1], calls);
+    wq = '{16'h1232, 16'h1233, 16'h1234}; l[0] = log_t'(c ? wq[$] : 16'h0); l[1] = log_t'(!c ? 16'h0 : wq[$-1]); lq.push_back(log_t'(c ? (wq[$]) : 16'h0)); $display("T|last element %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1]);
     $finish;
   end
 endmodule
@@ -2164,6 +2170,11 @@ endmodule
             "concatenations 1234 1234 1234",
             "concatenations 1235 1234 1236",
             "elements f134 f135 f136",
+            "full width 0083 0083 ff83",
+            "x in an arm 000001001x ff83 001111000x",
+            "calls in an arm ff83 ff83 ff83 0",
+            "calls in an arm fffc fffc 2",
+            "last element 1234 1233 1234",
         ],
     );
 }

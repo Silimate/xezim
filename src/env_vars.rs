@@ -272,6 +272,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Print per-phase compilation timing breakdown",
     ),
     (
+        "XEZIM_COND_GATE",
+        "Scheduling: 0 re-checks a wait on a clocking input or on a task's own queue at every scheduling pass, as before; 2 evaluates it wherever it is skipped and stops if it is true (default 1)",
+    ),
+    (
         "XEZIM_CONE",
         "Debug: dump the fan-in cone of a named signal",
     ),
@@ -1241,10 +1245,6 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     (
         "XEZIM_VPI_START_SAMPLED_DEFAULTS",
         "Same as --vpi-start-sampled-defaults: a cbStartOfSimulation write is a default sampled value (§16.5.1; 1 enables)",
-    ),
-    (
-        "XEZIM_COND_GATE",
-        "Scheduling: 0 re-checks a wait on a clocking input or on a task's own queue at every scheduling pass, as before; 2 evaluates it wherever it is skipped and stops if it is true (default 1)",
     ),
     (
         "XEZIM_WAITERS_FIRST",

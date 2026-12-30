@@ -125,7 +125,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
 // §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xbb";
+// §8.25: the widths of properties per specialization are no longer saved.
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xc0";
 
 #[derive(Default)]
 struct Session {
@@ -1370,6 +1371,7 @@ impl Simulator {
         *self.elem_struct_memo.borrow_mut() = (self.type_tables_gen, HashMap::default());
         self.type_clone_rows_count.set(0);
         self.param_table_rows_copied.set(0);
+        self.class_table_scan_count.set(0);
         self.aggregate_type_generation.set(self.type_tables_gen);
         for count in &self.aggregate_type_work {
             count.set(0);
@@ -2049,7 +2051,6 @@ checkpoint_state!(
     spec_entry_cache,
     spec_frag_fold_cache,
     spec_prop_is_dyn,
-    spec_prop_width_cache,
     stall_edge_block_hits,
     stall_state0,
     stall_iters,

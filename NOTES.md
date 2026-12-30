@@ -184,6 +184,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* A property whose packed range reads a class parameter (`logic [W-1:0] v`)
+  has its own width in each specialization (§8.25). The width was remembered
+  under the text of the parameter values, so `3'd5` and `8'd5`, or a signed
+  and an unsigned value with the same digits, shared one entry: with
+  `$bits(P)` in the range, the specialization stored to first set the width
+  of the other, and stores to its objects were cut off or padded.
 
 **Usability**
 
@@ -257,6 +263,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* The receiver of a member access (`peer.v`, `q[i].v`) is looked for among
+  the typedefs and static arrays of every class only when some class declares
+  one of that name (§8.23). Each class of a design asked every other class
+  once for each such name, and an interpreted `q[i].v` asked them all at each
+  read. In a design of 4,000 classes that was 0.3 s of 4.2 s for 40,000 such
+  reads.
+* A `typedef` in a method body that names the type it named the last time
+  leaves the design's type tables alone, and with them what is kept from
+  them: the plans of method calls, structure layouts, the names of collection
+  members (§6.18). Each run of the typedef dropped all of that, and building
+  it again takes time in proportion to the number of classes. Every copy or
+  comparison of an object with UVM field macros runs such a typedef. In a
+  design of 4,000 classes, 2,000 calls of an interpreted method with one took
+  2.5 s and now take 0.6 s. An enum, a structure, an array typedef and a type
+  that names a type parameter, a parameterized class or another typedef are
+  still entered each time.
 * The operand and the `$past` gate of a sampled-value function in a
   concurrent assertion are compiled once and kept, rather than interpreted
   at every tick of their clock (§16.9.3). `[PROF] pure_exprs
@@ -354,6 +376,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the interpreter, and so does a frame of the process around the loop: a
   branch of a fork, or an outer `for` that is interpreted and declares its
   own variable. (Silimate/xezim#685)
+* A store to a property whose packed range reads a class parameter copies no
+  parameter value once its specialization's width is known (§8.25). Each
+  store wrote every value parameter of the class out as decimal text to look
+  the width up, so in a class with a structure of 8,000 bits as a parameter
+  one store took some 20 ms.
 
 **Coverage**
 

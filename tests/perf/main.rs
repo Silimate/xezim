@@ -145,3 +145,6 @@ mod compiled_aggregates;
 mod loop_block_variables;
 mod loop_two_d_element_stores;
 mod loop_urandom_calls;
+mod local_typedef_table_edits;
+mod class_table_scans;
+mod spec_width_param_copies;

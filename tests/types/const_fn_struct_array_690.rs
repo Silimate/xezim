@@ -2,7 +2,9 @@
 //! of structures an element at a time (`m[i] = '{…}`), and has all of an array
 //! that it is given: a parameter set from the call has the value that the call
 //! has at run time. The filled array was all zeros, and only the first element
-//! of a formal was there. Expected lines agree with Verilator 5.046.
+//! of a formal was there. Expected lines agree with Verilator 5.046 except in
+//! the last two tests, which it can't build or evaluates without x and z:
+//! there, slang 11 evaluates the constants to the expected values.
 
 use xezim::simulate;
 

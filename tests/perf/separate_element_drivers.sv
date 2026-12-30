@@ -1,6 +1,9 @@
 // Assignments to elements of arrays that no two of drive the same bit. The
 // index is a sum with a member of a structure parameter, a product, or a
-// constant of another width than the genvar.
+// constant of another width than the genvar. `v1` to `v3` are cut into parts
+// by a product with an unsigned parameter: their elements are plain vectors,
+// numbered downwards from 0, upwards, and downwards from another number. The
+// members of the elements of `m` are driven in parts as well.
 package sep_pkg;
   typedef struct packed {
     int unsigned N;
@@ -19,6 +22,11 @@ package sep_pkg;
     cf_t cf;
     logic ex;
   } data_t;
+  typedef struct packed {
+    logic [15:0] vec;
+    logic [1:0][7:0] bytes;
+    cf_t [1:0] cfs;
+  } split_t;
 endpackage
 
 module lanes
@@ -26,7 +34,8 @@ module lanes
 #(
     parameter cfg_t Cfg = '{N: 2, K: 2, L: 1},
     parameter int unsigned W = 2,
-    parameter R = 2
+    parameter R = 2,
+    parameter int unsigned P = 8
 ) (
     input logic [Cfg.N-1:0][31:0] a,
     input cf_t [Cfg.N-1:0] c,
@@ -34,7 +43,11 @@ module lanes
     output data_t [Cfg.N-1:0] o,
     output data_t un[4],
     output logic [1:0][7:0] ub[2],
-    output logic [3:0][4:0] r1, r2, r3, r4
+    output logic [3:0][4:0] r1, r2, r3, r4,
+    output logic [15:0] v1[2],
+    output logic [0:15] v2[2],
+    output logic [27:12] v3[2],
+    output split_t [1:0] m
 );
   logic [Cfg.N*2-1:0][31:0] instr;
   cf_t [Cfg.N*2-1:0] cf;
@@ -60,6 +73,14 @@ module lanes
     assign r3[i] = a[i][4:0];
     assign r4[Cfg.L*2+i] = a[i][14:10];
     assign r4[Cfg.L-1+i] = a[i][4:0];
+    for (genvar k = 0; k < 2; k++) begin : part
+      assign v1[i][k*P+:P] = a[i][k*P+:P];
+      assign v2[i][k*P+:P] = a[i][k*P+:P];
+      assign v3[i][12+k*P+:P] = a[i][k*P+:P];
+      assign m[i].vec[k*P+:P] = a[i][k*P+:P];
+      assign m[i].bytes[1-k] = a[i][k*P+:P];
+      assign m[i].cfs[k] = c[k];
+    end
   end
 endmodule
 
@@ -72,6 +93,10 @@ module top;
   data_t un[4];
   logic [1:0][7:0] ub[2];
   logic [3:0][4:0] r1, r2, r3, r4;
+  logic [15:0] v1[2];
+  logic [0:15] v2[2];
+  logic [27:12] v3[2];
+  split_t [1:0] m;
   lanes u (.*);
   initial begin
     for (int k = 0; k < 4; k++) begin
@@ -82,6 +107,8 @@ module top;
       #1;
       $display("e%0d: %h | %h %h %h %h | %h %h | %h %h %h %h", k, o, un[0], un[1], un[2], un[3], ub[0],
           ub[1], r1, r2, r3, r4);
+      $display("v%0d: %h %h | %h %h | %h %h | %h %h", k, v1[0], v1[1], v2[0], v2[1], v3[0], v3[1],
+          m[0], m[1]);
     end
     $display("SEPARATE_ELEMENT_DRIVERS_DONE");
     $finish;

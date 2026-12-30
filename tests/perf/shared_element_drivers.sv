@@ -1,7 +1,8 @@
 // §6.6.1: two continuous assignments, or an assignment and an output port,
 // that drive the same bits of a member of an element of a packed array, or of
-// an element of a net with two packed dimensions. The two always drive equal
-// values here, so the net has that value whichever runs last.
+// an element of a net with two packed dimensions, or of an element of an
+// unpacked array of vectors. The two always drive equal values here, so the
+// net has that value whichever runs last.
 package p;
   typedef struct packed {
     logic [7:0] len;
@@ -15,6 +16,10 @@ package p;
     len_t [1:0] e;
     logic [2:0] c;
   } hold_t;
+  typedef struct packed {
+    logic [15:0] vec;
+    logic [1:0][7:0] bytes;
+  } split_t;
 endpackage
 
 module source (
@@ -22,6 +27,35 @@ module source (
     output logic [7:0] o
 );
   assign o = i;
+endmodule
+
+// Drivers of the elements 1, which are plain vectors, numbered downwards from
+// 0, upwards, and downwards from another number. One index is a literal, the
+// other a product with an unsigned parameter. The first part of each element
+// shares nothing, nor do those of the members of `m[1]`.
+module parts
+  import p::*;
+#(
+    parameter int unsigned P = 8
+) (
+    input logic [15:0] x,
+    output wire [15:0] e1[2],
+    output wire [0:15] e2[2],
+    output wire [27:12] e3[2],
+    output wire split_t m[2]
+);
+  for (genvar g = 0; g < 2; g++) begin : part
+    assign e1[1][g*P+:P] = x[g*P+:P];
+    assign e2[1][g*P+:P] = x[(1-g)*P+:P];
+    assign e3[1][12+g*P+:P] = x[g*P+:P];
+    assign m[1].vec[g*P+:P] = x[g*P+:P];
+    assign m[1].bytes[g] = x[g*P+:P];
+  end
+  assign m[1].vec[8] = x[8];
+  assign m[1].bytes[1][7:6] = x[15:14];
+  assign e1[1][15:14] = x[15:14];
+  assign e2[1][14:15] = x[1:0];
+  assign e3[1][27:26] = x[15:14];
 endmodule
 
 module top;
@@ -62,6 +96,14 @@ module top;
   assign v[2] = rq[k].aw.len;
   assign v[2] = rq[k].aw.len;
 
+  // Parts of elements of unpacked arrays.
+  logic [15:0] x;
+  wire [15:0] e1[2];
+  wire [0:15] e2[2];
+  wire [27:12] e3[2];
+  wire split_t m[2];
+  parts u_parts (.*);
+
   // One driver for each bit: these share nothing.
   wire req_t [2:0] d;
   assign d[0].aw.len = rq[k].aw.len;
@@ -75,9 +117,11 @@ module top;
     for (int n = 0; n < 4; n++) begin
       k = 2'(n);
       for (int i = 0; i < 4; i++) rq[i] = 13'(1237 * (n + 1) * (i + 3));
+      x = 16'(7919 * (n + 5));
       #1;
       $display("s%0d: %h %h | %h %h | %h %h | %h %h | %h | %h", n, w[1].aw.len, w[2], a[0], a[1],
           c[0].b, c[1].b, t[1].aw.len, h.e[1].len, v[2], d);
+      $display("x%0d: %h | %h %h %h | %h", n, x, e1[1], e2[1], e3[1], m[1]);
     end
     $display("SHARED_ELEMENT_DRIVERS_DONE");
     $finish;

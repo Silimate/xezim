@@ -244,6 +244,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* The receiver of a member access (`peer.v`, `q[i].v`) is looked for among
+  the typedefs and static arrays of every class only when some class declares
+  one of that name (§8.23). Each class of a design asked every other class
+  once for each such name, and an interpreted `q[i].v` asked them all at each
+  read: 40,000 reads took 1.0 s longer in a design of 4,000 classes than in
+  one of two, and now take the same time in both.
 * A `typedef` in a method body that names the type it named the last time
   leaves the design's type tables alone, and with them what is kept from
   them: the plans of method calls, structure layouts, the names of collection

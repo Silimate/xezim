@@ -10053,8 +10053,11 @@ impl Simulator {
                 } => {
                     let unsigned = source.cast.is_some()
                         && [then_expr, else_expr].iter().any(|arm| {
+                            // An arm with a call whose sign isn't known counts as unsigned.
                             self.sign_needs_call(arm)
-                                || self.expression_signed_hint(arm) == Some(false)
+                                || !self
+                                    .expression_signed_hint(arm)
+                                    .unwrap_or_else(|| Self::cond_expr_is_effect_free(arm, false))
                         });
                     source.selected = Some(unsigned || source.selected == Some(true));
                     match self.uncaptured(|me| me.eval_expr(condition).is_nonzero()) {
@@ -10422,7 +10425,10 @@ impl Simulator {
                 let mut operand = e.clone();
                 // §7.10: a streaming operator reads 0 for an operand `q[$]`, but the
                 // element for an arm `q[$]` of a conditional.
-                if source.selected.is_some() && Self::indexed_from_end(e) && !self.is_row_value(e) {
+                if source.selected.is_some()
+                    && matches!(&e.kind, ExprKind::Index { index, .. } if Self::expr_contains_dollar(index))
+                    && !self.is_row_value(e)
+                {
                     let one = Box::new(NumberLiteral::UnbasedUnsized('1'));
                     let arm = Box::new(operand);
                     let selected = ExprKind::Conditional {
@@ -10445,23 +10451,6 @@ impl Simulator {
             bits = bits.resize(width);
         }
         self.split_row_bits(base, suffixes, dt, source.cast, bits)
-    }
-
-    /// Whether `e` is an element of a queue, or a part of one, whose index has
-    /// a `$` (§7.10).
-    fn indexed_from_end(e: &Expression) -> bool {
-        match &e.kind {
-            ExprKind::Paren(e) => Self::indexed_from_end(e),
-            ExprKind::MemberAccess(member) => Self::indexed_from_end(&member.expr),
-            ExprKind::Index { expr, index } => {
-                Self::expr_contains_dollar(index) || Self::indexed_from_end(expr)
-            }
-            ExprKind::Ident(h) => h
-                .path
-                .iter()
-                .any(|segment| segment.selects.iter().any(Self::expr_contains_dollar)),
-            _ => false,
-        }
     }
 
     /// The width of an element of type `dt`.

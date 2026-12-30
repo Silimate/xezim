@@ -78,6 +78,7 @@ mod sva_preponed_writes;
 mod sva_leaf_code;
 mod sva_leaf_names;
 mod sampled_operand_code;
+mod sampled_operand_gates;
 mod sampled_operand_names;
 mod class_spec_caching;
 mod struct_operand_type_probe;

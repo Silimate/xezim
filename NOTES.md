@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An assertion written before the `default disable iff` of its own block, in
+  a module whose default guards a different signal, follows its block's guard
+  alone (§16.15). It kept the last result while the signal of the module's
+  guard held, so it could stay disabled after its own guard had ended.
 * `$past` before its operand has the history it asks for gives the default
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as

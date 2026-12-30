@@ -180,6 +180,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* A property whose packed range reads a class parameter (`logic [W-1:0] v`)
+  has its own width in each specialization (§8.25). The width was remembered
+  under the text of the parameter values, so `3'd5` and `8'd5`, or a signed
+  and an unsigned value with the same digits, shared one entry: with
+  `$bits(P)` in the range, the specialization stored to first set the width
+  of the other, and stores to its objects were cut off or padded.
 
 **Usability**
 
@@ -345,6 +351,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the interpreter, and so does a frame of the process around the loop: a
   branch of a fork, or an outer `for` that is interpreted and declares its
   own variable. (Silimate/xezim#685)
+* A store to a property whose packed range reads a class parameter copies no
+  parameter value once its specialization's width is known (§8.25). Each
+  store wrote every value parameter of the class out as decimal text to look
+  the width up, so in a class with a structure of 8,000 bits as a parameter
+  one store took some 20 ms.
 
 **Coverage**
 

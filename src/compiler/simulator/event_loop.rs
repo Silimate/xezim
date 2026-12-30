@@ -4095,6 +4095,7 @@ impl Simulator {
             "[PROF] timescale_scope_walks={}",
             self.timescale_scope_walks.get()
         );
+        chatter!("[PROF] fork_frame_sync_visits={}", self.fork_sync_visits);
         chatter!(
             "[PROF] sva_site_visits={} sva_event_evals={} sva_guard_evals={}",
             self.sva_edge_counts[0],

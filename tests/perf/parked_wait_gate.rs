@@ -898,6 +898,123 @@ fn every_write_to_a_local_collection_ends_its_wait() {
     resumes_as_if_polled(WRITES, WRITES_LINES);
 }
 
+const MOVED: &str = r#"
+`timescale 1ns/1ns
+// Virtual interfaces named like an instance (`vif`, `spare`) and not (`h`),
+// pointed at another instance while a wait on them is parked.
+interface bus_if(input logic clk);
+  logic [3:0] data = 0;
+  clocking cb @(posedge clk);
+    input data;
+  endclocking
+endinterface
+package handles;
+  virtual bus_if spare;
+endpackage
+import handles::*;
+class cfg_t;
+  virtual bus_if vif;
+endclass
+class base_t;
+  virtual bus_if spare;
+endclass
+class agent extends base_t;
+  virtual bus_if vif;
+  virtual bus_if none;
+  static virtual bus_if h;
+  cfg_t cfg = new, next_cfg = new;
+  task automatic watch(string what, int k);
+    case (what)
+      "property": wait (vif.cb.data == k);
+      "this": wait (this.vif.cb.data == k);
+      "bit": wait (vif.cb.data[3]);
+      "inherited": wait (spare.cb.data == k);
+      "static": wait (h.cb.data == k);
+      "object": wait (cfg.vif.cb.data == k);
+      "null": wait (none != null && none.cb.data == k);
+    endcase
+    $display("T|%0t %s %0d", $time, what, k);
+  endtask
+endclass
+class user;
+  static virtual bus_if vif;
+  task automatic watch(int k);
+    wait (vif.cb.data == k);
+    $display("T|%0t static of the instance's name %0d", $time, k);
+  endtask
+  task automatic watch_package(int k);
+    wait (handles::spare.cb.data == k);
+    $display("T|%0t package %0d", $time, k);
+  endtask
+endclass
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  bus_if vif(clk), other(clk), third(clk);
+  bus_if spare(clk);
+  agent a = new;
+  user u = new;
+  int busy;
+  initial begin
+    other.data = 9;
+    a.vif = vif; a.spare = spare; agent::h = vif; a.cfg.vif = vif; a.next_cfg.vif = other;
+    user::vif = vif; handles::spare = top.spare;
+    fork
+      a.watch("property", 9); a.watch("this", 9); a.watch("bit", 9); a.watch("inherited", 9);
+      a.watch("static", 9); a.watch("object", 9); a.watch("null", 9);
+      u.watch(9); u.watch_package(9);
+      a.watch("property", 3); a.watch("inherited", 3); a.watch("static", 3); a.watch("object", 3);
+      u.watch(3); u.watch_package(3);
+    join_none
+    // The values are there already: only the handles change.
+    #1002 a.vif = other;
+    #20 a.spare = other;
+    #20 agent::h = other;
+    #20 a.cfg = a.next_cfg;
+    #20 a.none = other;
+    #20 user::vif = other;
+    #20 handles::spare = other;
+    // A wait still parked follows its new instance, then a third one.
+    #20 other.data = 5;
+    #20 a.vif = third; a.spare = third; agent::h = third; a.cfg.vif = third;
+    user::vif = third; handles::spare = third;
+    #20 other.data = 3;
+    #20 third.data = 3;
+    #20 $display("T|%0t end", $time);
+    $finish;
+  end
+  initial repeat (900) #1 busy++;
+endmodule
+"#;
+
+const MOVED_LINES: &str = r#"T|1002 property 9
+T|1002 this 9
+T|1002 bit 9
+T|1022 inherited 9
+T|1042 static 9
+T|1062 object 9
+T|1082 null 9
+T|1102 static of the instance's name 9
+T|1122 package 9
+T|1205 property 3
+T|1205 inherited 3
+T|1205 static 3
+T|1205 object 3
+T|1205 static of the instance's name 3
+T|1205 package 3
+T|1222 end"#;
+
+/// §25.9: a wait through a virtual interface ends when the handle is pointed at
+/// an instance whose sample makes it true, whatever holds the handle and also
+/// when the instance it named before has the handle's own name. (The second
+/// simulator doesn't build the comparison with `null`.)
+#[test]
+fn a_moved_virtual_interface_ends_its_wait() {
+    let (gated, polled) = resumes_as_if_polled(MOVED, MOVED_LINES);
+    // The waits on a property of an object keep their gate.
+    assert!(gated < polled * 3 / 4, "gated {gated}, polled {polled}");
+}
+
 const IDLE: &str = r#"
 `timescale 1ns/1ns
 // Waits that stay false while their design is busy: a sample that keeps its

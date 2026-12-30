@@ -150,6 +150,7 @@ mod member_constant_names;
 mod member_index_dependency;
 mod connected_signal_names;
 mod packed_elem_member_assigns;
+mod wide_constant_selects;
 mod local_typedef_table_edits;
 mod class_table_scans;
 mod spec_width_param_copies;

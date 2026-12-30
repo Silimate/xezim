@@ -428,8 +428,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   a `case inside` over constant ranges (§12.5.4), and `P && f(x)` when the
   constant left operand decides the result (§11.4.7). Each ran on the
   interpreter whenever an operand changed. A design with overlapping drivers
-  of such a member, which are not resolved yet (§6.6.1), keeps interpreting
-  them; `XEZIM_COMPILE_FAIL_STATS=1` counts those drivers.
+  of such a member, or of an unpacked array or its elements, which are not
+  resolved yet (§6.6.1), keeps interpreting them;
+  `XEZIM_COMPILE_FAIL_STATS=1` counts those drivers.
 * A store to a property whose packed range reads a class parameter copies no
   parameter value once its specialization's width is known (§8.25). Each
   store wrote every value parameter of the class out as decimal text to look

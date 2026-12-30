@@ -3,13 +3,14 @@
 //!
 //! Elaboration resolves overlapping drivers of a whole net, of a bit- or
 //! part-select of a vector and of a member of a packed struct. Drivers of a
-//! select inside one of these (`w[3].f`, `s.m[1]`), or of an element of a net
-//! with several packed dimensions, reach the simulator as separate
-//! assignments, and the one that runs last wins. The order comes from sorting
-//! all combinational code by what it reads and writes, which depends on what
-//! is compiled. So a design with such drivers leaves out the lowerings that
-//! would change it (`BytecodeCompiler::unresolved_drivers`), until elaboration
-//! resolves them too.
+//! select inside one of these (`w[3].f`, `s.m[1]`), of an element of a net with
+//! several packed dimensions, or of an unpacked array or its elements reach the
+//! simulator as separate assignments, and the one that runs last wins. The
+//! order comes from sorting all combinational code by what it reads and writes,
+//! which depends on what is compiled. So a design with such drivers leaves out
+//! the lowerings that would change it
+//! (`BytecodeCompiler::unresolved_drivers`), until elaboration resolves them
+//! too.
 
 use super::*;
 use crate::compiler::elaborate::{
@@ -29,7 +30,7 @@ impl Simulator {
             ExprKind::Ident(h) if whole(base) => {
                 let name = Self::flat_ident_name(h, &self.module);
                 let dims = self.module.packed_full_dims.get(name.as_ref());
-                dims.is_some_and(|d| d.len() > 1)
+                dims.is_some_and(|d| d.len() > 1) || self.array_cells(&name).is_some()
             }
             _ => true,
         };
@@ -54,10 +55,10 @@ impl Simulator {
             ExprKind::Ident(h) => {
                 let name = Self::flat_ident_name(h, &self.module);
                 // `s.f` is a member of the signal `s`, unless it is a signal.
-                let id = std::iter::once(name.len())
+                let cells = std::iter::once(name.len())
                     .chain(name.rmatch_indices('.').map(|(end, _)| end))
-                    .find_map(|end| self.signal_name_to_id.get(&name[..end]));
-                return id.is_none_or(|id| ranges.contains_key(id));
+                    .find_map(|end| self.cells_named(&name[..end]));
+                return cells.is_none_or(|cells| Self::holds_any(ranges, &cells));
             }
             ExprKind::Concatenation(parts) => {
                 return parts.iter().any(|part| self.may_drive(part, ranges));
@@ -69,6 +70,22 @@ impl Simulator {
             _ => return false,
         };
         self.may_drive(base, ranges)
+    }
+
+    /// Whether `ranges` has an entry for one of the signals `cells`.
+    fn holds_any(ranges: &DrivenRanges, cells: &std::ops::Range<usize>) -> bool {
+        if cells.len() <= ranges.len() {
+            cells.clone().any(|id| ranges.contains_key(&id))
+        } else {
+            ranges.keys().any(|id| cells.contains(id))
+        }
+    }
+
+    /// All bits of the signal `id`, as `(signal, high, low)`. The elements of a
+    /// large memory (`is_packed_id`) are not in the table of widths.
+    fn all_bits(&self, id: usize) -> (usize, u32, u32) {
+        let width = self.signal_widths.get(id);
+        (id, width.map_or(u32::MAX, |w| w.saturating_sub(1)), 0)
     }
 
     /// The bits `(signal, high, low)` that `target` selects by constant indices
@@ -100,12 +117,12 @@ impl Simulator {
         let name = Self::flat_ident_name(hier, &self.module);
         let scoped = scope.map(|s| format!("{s}.{name}"));
         let unpacked_dims = |n: &str| {
-            if self.signal_name_to_id.contains_key(n) {
-                Some(0)
-            } else if self.array_first_id.contains_key(n) {
+            if self.array_first_id.contains_key(n) {
                 Some(1)
+            } else if let Some((_, shape)) = self.array_nd_first_id.get(n) {
+                Some(shape.len())
             } else {
-                self.array_nd_first_id.get(n).map(|(_, shape)| shape.len())
+                self.signal_name_to_id.contains_key(n).then_some(0)
             }
         };
         let (name, unpacked) = [scoped.as_deref(), Some(name.as_ref())]
@@ -120,16 +137,31 @@ impl Simulator {
             _ => None,
         });
         let id = self.elem_cell(name, &element.collect::<Option<Vec<_>>>()?)?;
-        if is_packed_id(id) {
-            return None;
+        if packed.is_empty() || is_packed_id(id) {
+            return Some(self.all_bits(id));
         }
         let width = self.signal_widths[id];
-        if packed.is_empty() {
-            return Some((id, width.checked_sub(1)?, 0));
-        }
         let dims = self.module.packed_full_dims.get(name)?;
         let (low, width, ..) = Self::member_select_slice(dims, width, packed, label)?;
         Some((id, low + width - 1, low))
+    }
+
+    /// The bits that a compiled assignment to `target` writes
+    /// (`BytecodeCompiler::stored_bits`). None also when it writes none, or the
+    /// signal that has the name of an unpacked array and holds nothing.
+    fn stored_bits(
+        &self,
+        target: &Expression,
+        scope: Option<&str>,
+    ) -> Option<Vec<(usize, u32, u32)>> {
+        let bits = self
+            .cont_assign_compiler(scope.map(str::to_string))
+            .stored_bits(target)?;
+        let names_array = |&(id, ..): &(usize, u32, u32)| {
+            let name = self.name_opt(id);
+            name.is_some_and(|name| self.array_cells(name).is_some())
+        };
+        (!bits.is_empty() && !bits.iter().any(names_array)).then_some(bits)
     }
 
     /// The bits `(signal, high, low)` that `selects`, the last one in the
@@ -142,12 +174,11 @@ impl Simulator {
         selects: &[&Expression],
         scope: Option<&str>,
     ) -> Option<(usize, u32, u32)> {
-        let compiler = || self.cont_assign_compiler(scope.map(str::to_string));
-        let types = compiler();
+        let types = self.cont_assign_compiler(scope.map(str::to_string));
         let dims = types
             .member_chain_dims(member)
             .or_else(|| types.member_chain_struct_elem_dims(member))?;
-        let &[(id, high, low)] = compiler().stored_bits(member)?.as_slice() else {
+        let &[(id, high, low)] = self.stored_bits(member, scope)?.as_slice() else {
             return None;
         };
         let label = |index: &Expression| types.const_elem_label(index);
@@ -174,8 +205,7 @@ impl Simulator {
             ExprKind::RangeSelect(r) => Some(&r.expr),
             _ => return Vec::new(),
         };
-        let compiler = self.cont_assign_compiler(scope.map(str::to_string));
-        if let Some(bits) = compiler.stored_bits(target) {
+        if let Some(bits) = self.stored_bits(target, scope) {
             return bits;
         }
         if let Some(bits) = self.packed_index_bits(target, scope) {
@@ -196,17 +226,13 @@ impl Simulator {
                     .find_map(|n| self.cells_named(n));
                 cells.unwrap_or_default()
             })
-            .filter(|&id| !is_packed_id(id))
-            .map(|id| (id, self.signal_widths[id].saturating_sub(1), 0))
+            .map(|id| self.all_bits(id))
             .collect()
     }
 
-    /// The signals that `name` stands for: one, or those of the elements of an
-    /// unpacked array. None when it names neither.
-    fn cells_named(&self, name: &str) -> Option<std::ops::Range<usize>> {
-        if let Some(id) = self.elem_cell(name, &[]) {
-            return Some(id..id + 1);
-        }
+    /// The signals of the elements of the unpacked array `name`. None when it
+    /// is no unpacked array.
+    fn array_cells(&self, name: &str) -> Option<std::ops::Range<usize>> {
         let count = |&(low, high): &(i64, i64)| high.abs_diff(low) as usize + 1;
         if let Some(&(first, low, high)) = self.array_first_id.get(name) {
             return Some(first..first + count(&(low, high)));
@@ -215,18 +241,30 @@ impl Simulator {
         Some(*first..first + shape.iter().map(count).product::<usize>())
     }
 
+    /// The signals that `name` stands for: one, or those of the elements of an
+    /// unpacked array, whose own name is a signal that holds nothing. None
+    /// when it names neither.
+    fn cells_named(&self, name: &str) -> Option<std::ops::Range<usize>> {
+        self.array_cells(name)
+            .or_else(|| self.elem_cell(name, &[]).map(|id| id..id + 1))
+    }
+
     /// `driven_bits` of `ca`, in the scope its names belong to. Empty for a
-    /// port connection whose two sides are one signal: it drives nothing.
+    /// port connection whose two sides are one signal, or one element of an
+    /// unpacked array (`collapse_array_port_nets`): it drives nothing.
     fn cont_assign_bits(&self, ca: &FullContinuousAssignment) -> Vec<(usize, u32, u32)> {
-        let whole_signal = |e: &Expression| match &e.kind {
+        let signal = |e: &Expression| match &e.kind {
             ExprKind::Ident(h) => {
                 let name = Self::flat_ident_name(h, &self.module);
                 self.signal_name_to_id.get(name.as_ref()).copied()
             }
-            _ => None,
+            _ => {
+                let (array, index) = Self::const_elem_ref(e, &self.module)?;
+                self.elem_cell(&array, &index)
+            }
         };
-        let target = whole_signal(&ca.lhs);
-        if target.is_some() && target == whole_signal(&ca.rhs) {
+        let target = signal(&ca.lhs);
+        if target.is_some() && target == signal(&ca.rhs) {
             return Vec::new();
         }
         let scope = if ca.rhs_parent_scoped || self.names_top_level_signal(&ca.lhs) {
@@ -244,6 +282,16 @@ impl Simulator {
         self.driven_bits(&ca.lhs, scope.as_deref())
     }
 
+    /// The signals of the elements of the unpacked array that `ca` assigns as a
+    /// whole. None for any other target, and for an array assigned to itself.
+    fn whole_array(&self, ca: &FullContinuousAssignment) -> Option<std::ops::Range<usize>> {
+        let array = |e: &Expression| match &e.kind {
+            ExprKind::Ident(h) => self.array_cells(&Self::flat_ident_name(h, &self.module)),
+            _ => None,
+        };
+        array(&ca.lhs).filter(|cells| array(&ca.rhs).as_ref() != Some(cells))
+    }
+
     /// How many drivers among the continuous assignments `cas` and `pending`
     /// share bits with another one and stay unresolved (see the module
     /// comment). 0, after one look at each target, for a design in which none
@@ -254,45 +302,69 @@ impl Simulator {
         pending: &[PendingContAssign],
     ) -> usize {
         let mut ranges = DrivenRanges::default();
+        // How many assignments drive a whole unpacked array, by the signal of
+        // its first element: two of them share all bits.
+        let mut whole_arrays: HashMap<usize, usize> = HashMap::default();
         let mut others: Vec<FullContinuousAssignment> = Vec::new();
         // The nested selects first: they give the signals to look for.
         for ca in cas {
-            if let ContinuousAssignment::Full(f) = ca
-                && self.is_nested_select_target(&f.lhs)
-            {
-                for (id, hi, lo) in self.cont_assign_bits(f) {
-                    ranges.entry(id).or_default().push((hi, lo));
+            let array = match ca {
+                ContinuousAssignment::PlainLink { lhs, rhs, .. } if lhs != rhs => {
+                    self.array_cells(lhs.as_str())
                 }
+                ContinuousAssignment::PlainLink { .. } => None,
+                ContinuousAssignment::Full(f) if self.is_nested_select_target(&f.lhs) => {
+                    for (id, hi, lo) in self.cont_assign_bits(f) {
+                        ranges.entry(id).or_default().push((hi, lo));
+                    }
+                    None
+                }
+                ContinuousAssignment::Full(f) => self.whole_array(f),
+            };
+            if let Some(cells) = array {
+                *whole_arrays.entry(cells.start).or_default() += 1;
             }
         }
         // A plain name stands for a select only if it is a port, and a select
-        // is connected to it.
-        let maybe_nested = |p: &PendingContAssign| {
-            !matches!(&p.lhs_source.kind, ExprKind::Ident(h)
+        // is connected to it, and for an array only if one ends in this name.
+        let array_names: HashSet<&str> = self
+            .array_first_id
+            .keys()
+            .chain(self.array_nd_first_id.keys())
+            .map(|name| name.rsplit('.').next().unwrap_or(name))
+            .collect();
+        let plain_signal = |p: &PendingContAssign| {
+            matches!(&p.lhs_source.kind, ExprKind::Ident(h)
                 if h.path.len() == 1
                     && h.path[0].selects.is_empty()
-                    && !p.ctx.port_map.contains_key(&h.path[0].name.name))
+                    && !p.ctx.port_map.contains_key(&h.path[0].name.name)
+                    && !array_names.contains(h.path[0].name.name.as_str()))
         };
-        let nested: Vec<bool> = pending
-            .iter()
-            .map(|p| maybe_nested(p) && self.is_nested_select_target(&p.materialize_lhs()))
-            .collect();
-        for (p, _) in pending.iter().zip(&nested).filter(|(_, nested)| **nested) {
+        let mut nested = vec![false; pending.len()];
+        for (p, nested) in pending.iter().zip(&mut nested) {
+            if plain_signal(p) {
+                continue;
+            }
             let ca = p.materialize_ref(&self.module.parameters).into_full();
-            for (id, hi, lo) in self.cont_assign_bits(&ca) {
-                ranges.entry(id).or_default().push((hi, lo));
+            *nested = self.is_nested_select_target(&ca.lhs);
+            if *nested {
+                for (id, hi, lo) in self.cont_assign_bits(&ca) {
+                    ranges.entry(id).or_default().push((hi, lo));
+                }
+            } else if let Some(cells) = self.whole_array(&ca) {
+                *whole_arrays.entry(cells.start).or_default() += 1;
             }
         }
+        let of_whole_arrays = whole_arrays.values().filter(|&&n| n > 1).sum();
         if ranges.is_empty() {
-            return 0;
+            return of_whole_arrays;
         }
         // Then the other drivers of these signals.
         for ca in cas {
             let may_drive = match ca {
                 ContinuousAssignment::PlainLink { lhs, .. } => self
-                    .signal_name_to_id
-                    .get(lhs.as_str())
-                    .is_none_or(|id| ranges.contains_key(id)),
+                    .cells_named(lhs.as_str())
+                    .is_none_or(|cells| Self::holds_any(&ranges, &cells)),
                 ContinuousAssignment::Full(f) => {
                     !self.is_nested_select_target(&f.lhs) && self.may_drive(&f.lhs, &ranges)
                 }
@@ -338,6 +410,6 @@ impl Simulator {
                 eprintln!("[COMPILE_FAIL_SAMPLE] {count} drivers share bits of {name}");
             }
         }
-        counts.iter().map(|&(count, _)| count).sum()
+        of_whole_arrays + counts.iter().map(|&(count, _)| count).sum::<usize>()
     }
 }

@@ -184,6 +184,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* An array element whose index is a member of a variable (`un[s.LO]`, §9.2.2.2.1)
+  is read again when the member changes, also when some parameter is named like
+  the member. The index was taken for the parameter.
 * A property whose packed range reads a class parameter (`logic [W-1:0] v`)
   has its own width in each specialization (§8.25). The width was remembered
   under the text of the parameter values, so `3'd5` and `8'd5`, or a signed

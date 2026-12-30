@@ -982,7 +982,9 @@ macro_rules! write_sig {
 // letter marks downstream's formats.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs31";
+// §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
+// parameter that it hides.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs32";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

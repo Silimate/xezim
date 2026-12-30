@@ -1,8 +1,8 @@
 // §6.6.1: two continuous assignments, or an assignment and an output port,
 // that drive the same bits of a member of an element of a packed array, or of
 // an element of a net with two packed dimensions, or of an element of an
-// unpacked array of vectors. The two always drive equal values here, so the
-// net has that value whichever runs last.
+// unpacked array, or that drive one unpacked array as a whole. The two always
+// drive equal values here, so the net has that value whichever runs last.
 package p;
   typedef struct packed {
     logic [7:0] len;
@@ -58,6 +58,40 @@ module parts
   assign e3[1][27:26] = x[15:14];
 endmodule
 
+// Drivers of whole elements of unpacked arrays: a member as well, the same
+// element, an output port, and part of an element of a memory that is too
+// large to have a signal for each element. Then drivers of whole arrays: one
+// element as well, and the same array. The last three assignments share
+// nothing.
+module wholes
+  import p::*;
+(
+    input req_t [3:0] rq,
+    input logic [1:0] k,
+    input logic [7:0] bytes[2],
+    output logic [102:0] all
+);
+  wire req_t u[3];
+  wire [7:0] ue[2], w1[2], w2[2];
+  wire [7:0] mem[0:99999];
+  assign all = {u[0], u[1], u[2], ue[0], ue[1], mem[5], mem[6], w1[0], w1[1], w2[0], w2[1]};
+  assign u[0] = rq[0];
+  assign u[0].b = rq[0].b;
+  assign u[1] = rq[k];
+  assign u[1] = rq[k];
+  source u_element (.i(rq[k].aw.len), .o(ue[1]));
+  assign ue[1] = rq[k].aw.len;
+  assign mem[5] = rq[k].aw.len;
+  assign mem[5][3:0] = rq[k].aw.len[3:0];
+  assign w1 = bytes;
+  assign w1[1] = bytes[1];
+  assign w2 = bytes;
+  assign w2 = bytes;
+  assign u[2] = rq[2];
+  assign ue[0] = rq[0].aw.len;
+  assign mem[6] = rq[1].aw.len;
+endmodule
+
 module top;
   import p::*;
   req_t [3:0] rq;
@@ -104,6 +138,11 @@ module top;
   wire split_t m[2];
   parts u_parts (.*);
 
+  // Whole elements, and whole arrays.
+  logic [7:0] bytes[2];
+  logic [102:0] all;
+  wholes u_wholes (.*);
+
   // One driver for each bit: these share nothing.
   wire req_t [2:0] d;
   assign d[0].aw.len = rq[k].aw.len;
@@ -118,10 +157,12 @@ module top;
       k = 2'(n);
       for (int i = 0; i < 4; i++) rq[i] = 13'(1237 * (n + 1) * (i + 3));
       x = 16'(7919 * (n + 5));
+      bytes = '{x[7:0], x[15:8]};
       #1;
       $display("s%0d: %h %h | %h %h | %h %h | %h %h | %h | %h", n, w[1].aw.len, w[2], a[0], a[1],
           c[0].b, c[1].b, t[1].aw.len, h.e[1].len, v[2], d);
       $display("x%0d: %h | %h %h %h | %h", n, x, e1[1], e2[1], e3[1], m[1]);
+      $display("u%0d: %h", n, all);
     end
     $display("SHARED_ELEMENT_DRIVERS_DONE");
     $finish;

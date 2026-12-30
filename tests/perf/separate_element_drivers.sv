@@ -3,7 +3,8 @@
 // constant of another width than the genvar. `v1` to `v3` are cut into parts
 // by a product with an unsigned parameter: their elements are plain vectors,
 // numbered downwards from 0, upwards, and downwards from another number. The
-// members of the elements of `m` are driven in parts as well.
+// members of the elements of `m` are driven in parts as well. The array port of
+// `outer` goes on to a port of `inner`, whose elements are the same nets.
 package sep_pkg;
   typedef struct packed {
     int unsigned N;
@@ -84,6 +85,20 @@ module lanes
   end
 endmodule
 
+module inner (
+    input logic [7:0] i[2],
+    output logic [7:0] o
+);
+  assign o = i[0] ^ i[1];
+endmodule
+
+module outer (
+    input logic [7:0] a[2],
+    output logic [7:0] o
+);
+  inner u_inner (.i(a), .o(o));
+endmodule
+
 module top;
   import sep_pkg::*;
   logic [1:0][31:0] a;
@@ -98,6 +113,11 @@ module top;
   logic [27:12] v3[2];
   split_t [1:0] m;
   lanes u (.*);
+  logic [7:0] pa[2];
+  logic [7:0] po;
+  assign pa[0] = a[0][7:0];
+  assign pa[1] = a[1][15:8];
+  outer u_outer (.a(pa), .o(po));
   initial begin
     for (int k = 0; k < 4; k++) begin
       a = 64'h0123_4567_89ab_cdef * (3 * k + 1);
@@ -107,8 +127,8 @@ module top;
       #1;
       $display("e%0d: %h | %h %h %h %h | %h %h | %h %h %h %h", k, o, un[0], un[1], un[2], un[3], ub[0],
           ub[1], r1, r2, r3, r4);
-      $display("v%0d: %h %h | %h %h | %h %h | %h %h", k, v1[0], v1[1], v2[0], v2[1], v3[0], v3[1],
-          m[0], m[1]);
+      $display("v%0d: %h %h | %h %h | %h %h | %h %h | %h", k, v1[0], v1[1], v2[0], v2[1], v3[0],
+          v3[1], m[0], m[1], po);
     end
     $display("SEPARATE_ELEMENT_DRIVERS_DONE");
     $finish;

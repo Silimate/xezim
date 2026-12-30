@@ -11,6 +11,22 @@
 //! the lowerings that would change it
 //! (`BytecodeCompiler::unresolved_drivers`), until elaboration resolves them
 //! too.
+//!
+//! An overlap that is missed can change values, one that is not there only
+//! costs speed. So when `count_unresolved_drivers` returns 0, no two continuous
+//! assignments, port connections and gates included, drive the same bit of a
+//! signal of which one of them selects a part as above. An assignment counts
+//! for more than it drives where its bits are not known exactly:
+//!
+//! - An index that is not constant here, such as a member of an element of a
+//!   parameter array, or that is outside the declared range: the assignment
+//!   counts as driving all that the select is taken from.
+//! - A slice of an unpacked array (`z[1:2]`): as driving the whole array.
+//! - A part of a member whose place or ranges `member_part_bits` does not find:
+//!   as driving the whole member, element or signal.
+//! - A target for which no signal is found, a streaming concatenation, and a
+//!   whole unpacked structure that is not compiled into stores to its members:
+//!   as sharing bits with another driver.
 
 use super::*;
 use crate::compiler::elaborate::{
@@ -43,7 +59,8 @@ impl Simulator {
             ExprKind::Index { expr, .. } => nested_select(expr),
             ExprKind::RangeSelect(r) => nested_select(&r.expr),
             ExprKind::Ident(_) => !whole(target),
-            _ => false,
+            // A streaming concatenation.
+            _ => true,
         }
     }
 
@@ -57,8 +74,10 @@ impl Simulator {
                 // `s.f` is a member of the signal `s`, unless it is a signal.
                 let cells = std::iter::once(name.len())
                     .chain(name.rmatch_indices('.').map(|(end, _)| end))
-                    .find_map(|end| self.cells_named(&name[..end]));
-                return cells.is_none_or(|cells| Self::holds_any(ranges, &cells));
+                    .find_map(|end| Some((&name[..end], self.cells_named(&name[..end])?)));
+                return cells.is_none_or(|(name, cells)| {
+                    self.holds_members(name) || Self::holds_any(ranges, &cells)
+                });
             }
             ExprKind::Concatenation(parts) => {
                 return parts.iter().any(|part| self.may_drive(part, ranges));
@@ -67,9 +86,23 @@ impl Simulator {
             ExprKind::MemberAccess(m) => &m.expr,
             ExprKind::Index { expr, .. } => expr,
             ExprKind::RangeSelect(r) => &r.expr,
-            _ => return false,
+            _ => return true,
         };
         self.may_drive(base, ranges)
+    }
+
+    /// Whether `name`, or the array that it is an element of, is an unpacked
+    /// structure or an array of them: each member is a signal of its own, and
+    /// the signal called `name` holds nothing.
+    fn holds_members(&self, name: &str) -> bool {
+        let mut array = name;
+        while let Some(index) = array.strip_suffix(']').and_then(|name| name.rfind('[')) {
+            array = &array[..index];
+        }
+        [name, array].into_iter().any(|name| {
+            let first = self.cells_named(name).map(|cells| cells.start);
+            first.is_some_and(|id| self.unpacked_struct_leaves.contains_key(&id))
+        })
     }
 
     /// Whether `ranges` has an entry for one of the signals `cells`.
@@ -129,6 +162,9 @@ impl Simulator {
             .into_iter()
             .flatten()
             .find_map(|n| Some((n, unpacked_dims(n)?)))?;
+        if self.holds_members(name) {
+            return None;
+        }
         let compiler = self.cont_assign_compiler(scope.map(str::to_string));
         let label = |index: &Expression| compiler.const_elem_label(index);
         let (packed, unpacked) = selects.split_at(selects.len().checked_sub(unpacked)?);
@@ -186,48 +222,131 @@ impl Simulator {
         Some((id, low + offset + width - 1, low + offset))
     }
 
+    /// `target` with the path to its signal written as one name. In
+    /// `bus[2].data[3:0]`, where `bus` is an array of interfaces, the bits are
+    /// those of the signal `bus[2].data`; `bus` can be a signal too, but one
+    /// that holds nothing. The path is looked up in `scope` first, and may
+    /// start with the name of the top module (`$root.top.u.w`). None when the
+    /// first name of the target is that of its signal, and when no part of the
+    /// target names one.
+    fn with_signal_name(&self, target: &Expression, scope: Option<&str>) -> Option<Expression> {
+        // The selects and members after the first name, outermost first.
+        let mut steps = Vec::new();
+        let mut base = target;
+        let first = loop {
+            let inner = match &base.kind {
+                ExprKind::Ident(h) => break Self::flat_ident_name(h, &self.module),
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Index { expr, .. } => expr,
+                ExprKind::RangeSelect(r) => &r.expr,
+                _ => return None,
+            };
+            steps.push(base);
+            base = inner;
+        };
+        let scoped = scope.map(|s| format!("{s}.{first}"));
+        let below_top = first.strip_prefix(self.module.name.as_str());
+        let below_top = below_top.and_then(|name| name.strip_prefix('.'));
+        let names_signal = |name: &str| self.cells_named(name).is_some();
+        let known = names_signal(&first) || scoped.as_deref().is_some_and(names_signal);
+        // The longest path that names a signal and the number of steps in it.
+        // After a name that is a signal itself, only a member can lead to
+        // another one: an index selects from it.
+        let longest = |start: &str| {
+            let mut name = start.to_string();
+            let mut found = (!known && names_signal(start)).then(|| (name.clone(), 0));
+            for (i, step) in steps.iter().rev().enumerate() {
+                let is_member = match &step.kind {
+                    ExprKind::MemberAccess(m) => {
+                        name = format!("{name}.{}", m.member.name);
+                        true
+                    }
+                    ExprKind::Index { index, .. } => {
+                        let params = Some(&self.module.parameters);
+                        let Some(index) =
+                            super::elaborate::const_eval_i64_with_params(index, params)
+                        else {
+                            break;
+                        };
+                        name = Self::elem_name(&name, &[index]);
+                        false
+                    }
+                    _ => break,
+                };
+                if (is_member || (!known && found.is_none())) && names_signal(&name) {
+                    found = Some((name.clone(), i + 1));
+                }
+            }
+            found
+        };
+        let starts = [scoped.as_deref(), Some(first.as_ref()), below_top];
+        let (name, used) = starts.into_iter().flatten().find_map(longest)?;
+        let signal = Self::flat_name_ident(name, base.span);
+        let rest = steps.iter().rev().skip(used);
+        Some(rest.fold(signal, |inner, step| {
+            let mut step = (*step).clone();
+            match &mut step.kind {
+                ExprKind::MemberAccess(m) => *m.expr = inner,
+                ExprKind::Index { expr, .. } => **expr = inner,
+                ExprKind::RangeSelect(r) => *r.expr = inner,
+                _ => unreachable!("collected above"),
+            }
+            step
+        }))
+    }
+
     /// The bits that a continuous assignment to `target`, whose names are
     /// looked up in `scope` first, drives, as `(signal, high, low)`. A select
     /// whose bits are not known before the run counts as all it selects from.
-    /// Empty when `target` names no signal.
-    fn driven_bits(&self, target: &Expression, scope: Option<&str>) -> Vec<(usize, u32, u32)> {
+    /// None when no signal is found for `target`, or for a part of it, and for
+    /// a whole unpacked structure whose members are not found.
+    fn driven_bits(
+        &self,
+        target: &Expression,
+        scope: Option<&str>,
+    ) -> Option<Vec<(usize, u32, u32)>> {
         let base = match &target.kind {
             ExprKind::Concatenation(parts) => {
-                return parts
-                    .iter()
-                    .flat_map(|part| self.driven_bits(part, scope))
-                    .collect();
+                let parts = parts.iter().map(|part| self.driven_bits(part, scope));
+                return Some(parts.collect::<Option<Vec<_>>>()?.concat());
             }
             ExprKind::Ident(_) => None,
             ExprKind::Paren(inner) => return self.driven_bits(inner, scope),
             ExprKind::MemberAccess(m) => Some(&m.expr),
             ExprKind::Index { expr, .. } => Some(expr),
             ExprKind::RangeSelect(r) => Some(&r.expr),
-            _ => return Vec::new(),
+            _ => return None,
         };
+        if let Some(target) = self.with_signal_name(target, scope) {
+            return self.driven_bits(&target, None);
+        }
         if let Some(bits) = self.stored_bits(target, scope) {
-            return bits;
+            return Some(bits);
         }
         if let Some(bits) = self.packed_index_bits(target, scope) {
-            return vec![bits];
+            return Some(vec![bits]);
         }
         if let Some(base) = base {
             return self.driven_bits(base, scope);
         }
         let mut names = HashSet::default();
         Self::collect_lhs_writes(target, &self.module, &mut names);
-        names
-            .iter()
-            .flat_map(|name| {
-                let scoped = scope.map(|s| format!("{s}.{name}"));
-                let cells = [scoped.as_deref(), Some(name.as_str())]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|n| self.cells_named(n));
-                cells.unwrap_or_default()
-            })
-            .map(|id| self.all_bits(id))
-            .collect()
+        let cells = names.iter().map(|name| {
+            let scoped = scope.map(|s| format!("{s}.{name}"));
+            [scoped.as_deref(), Some(name.as_str())]
+                .into_iter()
+                .flatten()
+                .find_map(|n| Some((self.cells_named(n)?, self.holds_members(n))))
+                .and_then(|(cells, holds_members)| (!holds_members).then_some(cells))
+        });
+        let cells = cells.collect::<Option<Vec<_>>>()?;
+        Some(
+            cells
+                .into_iter()
+                .flatten()
+                .map(|id| self.all_bits(id))
+                .collect(),
+        )
     }
 
     /// The signals of the elements of the unpacked array `name`. None when it
@@ -249,10 +368,11 @@ impl Simulator {
             .or_else(|| self.elem_cell(name, &[]).map(|id| id..id + 1))
     }
 
-    /// `driven_bits` of `ca`, in the scope its names belong to. Empty for a
-    /// port connection whose two sides are one signal, or one element of an
-    /// unpacked array (`collapse_array_port_nets`): it drives nothing.
-    fn cont_assign_bits(&self, ca: &FullContinuousAssignment) -> Vec<(usize, u32, u32)> {
+    /// `driven_bits` of `ca`, in the scope its names belong to: None when no
+    /// signal is found for its target. Empty for a port connection whose two
+    /// sides are one signal, or one element of an unpacked array
+    /// (`collapse_array_port_nets`): it drives nothing.
+    fn cont_assign_bits(&self, ca: &FullContinuousAssignment) -> Option<Vec<(usize, u32, u32)>> {
         let signal = |e: &Expression| match &e.kind {
             ExprKind::Ident(h) => {
                 let name = Self::flat_ident_name(h, &self.module);
@@ -265,7 +385,7 @@ impl Simulator {
         };
         let target = signal(&ca.lhs);
         if target.is_some() && target == signal(&ca.rhs) {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let scope = if ca.rhs_parent_scoped || self.names_top_level_signal(&ca.lhs) {
             None
@@ -306,6 +426,9 @@ impl Simulator {
         // its first element: two of them share all bits.
         let mut whole_arrays: HashMap<usize, usize> = HashMap::default();
         let mut others: Vec<FullContinuousAssignment> = Vec::new();
+        // Targets for which no signal is found: any other driver can share bits
+        // with them.
+        let mut unknown: Vec<Expression> = Vec::new();
         // The nested selects first: they give the signals to look for.
         for ca in cas {
             let array = match ca {
@@ -314,8 +437,13 @@ impl Simulator {
                 }
                 ContinuousAssignment::PlainLink { .. } => None,
                 ContinuousAssignment::Full(f) if self.is_nested_select_target(&f.lhs) => {
-                    for (id, hi, lo) in self.cont_assign_bits(f) {
-                        ranges.entry(id).or_default().push((hi, lo));
+                    match self.cont_assign_bits(f) {
+                        Some(bits) => {
+                            for (id, hi, lo) in bits {
+                                ranges.entry(id).or_default().push((hi, lo));
+                            }
+                        }
+                        None => unknown.push(f.lhs.clone()),
                     }
                     None
                 }
@@ -348,23 +476,30 @@ impl Simulator {
             let ca = p.materialize_ref(&self.module.parameters).into_full();
             *nested = self.is_nested_select_target(&ca.lhs);
             if *nested {
-                for (id, hi, lo) in self.cont_assign_bits(&ca) {
-                    ranges.entry(id).or_default().push((hi, lo));
+                match self.cont_assign_bits(&ca) {
+                    Some(bits) => {
+                        for (id, hi, lo) in bits {
+                            ranges.entry(id).or_default().push((hi, lo));
+                        }
+                    }
+                    None => unknown.push(ca.lhs),
                 }
             } else if let Some(cells) = self.whole_array(&ca) {
                 *whole_arrays.entry(cells.start).or_default() += 1;
             }
         }
-        let of_whole_arrays = whole_arrays.values().filter(|&&n| n > 1).sum();
+        let of_whole_arrays: usize = whole_arrays.values().filter(|&&n| n > 1).sum();
         if ranges.is_empty() {
-            return of_whole_arrays;
+            return of_whole_arrays + unknown.len();
         }
         // Then the other drivers of these signals.
         for ca in cas {
             let may_drive = match ca {
-                ContinuousAssignment::PlainLink { lhs, .. } => self
-                    .cells_named(lhs.as_str())
-                    .is_none_or(|cells| Self::holds_any(&ranges, &cells)),
+                ContinuousAssignment::PlainLink { lhs, .. } => {
+                    self.cells_named(lhs.as_str()).is_none_or(|cells| {
+                        self.holds_members(lhs.as_str()) || Self::holds_any(&ranges, &cells)
+                    })
+                }
                 ContinuousAssignment::Full(f) => {
                     !self.is_nested_select_target(&f.lhs) && self.may_drive(&f.lhs, &ranges)
                 }
@@ -378,8 +513,12 @@ impl Simulator {
                 others.push(p.materialize_ref(&self.module.parameters).into_full());
             }
         }
-        for ca in &others {
-            for (id, hi, lo) in self.cont_assign_bits(ca) {
+        for ca in others {
+            let Some(bits) = self.cont_assign_bits(&ca) else {
+                unknown.push(ca.lhs);
+                continue;
+            };
+            for (id, hi, lo) in bits {
                 if let Some(ranges) = ranges.get_mut(&id) {
                     ranges.push((hi, lo));
                 }
@@ -409,7 +548,11 @@ impl Simulator {
                 let name = self.name_for_id(id);
                 eprintln!("[COMPILE_FAIL_SAMPLE] {count} drivers share bits of {name}");
             }
+            for target in unknown.iter().take(5) {
+                let target = self.expr_snippet_in(target, None);
+                eprintln!("[COMPILE_FAIL_SAMPLE] no signal found for the target {target}");
+            }
         }
-        of_whole_arrays + counts.iter().map(|&(count, _)| count).sum::<usize>()
+        unknown.len() + of_whole_arrays + counts.iter().map(|&(count, _)| count).sum::<usize>()
     }
 }

@@ -10053,11 +10053,24 @@ impl Simulator {
                 } => {
                     let unsigned = source.cast.is_some()
                         && [then_expr, else_expr].iter().any(|arm| {
+                            if self.sign_needs_call(arm) {
+                                return true;
+                            }
+                            let signed = self.expression_signed_hint(arm).or_else(|| {
+                                // §7.10.2: a pop has the type of the queue's element.
+                                let ExprKind::Call(call) = &Self::unparen(arm).kind else {
+                                    return None;
+                                };
+                                let (queue, method) = Self::split_trailing_member(&call.func)?;
+                                matches!(method.as_str(), "pop_front" | "pop_back").then_some(())?;
+                                let element = ExprKind::Index {
+                                    expr: Box::new(queue),
+                                    index: Box::new(Self::int_lit_expr(0, arm.span)),
+                                };
+                                self.expression_signed_hint(&Expression::new(element, arm.span))
+                            });
                             // An arm with a call whose sign isn't known counts as unsigned.
-                            self.sign_needs_call(arm)
-                                || !self
-                                    .expression_signed_hint(arm)
-                                    .unwrap_or_else(|| Self::cond_expr_is_effect_free(arm, false))
+                            !signed.unwrap_or_else(|| Self::cond_expr_is_effect_free(arm, false))
                         });
                     source.selected = Some(unsigned || source.selected == Some(true));
                     match self.uncaptured(|me| me.eval_expr(condition).is_nonzero()) {

@@ -568,6 +568,19 @@ impl Simulator {
             || ew.hook_rebuilds < 64 + self.settle_calls / 1024
     }
 
+    /// §9.4.3: give each restored waiter of `cond_waiter_polled` the state
+    /// that parking it under `XEZIM_COND_GATE=0` would have: no gate. The
+    /// waiters with a gate of another kind have it in every mode and keep it.
+    /// Called before `rehook_cond_waiter_signals` indexes the gates. In the
+    /// other direction nothing is needed: a waiter saved without a gate is
+    /// evaluated in the next drain and gets one as it parks again.
+    pub(super) fn ungate_polled_cond_waiters(&mut self) {
+        for (pid, _) in self.cond_waiter_polled.drain() {
+            self.cond_waiter_sig_gate.remove(&pid);
+            self.cond_waiter_gate.insert(pid, None);
+        }
+    }
+
     /// Re-hook and re-index restored signal-gated condition waiters after
     /// checkpoint deserialization (`EventWaiters::deserialize` resets `watch`
     /// and `hooked`).

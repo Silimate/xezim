@@ -1342,6 +1342,10 @@ impl Simulator {
         self.gate_lane_valid = false;
         // §9.4.2: the clock-tree memo waits until the restored copies agree.
         self.edge_group_resync = true;
+        // The saving run may have used another `XEZIM_COND_GATE`.
+        if self.cond_gate_mode == 0 {
+            self.ungate_polled_cond_waiters();
+        }
         self.rehook_cond_waiter_signals();
         self.build_mux_guards();
         self.method_plans.borrow_mut().clear();

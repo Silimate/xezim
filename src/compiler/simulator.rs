@@ -389,7 +389,7 @@ thread_local! {}
 // local typed by a type parameter has the bound type's width (§8.10, §8.25, §13.4.3, §20.6.2).
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25b;
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a260;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -408,6 +408,20 @@ type ElemStructRows = Vec<(
     Vec<(String, Value)>,
     std::rc::Rc<crate::ast::types::StructUnionType>,
 )>;
+
+/// §8.25: the packed width of a property in the objects of one
+/// specialization (`respec_packed_width`).
+struct SpecPropWidth {
+    /// The class that declares the property.
+    class: String,
+    prop: String,
+    /// The objects' value of each parameter `instance_value_param_names`
+    /// lists for `class`, or `None` for one they do not hold. Whole values,
+    /// not their digits: `3'd5` and `8'd5` size `[$bits(P)-1:0]` differently.
+    params: Vec<Option<Value>>,
+    /// `None`: the declared width stands.
+    width: Option<u32>,
+}
 
 /// Depth at which `run_process_stmts` loop handlers switch from recursing to
 /// trampolining via the event queue. ~2.9KB/frame overflows an 8MB stack near
@@ -973,7 +987,7 @@ macro_rules! write_sig {
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs30";
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs35";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1803,6 +1817,10 @@ pub struct Simulator {
     /// assertions (see `pure_code`).
     #[serde(skip)]
     pure_stats: pure_code::PureStats,
+    /// `[PROF] pure_exprs sampled_operand`: the compiled operands and gates
+    /// of sampled-value functions (see `pure_code`).
+    #[serde(skip)]
+    pure_stats_op: pure_code::PureStats,
     /// §16.9.5 (#1717): for each sequence-monitor site (`kind == 3`), the
     /// canonical event name its match fires (`fire_named_event`), keyed by
     /// the site's `stat_key`. Not saved: monitors re-register on restore.
@@ -2705,10 +2723,17 @@ pub struct Simulator {
     /// depend on a parameter? `fit_class_prop` runs on every property store,
     /// so the common answer (`false`) is memoized to one hash lookup.
     spec_prop_is_dyn: std::cell::RefCell<HashMap<String, HashMap<String, bool>>>,
-    /// Memo for `respec_packed_width`: `(declaring_class, property,
-    /// parameter-binding fingerprint)` → re-resolved width, so the packed
-    /// range is const-eval'd once per specialization instead of per store.
-    spec_prop_width_cache: std::cell::RefCell<HashMap<(String, String, String), Option<u32>>>,
+    /// Memo for `respec_packed_width`, so a packed range is const-eval'd once
+    /// per specialization instead of per store. Keyed by the hash of what a
+    /// row holds; a row answers only for the same class, property and values.
+    /// Not in a checkpoint: a restored run fills it again.
+    #[serde(skip)]
+    spec_prop_width_cache: std::cell::RefCell<HashMap<u64, Vec<SpecPropWidth>>>,
+    /// Parameter values copied into that memo, for the profile
+    /// (`[PROF] spec_width_param_copies`). A store that finds its row copies
+    /// none.
+    #[serde(skip)]
+    spec_width_param_copies: Cell<u64>,
     /// `static_cell_width` per static cell key (class tables are fixed at
     /// run time, and a key names one specialization).
     static_cell_width_cache: std::cell::RefCell<HashMap<String, Option<(u32, bool)>>>,
@@ -4155,6 +4180,9 @@ pub struct Simulator {
     /// path clones `self.module.parameters`.
     #[serde(skip)]
     param_table_rows_copied: std::cell::Cell<u64>,
+    /// §8.23: how often a name was looked for in every class of the design.
+    #[serde(skip)]
+    class_table_scan_count: std::cell::Cell<u64>,
     /// §13.5: the slice and selected-element actuals of the `output`,
     /// `inout` and `ref` array formals of the calls running now, by caller
     /// key (`bind_slice_array_arg`, `bind_selected_array_arg`): each formal

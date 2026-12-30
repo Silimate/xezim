@@ -1005,3 +1005,4 @@ mod constraint_and_bin_sets;
 mod struct_member_nested_collections;
 mod typedef_array_formals;
 mod local_struct_hides_collection;
+mod spec_width_by_value;

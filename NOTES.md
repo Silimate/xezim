@@ -412,6 +412,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   store wrote every value parameter of the class out as decimal text to look
   the width up, so in a class with a structure of 8,000 bits as a parameter
   one store took some 20 ms.
+* An element of an instance array whose input port is connected to a bit of a
+  replication (`.clk({4{clk}})`) reads the port's own net again (§23.3.3.5,
+  §11.4.12.1). A process that waited for the port waited for a select of the
+  replication instead, which was evaluated at every wake-up.
+  (Silimate/xezim-core#88)
 
 **Coverage**
 

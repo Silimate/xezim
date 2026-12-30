@@ -294,9 +294,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   of a select has x or z bits or is out of the range (§11.5.1), the interpreter
   evaluates the boolean (`index_value`), and at one where a `$past` has another
   gate than its history does, because another use of the named property set it
-  (`gate_changed`, §16.9.3). The first four runs of a program also run the
-  interpreter; a disagreement leaves the boolean there, prints `[PURE-DIVERGE]`
-  and counts in `audit_off`.
+  (`gate_changed`, §16.9.3), or a value of another width or sign than the
+  program was built for (`sampled_type`). The first four runs of a program also
+  run the interpreter; a disagreement leaves the boolean there, prints
+  `[PURE-DIVERGE]` and counts in `audit_off`.
   `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…
   refused=… evals_compiled=… evals_interpreted=… audit_off=…` and the
   booleans and evaluations left to the interpreter by reason;

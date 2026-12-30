@@ -48,7 +48,11 @@
 //! named property in one scope share a watch, and each evaluation of the call
 //! gives it that use's gate. The watch's gate stays with the interpreter from
 //! its first change on. A `$past` whose watch samples another use's operand
-//! stays there altogether (`other_operand`). The copy of a boolean that a
+//! stays there altogether (`other_operand`). A program takes the width and
+//! the sign of a `$past` from the text of its operand. Its value has those of
+//! the sample; where they differ (`{cb.s.hi, 1'b1}`: the width of `cb.s.hi`
+//! is not on file), the interpreter evaluates the boolean at this tick, which
+//! counts under `sampled_type`. The copy of a boolean that a
 //! property with a future sampled-value function makes for one tick
 //! (`sva_fold_edge`) is evaluated once, so it is not compiled; its
 //! evaluations count under `folded`. The first `COND_AUDIT_EVALS` runs of a
@@ -152,10 +156,12 @@ pub(super) struct SampledInput {
     operand: Expression,
     /// `$past`'s number of ticks.
     n: usize,
-    /// `$past`'s width, and its value's before the history reaches back
-    /// `n` ticks with no default kept.
+    /// `$past`'s width as its operand's text gives it, and its value's
+    /// before the history reaches back `n` ticks with no default kept.
     width: u32,
-    /// Whether `$past` is signed (its operand's sign, §16.9.3).
+    /// Whether `$past` is signed (its operand's sign, §16.9.3), also as the
+    /// text gives it. A sample can have another width or sign
+    /// (`SAMPLED_TYPE`).
     signed: bool,
     /// The `$past` calls in the call, itself included: each one's watch and
     /// gate. Reading the value evaluates those in the operand at a tick where
@@ -201,14 +207,16 @@ impl Clone for PureCode {
 /// The reasons with a fixed index in `PureStats::reasons`: a boolean copied
 /// for one tick (`PureCode::folded`), a boolean the audit sent back to the
 /// interpreter, any reason met when the table is full, a select whose
-/// index was unknown or out of the range (`SelectCheck`), and a `$past` gate
-/// that another use of the same `$past` changed (`set_past_gate`). All but
-/// `OTHER` count evaluations but no refused boolean.
+/// index was unknown or out of the range (`SelectCheck`), a `$past` gate
+/// that another use of the same `$past` changed (`set_past_gate`), and a
+/// `$past` whose value has another width or sign than the program was built
+/// for. All but `OTHER` count evaluations but no refused boolean.
 const FOLDED: u8 = 0;
 const AUDIT_OFF: u8 = 1;
 const OTHER: u8 = 2;
 const INDEX_VALUE: u8 = 3;
 const GATE_CHANGED: u8 = 4;
+const SAMPLED_TYPE: u8 = 5;
 
 impl PureCode {
     /// The code of a boolean that `sva_fold_edge` copied for one tick of a
@@ -281,6 +289,7 @@ impl Default for PureStats {
                 "other",
                 "index_value",
                 "gate_changed",
+                "sampled_type",
             ]
             .map(|why| (why, 0, 0))
             .to_vec(),
@@ -419,7 +428,11 @@ impl Simulator {
         }
         if i.name == "$past" {
             let (_, past) = self.sampled_cur_and_past(i.widx, &i.operand, i.n);
-            return past.unwrap_or_else(|| Value::new(i.width));
+            return past.unwrap_or_else(|| {
+                let mut x = Value::new(i.width);
+                x.is_signed = i.signed;
+                x
+            });
         }
         let (cur, prev) = self.sampled_cur_and_past(i.widx, &i.operand, 1);
         if Self::sampled_change_fn(i.name, &cur, prev.as_ref()) {
@@ -603,7 +616,8 @@ impl Simulator {
 
     /// The value of `prog` now, or why the interpreter has to evaluate the
     /// expression (an index in `PureStats::reasons`): a select's index has x
-    /// or z bits or is out of the range (`SelectCheck`), or the watch of a
+    /// or z bits or is out of the range (`SelectCheck`), a `$past` has a
+    /// value of another width or sign than its register, or the watch of a
     /// `$past`, one inside another's operand included, has the gate of
     /// another use of the property it is written in.
     /// The interpreter then gives the watch this `$past`'s gate, but only if
@@ -621,6 +635,10 @@ impl Simulator {
             .iter()
             .map(|i| self.sampled_input_value(i, prog.input_site))
             .collect();
+        let mut past = prog.inputs.iter().zip(&inputs);
+        if past.any(|(i, v)| i.name == "$past" && (v.width, v.is_signed) != (i.width, i.signed)) {
+            return Err(SAMPLED_TYPE);
+        }
         let in_range = prog.selects.iter().all(|s| {
             let mut index = match &s.index {
                 SelectIndex::Signal(id) => self.signal_table[*id].clone(),

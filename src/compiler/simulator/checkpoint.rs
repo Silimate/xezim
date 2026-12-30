@@ -125,7 +125,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
 // §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xb8";
+// §9.4.3, §14.13: Simulator::cond_waiter_polled and ::cond_waiter_checks.
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xbe";
 
 #[derive(Default)]
 struct Session {
@@ -1671,7 +1672,9 @@ checkpoint_state!(
     cond_read_union_dirty,
     cond_repass_recheck,
     cond_waiter_conditions,
+    cond_waiter_checks,
     cond_waiter_gate,
+    cond_waiter_polled,
     cond_waiter_reads,
     cond_waiter_rechecks,
     cond_waiter_sig_gate,

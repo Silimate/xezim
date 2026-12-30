@@ -596,6 +596,7 @@ impl Simulator {
     #[inline]
     pub(super) fn unindex_cond_waiter(&mut self, pid: usize) {
         self.cond_waiter_gate.remove(&pid);
+        self.cond_waiter_polled.remove(&pid);
         self.cond_waiter_reads.remove(&pid);
         self.cond_read_union_dirty = true;
         if let Some(sigs) = self.cond_waiter_sig_gate.remove(&pid) {

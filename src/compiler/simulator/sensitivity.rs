@@ -7303,10 +7303,20 @@ impl Simulator {
     pub(super) fn park_condition_waiter(&mut self, pid: usize, cont: ProcCont, cond: &Expression) {
         let mut reads = HashSet::default();
         Self::collect_condition_read_names(cond, &mut reads);
-        let gate = self.cond_gate_for(cond, &reads);
+        // A gate that rests on `cond_polled_operand` counts only when asked for.
+        let usable = |sim: &Self| sim.cond_gate_mode != 0 || !sim.cond_polled_operand.get();
+        self.cond_polled_operand.set(false);
+        let gate = self.cond_gate_for(cond, &reads).filter(|_| usable(self));
+        let signal_gate = if gate.is_some() {
+            None
+        } else {
+            self.cond_polled_operand.set(false);
+            self.cond_signal_gate(cond).filter(|_| usable(self))
+        };
         if let Some(bits) = gate {
             self.cond_waiter_gate.insert(pid, Some(bits));
-        } else if let Some((sig_ids, extra_bits)) = self.cond_signal_gate(cond) {
+            self.note_polled_waiter(pid);
+        } else if let Some((sig_ids, extra_bits)) = signal_gate {
             let can_hook = !self.settling
                 && (sig_ids.iter().all(|&id| self.waiter_signal_hooked(id))
                     || self.may_hook_waiter_signal());
@@ -7321,6 +7331,7 @@ impl Simulator {
                 self.cond_waiter_sig_gate
                     .insert(pid, sig_ids.into_boxed_slice());
                 self.cond_waiter_gate.insert(pid, extra_bits);
+                self.note_polled_waiter(pid);
             } else {
                 self.cond_waiter_gate.insert(pid, None);
             }
@@ -7331,6 +7342,15 @@ impl Simulator {
         self.cond_read_union_dirty = true;
         self.cond_waiter_conditions.insert(pid, cond.clone());
         self.condition_waiters.push((pid, cont));
+    }
+
+    /// The gate just built for waiter `pid` holds: if it rests on an operand
+    /// that used to leave a wait ungated, the waiter keeps its old place in
+    /// the time step (`cond_waiter_polled`).
+    fn note_polled_waiter(&mut self, pid: usize) {
+        if self.cond_polled_operand.get() {
+            self.cond_waiter_polled.insert(pid, false);
+        }
     }
 
     /// Resolve a `wait(expr)` condition that `cond_gate_for` declined into a
@@ -7656,8 +7676,13 @@ impl Simulator {
             );
         }
 
-        // §14.13: an element of an array clocking input changes with its
-        // sample, not with the net.
+        // §14.13: a clocking input changes with its sample, not with the net.
+        if let Some(id) = self.clocking_sample_signal(e) {
+            self.cond_polled_operand.set(true);
+            sig_ids.push(id);
+            return true;
+        }
+        // An element of an array clocking input has a sample of its own.
         if let Some((terms, _)) = self.clocking_array_event(e, EdgeKind::AnyEdge, None) {
             for term in &terms {
                 let Some(&id) = self.signal_name_to_id.get(term.signal_name.as_str()) else {
@@ -8530,6 +8555,23 @@ impl Simulator {
             || self.dyn_name_lookup(n).is_some()
     }
 
+    /// §7.5, §7.10: `n` is a queue or a dynamic array declared by the running
+    /// subroutine, whose storage is `@n#<id>` in the signal map, so that every
+    /// write to it notes `n`, under whatever name a callee or a fork child
+    /// knows it. `false` for a `ref` argument that stands for another name,
+    /// for a static one (its storage is named after the subroutine), for an
+    /// associative array and for rows of collections, whose tables are
+    /// written without a note.
+    fn cond_local_sequence(&self, n: &str) -> bool {
+        self.dyn_name_lookup(n).is_some_and(|key| {
+            let own = key.strip_prefix('@').and_then(|k| k.rsplit_once('#'));
+            own.is_some_and(|(name, _)| name == n)
+                && (self.has_queue_var(key) || self.has_dynamic_array(key))
+                && !self.has_assoc_entry(key)
+                && !self.local_coll_shapes.contains_key(key)
+        })
+    }
+
     /// `cond_gate_for`'s operand check.
     pub(super) fn cond_operand_gated(&self, e: &Expression, this_h: usize, this_cls: &str) -> bool {
         let this_member = |n: &str| {
@@ -8578,6 +8620,13 @@ impl Simulator {
                     return false;
                 }
                 let head = h.path[0].name.name.as_str();
+                if h.path.len() == 1 && self.cond_local_sequence(head) {
+                    self.cond_polled_operand.set(true);
+                    return h.path[0]
+                        .selects
+                        .iter()
+                        .all(|x| self.cond_operand_gated(x, this_h, this_cls));
+                }
                 if ref_formal(head) {
                     return false;
                 }

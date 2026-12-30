@@ -199,6 +199,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* A name that is a variable where it is used (§23.9) is read as one wherever
+  compiled code looks for a constant, also when the top module, a package
+  imported with a wildcard or another instance has a parameter of that name:
+  an index or a bound (`v[SEL]`), a case label, the exponent of `**`, the left
+  operand of `&&`. So is a formal, a loop variable, a structure member
+  (`s.EN`) or a class property. The parameter's value was used: with
+  `parameter SEL = 0` in the top module, `v[SEL]` in a module with a `SEL` of
+  its own read `v[0]`.
+* An array element whose index is a member of a variable (`un[s.LO]`, §9.2.2.2.1)
+  is read again when the member changes, also when some parameter is named like
+  the member. The index was taken for the parameter.
 * A property whose packed range reads a class parameter (`logic [W-1:0] v`)
   has its own width in each specialization (§8.25). The width was remembered
   under the text of the parameter values, so `3'd5` and `8'd5`, or a signed
@@ -410,6 +421,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   store wrote every value parameter of the class out as decimal text to look
   the width up, so in a class with a structure of 8,000 bits as a parameter
   one store took some 20 ms.
+* An element of an instance array whose input port is connected to a bit of a
+  replication (`.clk({4{clk}})`) reads the port's own net again (§23.3.3.5,
+  §11.4.12.1). A process that waited for the port waited for a select of the
+  replication instead, which was evaluated at every wake-up.
+  (Silimate/xezim-core#88)
 
 **Coverage**
 

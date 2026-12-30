@@ -621,8 +621,11 @@ struct FormalMember {
     /// (`logic [3:0][4:0] sh`), outermost first: a select on it picks an
     /// element (`compile_formal_member_elem`), not a bit.
     elems: Option<Box<[(i64, i64)]>>,
-    /// The struct is 2-state: an out-of-range element reads 0, not x.
+    /// The member is 2-state: an out-of-range element reads 0, not x.
     two_state: bool,
+    /// §7.2.1: a 2-state member of a 4-state struct: its bits in the formal's
+    /// register can hold x or z, which a read turns into 0.
+    drop_xz: bool,
 }
 
 /// Where the bits of a formal's struct member are: in the struct formal's
@@ -1265,6 +1268,12 @@ pub struct BytecodeCompiler<'a> {
     /// continuous-assignment compile sites, where it is safe: an
     /// assignment's reads come from its expression, not its compiled stream.
     cov_fallback: bool,
+    /// §6.6.1: some continuous assignments of the design drive the same bits
+    /// and are not resolved into one driver, so the one that runs last wins
+    /// (`Simulator::count_unresolved_drivers`). The order depends on what is
+    /// compiled. The lowerings that read this field then decline, and the
+    /// design keeps the order, and so the values, that it has without them.
+    unresolved_drivers: bool,
     /// Compiling a process loop (`try_exec_process_loop_bytecode`), the one
     /// site that takes the forms gated on it; methods, comb and edge blocks
     /// keep their own rules.
@@ -1707,6 +1716,7 @@ impl<'a> BytecodeCompiler<'a> {
             loop_index_bounds: HashMap::default(),
             allow_expr_fallback: false,
             cov_fallback: false,
+            unresolved_drivers: false,
             process_loop: false,
             urandom_rhs: 0,
             tasks: None,
@@ -2104,6 +2114,11 @@ impl<'a> BytecodeCompiler<'a> {
     /// See `cov_fallback`.
     pub fn set_cov_fallback(&mut self, on: bool) {
         self.cov_fallback = on;
+    }
+
+    /// See `unresolved_drivers`.
+    pub fn set_unresolved_drivers(&mut self, on: bool) {
+        self.unresolved_drivers = on;
     }
 
     /// See `process_loop`.

@@ -199,6 +199,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* A member of an element of a packed array (`q[2].aw.neg`) counts with its
+  declared width and sign in the expression around it (§11.6.1, §11.8.1).
+  `w < (~q[2].aw.neg)` inverted the one bit before it was extended, and
+  `c ? (q[1].len | s) : (~s)` inverted 16 bits of a 32-bit expression. And
+  `p[k].f`, or `p[k].f[j]`, of a 2-state array reads 0, not x, when an index
+  is out of range (§7.4.6). An assignment that is still interpreted, such as
+  one that reads a struct with both 2-state and 4-state members this way,
+  keeps the faults.
 * A name that is a variable where it is used (§23.9) is read as one wherever
   compiled code looks for a constant, also when the top module, a package
   imported with a wildcard or another instance has a parameter of that name:
@@ -402,6 +410,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the interpreter, and so does a frame of the process around the loop: a
   branch of a fork, or an outer `for` that is interpreted and declares its
   own variable. (Silimate/xezim#685)
+* A continuous assignment that writes or reads a member of an element of a
+  packed array of packed structs (`assign rs[i].d = rq[i].aw.addr;`), or
+  selects from an array member of one (`q[i].pg[j][k]`), and a port connected
+  to such a member, is compiled (§10.3.2, §23.3.3, §7.4.1).
+  So is a call that passes a packed struct with 2-state and 4-state members
+  to a function that only reads it (`f(Cfg, addr)`, §7.2.1), a function with
+  a `case inside` over constant ranges (§12.5.4), and `P && f(x)` when the
+  constant left operand decides the result (§11.4.7). Each ran on the
+  interpreter whenever an operand changed. A design with overlapping drivers
+  of such a member, which are not resolved yet (§6.6.1), keeps interpreting
+  them; `XEZIM_COMPILE_FAIL_STATS=1` counts those drivers.
 * A store to a property whose packed range reads a class parameter copies no
   parameter value once its specialization's width is known (§8.25). Each
   store wrote every value parameter of the class out as decimal text to look

@@ -253,6 +253,22 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* The receiver of a member access (`peer.v`, `q[i].v`) is looked for among
+  the typedefs and static arrays of every class only when some class declares
+  one of that name (§8.23). Each class of a design asked every other class
+  once for each such name, and an interpreted `q[i].v` asked them all at each
+  read. In a design of 4,000 classes that was 0.3 s of 4.2 s for 40,000 such
+  reads.
+* A `typedef` in a method body that names the type it named the last time
+  leaves the design's type tables alone, and with them what is kept from
+  them: the plans of method calls, structure layouts, the names of collection
+  members (§6.18). Each run of the typedef dropped all of that, and building
+  it again takes time in proportion to the number of classes. Every copy or
+  comparison of an object with UVM field macros runs such a typedef. In a
+  design of 4,000 classes, 2,000 calls of an interpreted method with one took
+  2.5 s and now take 0.6 s. An enum, a structure, an array typedef and a type
+  that names a type parameter, a parameterized class or another typedef are
+  still entered each time.
 * The booleans of a concurrent assertion's sequences are compiled to
   bytecode the first time they are evaluated, and later evaluations run the
   program (§16.7, Silimate/xezim#684). The interpreter resolved every

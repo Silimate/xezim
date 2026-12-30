@@ -45,6 +45,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §7.4.2). Compiled, it padded the value to 1,024 bits, so `%s` printed up to
   127 spaces before it. A store in a clocked block with constant indices
   (`s[1][1] = v`, `s[1][1] <= v`) still pads. (Silimate/xezim#685)
+* A select or a member of a name of several parts in an assertion's boolean
+  reads what the name means where the module has a variable with the last
+  part's name: `cb.d[0]` the last sample of a clocking block (§14.4),
+  `S::d[0]` a class's static property (§8.9), `vif.d[0]` the signal of the
+  instance a virtual interface refers to (§25.9), `{2{st.next}}` the enum
+  method (§6.19.5). Compiled, it read the module's `d` when both had the same
+  value at the first four evaluations (§16.7, §23.8, Silimate/xezim#700). The
+  interpreter evaluates such a boolean; `refused` counts it under
+  `clocking_variable` or `other_name`. A whole `cb.d` is read as before.
 * In a design with a clocking block, a concurrent assertion reads a member of
   a packed structure that arrives through a port. It read the whole structure
   (§23.3.3, §16.5.1, issue #691).

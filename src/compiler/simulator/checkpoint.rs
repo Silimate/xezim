@@ -125,8 +125,9 @@ use serde::ser::{SerializeSeq, Serializer};
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
 // §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
+// §9.4.3, §14.13: Simulator::cond_waiter_polled and ::cond_waiter_checks.
 // §8.25: the widths of properties per specialization are no longer saved.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xc0";
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xbe";
 
 #[derive(Default)]
 struct Session {
@@ -1341,6 +1342,10 @@ impl Simulator {
         self.gate_lane_valid = false;
         // §9.4.2: the clock-tree memo waits until the restored copies agree.
         self.edge_group_resync = true;
+        // The saving run may have used another `XEZIM_COND_GATE`.
+        if self.cond_gate_mode == 0 {
+            self.ungate_polled_cond_waiters();
+        }
         self.rehook_cond_waiter_signals();
         self.build_mux_guards();
         self.method_plans.borrow_mut().clear();
@@ -1673,7 +1678,9 @@ checkpoint_state!(
     cond_read_union_dirty,
     cond_repass_recheck,
     cond_waiter_conditions,
+    cond_waiter_checks,
     cond_waiter_gate,
+    cond_waiter_polled,
     cond_waiter_reads,
     cond_waiter_rechecks,
     cond_waiter_sig_gate,

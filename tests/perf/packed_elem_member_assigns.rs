@@ -144,26 +144,35 @@ fn a_design_with_shared_bits_keeps_its_interpreted_assigns() {
 s0: 73 0e7f | 1829 1354 | e f | 73 73 | 73 | 60a66a8e7f
 x0: 9aab | 9aab 9aab 9aab | 9aab9aab
 u0: 39fdcff8297373739aab9aab9a
+p0: abababababababababab
+r0: ababab
 s1: 35 1cfe | 1052 06a8 | c e | 35 35 | 35 | 4148d506a8
 x1: b99a | b99a b99a b99a | b99ab99a
 u1: 73f8d51052e73535359ab99ab9
+p1: 9a9a9a9a9a9a9a9a9a9a
+r1: 9a9a9a
 s2: 43 0b7d | 087b 19fc | a d | 43 43 | 43 | 21ef3f887b
 x2: d889 | d889 d889 d889 | d889d889
 u2: 2df50f687b5b4343cf89d889d8
+p2: 89898989898989898989
+r2: 898989
 s3: 9f 19fc | 00a4 0d50 | 8 c | 9f 9f | 9f | 0291aa13f8
 x3: f778 | f778 f778 f778 | f778f778
 u3: 67f27f00a4cf9f9f6a78f778f7
+p3: 78787878787878787878
+r3: 787878
 SHARED_ELEMENT_DRIVERS_DONE",
     );
-    // Eighteen pairs; the assignments to `d` share nothing, nor do the first
-    // parts of the vectors and members, or the last assignments of `wholes`.
-    // The other counts are those of a build without the lowerings this file is
-    // about.
+    // Twenty-three pairs, and the streaming concatenation and the pattern for
+    // an array of structures, which count without a search for another driver.
+    // The assignments to `d` share nothing, nor do the first parts of the
+    // vectors and members, or the last assignments of `wholes`. The other
+    // counts are those of a build without the lowerings this file is about.
     for count in [
-        "36 drivers share bits with another one",
+        "48 drivers share bits with another one",
         " 17 Expr_MemberAccess",
         " 3 blocking_target_member_access",
-        " 7 blocking_target\n",
+        " 9 blocking_target\n",
     ] {
         assert!(text.contains(count), "missing `{count}` in:\n{text}");
     }
@@ -176,13 +185,13 @@ fn drivers_of_other_elements_share_nothing() {
         &text,
         "\
 e0: fedcba98a765432102 | 89abcdef1 012345679 765432100 fedcba988 | cdef 4567 | 59def 59def 8ccef 8ccef
-v0: cdef 4567 | efcd 6745 | cdef 4567 | 337bfbf360 1159d9d160 | aa
+v0: cdef 4567 | efcd 6745 | cdef 4567 | 337bfbf360 1159d9d160 | aa 4567 00
 e1: d950c8431048d159e7 | 26af37bc2 048d159e6 d950c8433 fb72ea617 | 37bc 159e | 67bbc 67bbc 2b7dc 2b7dc
-v1: 37bc 159e | bc37 9e15 | 37bc 159e | 0def2f0dd9 0567a78559 | a9
+v1: 37bc 159e | bc37 9e15 | 37bc 159e | 0def2f0dd9 0567a78559 | a9 159e ff
 e2: f8091a2b63c4d5e766 | c3b2a1895 07f6e5d45 3c4d5e764 f8091a2b4 | a189 e5d4 | 75189 75189 ca289 ca289
-v2: a189 e5d4 | 89a1 d4e5 | a189 e5d4 | 2862626852 3975353952 | 6c
+v2: a189 e5d4 | 89a1 d4e5 | a189 e5d4 | 2862626852 3975353952 | 6c e5d4 00
 e3: 9f49f4a950b60b60b3 | 60b60b566 0b60b60b2 9f49f4a97 f49f49f43 | 0b56 b60b | 82f56 82f56 68976 68976
-v3: 0b56 b60b | 560b 0bb6 | 0b56 b60b | 02d59582cb 2d82c2ed8b | e0
+v3: 0b56 b60b | 560b 0bb6 | 0b56 b60b | 02d59582cb 2d82c2ed8b | e0 b60b ff
 SEPARATE_ELEMENT_DRIVERS_DONE",
     );
     assert!(!text.contains("drivers share bits"), "{text}");

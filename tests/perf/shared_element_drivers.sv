@@ -3,6 +3,9 @@
 // an element of a net with two packed dimensions, or of an element of an
 // unpacked array, or that drive one unpacked array as a whole. The two always
 // drive equal values here, so the net has that value whichever runs last.
+// One target of each pair in module `paths` is named through a generate block,
+// an array of instances, an array of interfaces or `$root`, or is a streaming
+// concatenation. The last is not printed: such a target gets no value yet.
 package p;
   typedef struct packed {
     logic [7:0] len;
@@ -20,6 +23,10 @@ package p;
     logic [15:0] vec;
     logic [1:0][7:0] bytes;
   } split_t;
+  typedef struct {
+    logic [1:0][7:0] v;
+    logic [7:0] n[2];
+  } record_t;
 endpackage
 
 module source (
@@ -92,6 +99,72 @@ module wholes
   assign mem[6] = rq[1].aw.len;
 endmodule
 
+interface lane_if;
+  logic [1:0][7:0] v;
+endinterface
+
+module lane (
+    input logic [7:0] i,
+    output logic [15:0] o
+);
+  wire [1:0][7:0] v;
+  assign v[0] = i;
+  assign v[1] = i;
+  assign o = v;
+endmodule
+
+module paths (
+    input logic [7:0] i,
+    output logic [79:0] all
+);
+  for (genvar g = 0; g < 2; g++) begin : block
+    wire [1:0][7:0] v;
+    assign v[0] = i;
+    assign v[1] = i;
+  end
+  assign block[1].v[1][3:0] = i[3:0];
+  lane u_lane[2] (.i(i), .o(all[31:0]));
+  assign u_lane[1].v[1][3:0] = i[3:0];
+  lane_if u_if[2] ();
+  assign u_if[1].v[1] = i;
+  assign u_if[1].v[1][3:0] = i[3:0];
+  assign u_if[1].v[0] = i;
+  wire [1:0][7:0] r;
+  assign r[0] = i;
+  assign r[1] = i;
+  assign $root.top.u_paths.r[1] = i;
+  wire [1:0][7:0] s;
+  assign {>>{s}} = {i, i};
+  assign s[1] = i;
+  assign all[79:32] = {block[1].v, u_if[1].v, r};
+endmodule
+
+module fill (
+    input logic [7:0] i,
+    output p::record_t o
+);
+  assign o.v[0] = i;
+  assign o.v[1] = i;
+  assign o.n[0] = i;
+  assign o.n[1] = i;
+endmodule
+
+// Drivers of whole unpacked structures, whose members are signals of their own,
+// and of a byte of a member: an output port, and a pattern for an array of
+// them. The other byte of `t[1].v` is not printed: such a pattern gives no
+// value yet.
+module records (
+    input logic [7:0] i,
+    output logic [23:0] all
+);
+  p::record_t s[2], t[2];
+  fill u_fill[2] (.i(i), .o(s));
+  assign s[1].v[1] = i;
+  assign t = '{s[0], s[1]};
+  assign t[1].v[1] = i;
+  assign all = {s[1].v, t[1].v[1]};
+endmodule
+
 module top;
   import p::*;
   req_t [3:0] rq;
@@ -143,6 +216,14 @@ module top;
   logic [102:0] all;
   wholes u_wholes (.*);
 
+  // Targets with a path.
+  logic [79:0] named;
+  paths u_paths (.i(x[7:0]), .all(named));
+
+  // Whole unpacked structures.
+  logic [23:0] recorded;
+  records u_records (.i(x[7:0]), .all(recorded));
+
   // One driver for each bit: these share nothing.
   wire req_t [2:0] d;
   assign d[0].aw.len = rq[k].aw.len;
@@ -163,6 +244,8 @@ module top;
           c[0].b, c[1].b, t[1].aw.len, h.e[1].len, v[2], d);
       $display("x%0d: %h | %h %h %h | %h", n, x, e1[1], e2[1], e3[1], m[1]);
       $display("u%0d: %h", n, all);
+      $display("p%0d: %h", n, named);
+      $display("r%0d: %h", n, recorded);
     end
     $display("SHARED_ELEMENT_DRIVERS_DONE");
     $finish;

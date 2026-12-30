@@ -4,7 +4,8 @@
 // by a product with an unsigned parameter: their elements are plain vectors,
 // numbered downwards from 0, upwards, and downwards from another number. The
 // members of the elements of `m` are driven in parts as well. The array port of
-// `outer` goes on to a port of `inner`, whose elements are the same nets.
+// `outer` goes on to a port of `inner`, whose elements are the same nets. The
+// signals of `buses` are found under a name with the index in it.
 package sep_pkg;
   typedef struct packed {
     int unsigned N;
@@ -85,6 +86,11 @@ module lanes
   end
 endmodule
 
+interface bus_if;
+  logic [1:0][7:0] data;
+  logic [7:0] flags;
+endinterface
+
 module inner (
     input logic [7:0] i[2],
     output logic [7:0] o
@@ -118,6 +124,12 @@ module top;
   assign pa[0] = a[0][7:0];
   assign pa[1] = a[1][15:8];
   outer u_outer (.a(pa), .o(po));
+  bus_if buses[2] ();
+  for (genvar i = 0; i < 2; i++) begin : bus
+    assign buses[i].data[0] = a[i][7:0];
+    assign buses[i].data[1] = a[i][15:8];
+    assign buses[i].flags = {8{q}};
+  end
   initial begin
     for (int k = 0; k < 4; k++) begin
       a = 64'h0123_4567_89ab_cdef * (3 * k + 1);
@@ -127,8 +139,8 @@ module top;
       #1;
       $display("e%0d: %h | %h %h %h %h | %h %h | %h %h %h %h", k, o, un[0], un[1], un[2], un[3], ub[0],
           ub[1], r1, r2, r3, r4);
-      $display("v%0d: %h %h | %h %h | %h %h | %h %h | %h", k, v1[0], v1[1], v2[0], v2[1], v3[0],
-          v3[1], m[0], m[1], po);
+      $display("v%0d: %h %h | %h %h | %h %h | %h %h | %h %h %h", k, v1[0], v1[1], v2[0], v2[1], v3[0],
+          v3[1], m[0], m[1], po, buses[1].data, buses[0].flags);
     end
     $display("SEPARATE_ELEMENT_DRIVERS_DONE");
     $finish;

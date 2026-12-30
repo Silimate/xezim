@@ -402,6 +402,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the interpreter, and so does a frame of the process around the loop: a
   branch of a fork, or an outer `for` that is interpreted and declares its
   own variable. (Silimate/xezim#685)
+* A process without fork children no longer looks for frames that it shares
+  with any (§9.3.2, §6.21). Each time a process left a block or a loop, or gave
+  up control, the search went over every forked process in the design that has
+  a frame in common with it. For 40 children of one task that each stop 50
+  times, it looked at 242,200 processes and now looks at 3,760.
 * A store to a property whose packed range reads a class parameter copies no
   parameter value once its specialization's width is known (§8.25). Each
   store wrote every value parameter of the class out as decimal text to look

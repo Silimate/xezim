@@ -386,6 +386,7 @@ thread_local! {}
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
 // a25a: nor is one whose result is a typedef'd array of two or more dimensions (§13.4.1).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
+// a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a261;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
@@ -985,6 +986,8 @@ macro_rules! write_sig {
 // §8.25, §9.2.2.2.1, §26.3: a read of a class's static through a specialization, or through a
 // typedef of a package, is in the block's sensitivity.
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
+// §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
+// parameter that it hides.
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs36";
 
 // Register the actual names written to each table, including dynamically
@@ -3100,6 +3103,9 @@ pub struct Simulator {
     /// Scopes resolved to their enclosing instance's module definition, for
     /// the profile (`[PROF] timescale_scope_walks`).
     timescale_scope_walks: Cell<u64>,
+    /// Fork children `sync_parent_frames_to_fork_children` looked at, for the
+    /// profile (`[PROF] fork_frame_sync_visits`).
+    fork_sync_visits: u64,
     /// Collection name a `return <collection>` recorded (§13.4: functions may
     /// return arrays/queues). The caller's assign-from-call consumes it with
     /// a whole-collection copy; a plain value return leaves it None.

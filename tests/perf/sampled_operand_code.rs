@@ -76,7 +76,7 @@ const EXPECTED: [&str; 20] = [
 const COMPILED: u64 = 30;
 const REFUSED: [(&str, u64, u64); 5] = [
     ("no_site", 4, 61),
-    ("not_a_variable", 1, 19),
+    ("other_name", 1, 19),
     ("real", 1, 19),
     ("shape", 2, 38),
     ("string", 1, 19),

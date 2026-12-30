@@ -9,6 +9,15 @@ use crate::{log_eprintln as eprintln, log_println as println};
 /// processes are tried again.
 const QUIET_MISS_RETRY: u64 = 1024;
 
+/// What a drain does with a gated waiter that keeps an ungated one's place
+/// (`Simulator::polled_waiter_turn`).
+#[derive(PartialEq)]
+enum PolledTurn {
+    Resume,
+    Leave,
+    Idle,
+}
+
 impl Simulator {
     pub(super) fn eval_waiter_condition(&mut self, waiter_pid: usize, cond: &Expression) -> bool {
         let saved_hint = self.name_resolve_hint.borrow().clone();
@@ -248,31 +257,60 @@ impl Simulator {
             )
     }
 
-    /// Whether a drain reschedules waiter `pid` of `cond_waiter_polled`. An
-    /// ungated waiter is re-checked by the first re-pass drain of a time step
-    /// and by no later one, so a write seen by a later one is owed to the
-    /// next ordinary drain. A skip counts as the late resume (§4.4) that the
-    /// check of an ungated waiter is: the late passes of `run_one_tick` hang
-    /// on it, and they also deliver the edges and events of a process that
-    /// `drain_edge_cascade` resumed last.
-    fn polled_waiter_due(
+    /// What a drain does with waiter `pid` of `cond_waiter_polled`: `Resume`
+    /// if a write could have made its condition true. An ungated waiter is
+    /// re-checked by the first re-pass drain of a time step and by no later
+    /// one: there it is `Leave`, and a write that drain saw is owed to the
+    /// next ordinary one. Otherwise `Idle`: the condition is false now.
+    fn polled_waiter_turn(
         &mut self,
         pid: usize,
         written: &WriteFilter,
         dirty_sigs: &[u32],
         from_repass: bool,
-    ) -> bool {
+    ) -> PolledTurn {
         let owed = self.cond_waiter_polled.get(&pid) == Some(&true);
         let due = owed || self.cond_waiter_hit(pid, written, dirty_sigs);
         if from_repass && self.note_repass_recheck(pid) {
             self.cond_waiter_polled.insert(pid, due);
-            return false;
+            PolledTurn::Leave
+        } else if due {
+            PolledTurn::Resume
+        } else {
+            PolledTurn::Idle
         }
-        if !due {
-            self.check_skipped_cond_waiter(pid);
-            self.late_resume_epoch += 1;
+    }
+
+    /// Decide on the `Idle` waiters of a drain, given as `(position, pid)`
+    /// in `parked`. An ungated waiter evaluates its condition when its turn
+    /// comes, after the processes queued before it (§4.4.2.2), which may make
+    /// the condition true. So a waiter with a process before it, already
+    /// queued or woken with a lower pid, is marked in `wake` and takes its
+    /// turn. The others would find their condition false and park again, so
+    /// they stay parked. A skip counts as the late resume that this turn is:
+    /// the late passes of `run_one_tick` hang on it, and they also deliver
+    /// the edges and events of a process that `drain_edge_cascade` resumed
+    /// last.
+    fn skip_idle_waiters(
+        &mut self,
+        parked: &PidVec<ProcCont>,
+        wake: &mut [bool],
+        idle: &[(usize, usize)],
+    ) {
+        if idle.is_empty() {
+            return;
         }
-        due
+        let queued = self.event_queue.next_time() == Some(self.time);
+        let woken = parked.iter().zip(&*wake).filter(|(_, w)| **w);
+        let first = woken.map(|((pid, _), _)| *pid).min();
+        for &(at, pid) in idle {
+            if queued || first.is_some_and(|first| first < pid) {
+                wake[at] = true;
+            } else {
+                self.check_skipped_cond_waiter(pid);
+                self.late_resume_epoch += 1;
+            }
+        }
     }
 
     /// Record that a re-pass drain re-checks waiter `pid` in this time step;
@@ -2140,11 +2178,18 @@ impl Simulator {
             }
             // Decide first, then move only the woken entries out: the ones
             // that stay parked keep their place and their pid counts.
-            let wake: Vec<bool> = parked
+            let mut idle = Vec::new();
+            let mut wake: Vec<bool> = parked
                 .iter()
-                .map(|(cpid, _)| {
+                .enumerate()
+                .map(|(at, (cpid, _))| {
                     if self.cond_waiter_polled.contains_key(cpid) {
-                        self.polled_waiter_due(*cpid, &written, &dirty_sigs, from_repass)
+                        let turn =
+                            self.polled_waiter_turn(*cpid, &written, &dirty_sigs, from_repass);
+                        if turn == PolledTurn::Idle {
+                            idle.push((at, *cpid));
+                        }
+                        turn == PolledTurn::Resume
                     } else if let Some(sigs) = self.cond_waiter_sig_gate.get(cpid) {
                         let sig_hit =
                             !dirty_sigs.is_empty() && Self::cond_sigs_hit_dirty(sigs, &dirty_sigs);
@@ -2162,6 +2207,7 @@ impl Simulator {
                 .collect();
             dirty_sigs.clear();
             self.cond_dirty_scratch = dirty_sigs;
+            self.skip_idle_waiters(&parked, &mut wake, &idle);
             let mut woken = parked.take_marked(&wake);
             // Same pid-order discipline as the `ready` path above.
             if woken.len() > 1 {

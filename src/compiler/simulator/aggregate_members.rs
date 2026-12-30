@@ -8417,12 +8417,17 @@ impl Simulator {
         // method.
         let (base, indices) = Self::split_row_selects(cur);
         let leaf = Self::receiver_prop_name(&base)?;
-        if indices.is_empty()
-            || !self
-                .module
-                .classes
-                .values()
-                .any(|cd| cd.static_fixed_arrays.iter().any(|(n, ..)| n == leaf))
+        // `constant_arrays` has every name that the scan of all classes can
+        // find, and this runs for every member of an indexed name.
+        if indices.is_empty() || !self.class_member_names().constant_arrays.contains(leaf) {
+            return None;
+        }
+        self.record_class_table_scan();
+        if !self
+            .module
+            .classes
+            .values()
+            .any(|cd| cd.static_fixed_arrays.iter().any(|(n, ..)| n == leaf))
         {
             return None;
         }

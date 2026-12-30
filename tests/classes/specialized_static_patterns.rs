@@ -2108,7 +2108,7 @@ class D;
   function void own(bit c); oq.push_back(log_t'(c ? {w[15:8], n} : 16'h0)); C::cm[7] = log_t'(c ? r4[1:2] : a); endfunction
 endclass
 module top;
-  row_t q [$], m [int], d [], x; log_t l [int], y, lq [$]; bit c; logic u = 1'bx; logic [7:0] h, s [$]; int calls; C o; D e; G #(logic [15:0]) gv; logic [15:0] wq [$]; N na, nb, nq [$]; str_t ta, tb, tq [$], td [];
+  row_t q [$], m [int], d [], x; log_t l [int], y, lq [$]; bit c; logic u = 1'bx; logic [7:0] h, s [$]; int calls; C o; D e; G #(logic [15:0]) gv; logic [15:0] wq [$]; N na, nb, nq [$]; logic signed [7:0] sq [$]; str_t ta, tb, tq [$], td [];
   function automatic D get(); calls++; return e; endfunction
   function automatic G #(logic [15:0]) getv(); return gv; endfunction
   function automatic logic cond(logic v); calls++; return v; endfunction
@@ -2146,6 +2146,8 @@ module top;
     wq = '{16'h1232, 16'h1233, 16'h1234}; l[0] = log_t'(c ? wq[$] : 16'h0); l[1] = log_t'(!c ? 16'h0 : wq[$-1]); lq.push_back(log_t'(c ? (wq[$]) : 16'h0)); $display("T|last element %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1]);
     l[0] = log_t'(c ? o.b : get().r4[1]); l[1] = log_t'(!c ? e.r4[cond(1)] : o.b); lq.push_back(log_t'(c ? o.b : 16'($urandom))); $display("T|unknown sign %h%h %h%h %h%h", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1]);
     na = new; nb = new; nb.h.y = 8'h35; nq = '{na, nb}; l[0] = log_t'(c ? nq[$].h : na.h); lq.push_back(log_t'(!c ? na.h : nq[$].h)); $display("T|object of the last element %h%h %h%h", l[0][0], l[0][1], lq[$][0], lq[$][1]);
+    sq = '{8'sh83, 8'sh84, 8'sh85}; l[0] = log_t'(c ? sq.pop_front() : 16'sh5); l[1] = log_t'(!c ? 16'sh5 : sq.pop_back()); lq.push_back(log_t'(c ? o.b : sq.pop_front())); $display("T|signed pops %h%h %h%h %h%h %0d", l[0][0], l[0][1], l[1][0], l[1][1], lq[$][0], lq[$][1], sq.size());
+    l[0] = log_t'(c ? o.b : s.pop_front()); lq.push_back(log_t'(!c ? s.pop_back() : o.b)); $display("T|unsigned pops %h%h %h%h %0d", l[0][0], l[0][1], lq[$][0], lq[$][1], s.size());
     $finish;
   end
 endmodule
@@ -2181,6 +2183,8 @@ endmodule
             "last element 1234 1233 1234",
             "unknown sign 0083 0083 0083",
             "object of the last element 1235 1235",
+            "signed pops ff83 ff85 ff83 1",
+            "unsigned pops 0083 0083 1",
         ],
     );
 }

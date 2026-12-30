@@ -328,6 +328,80 @@ T|35 shared 1 nba=6
 T|35 event nba=7
 T|40 end"#;
 
+const LATE: &str = r#"
+`timescale 1ns/1ns
+class agent;
+  task automatic run();
+    int q[$];
+    fork
+      begin wait (q.size() > 0); $display("T|%0t written", $time); end
+      begin wait (top.second); $display("T|%0t second", $time); q.push_back(1); end
+      begin wait (top.first); $display("T|%0t first", $time); -> top.e; end
+    join
+  endtask
+endclass
+module top;
+  event e;
+  logic first = 0, second = 0;
+  always @(e) second = 1;
+  initial begin
+    agent a;
+    a = new;
+    fork a.run(); join_none
+    #5 first <= 1;
+    repeat (3) #5;
+    $display("T|%0t end", $time);
+    $finish;
+  end
+endmodule
+"#;
+
+/// §4.4, §15.5.1: an event that a resumed process triggers after the
+/// nonblocking assignments wakes its processes in the same time step, and so
+/// does what they write in turn, also when the only other wait is gated.
+#[test]
+fn what_a_resumed_process_does_is_seen_at_once() {
+    resumes_as_if_polled(LATE, "T|5 first\nT|5 second\nT|5 written\nT|20 end");
+}
+
+const COPIES: &str = r#"
+`timescale 1ns/1ns
+function automatic int total(int x[$]); total = 0; foreach (x[i]) total += x[i]; endfunction
+class agent;
+  task automatic sums();
+    int q[$];
+    fork
+      begin wait (total(q) > 4); $display("T|%0t sum", $time); end
+      begin #1 q.push_back(3); #6 q.push_back(3); end
+    join
+  endtask
+  task automatic counts();
+    int q[$];
+    int n = 0;
+    fork
+      begin wait (q.size() > 0 && n == 3); $display("T|%0t count", $time); end
+      begin #2 q.push_back(1); #6 n = 3; end
+    join
+  endtask
+endclass
+module top;
+  initial begin
+    agent a;
+    a = new;
+    fork a.counts(); a.sums(); join
+    $finish;
+  end
+endmodule
+"#;
+
+/// §13.5.1: a condition that passes a queue by value writes the formal. That
+/// ends no wait, so the two aren't evaluated in turn without end.
+#[test]
+fn a_condition_that_copies_a_queue_wakes_no_wait() {
+    let (gated, polled) = resumes_as_if_polled(COPIES, "T|7 sum\nT|8 count");
+    assert!(gated <= polled && polled < 100, "gated {gated}, polled {polled}");
+}
+
 /// §4.4: several clocking events in one time step, and what runs before and
 /// after the nonblocking assignments of each pass.
 #[test]

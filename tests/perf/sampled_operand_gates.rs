@@ -8,6 +8,10 @@
 //! function in a `with` clause or in the body of a function that the operand
 //! calls has its history from the first evaluation on. Those booleans stay
 //! with the interpreter.
+//!
+//! `$rose`, `$fell`, `$stable`, `$changed` and `$past(x, 0)` do use the
+//! current value. At a tick where it is not on file, the interpreter
+//! evaluates the boolean.
 use super::sampled_operand_code::{
     MODES, assert_no_divergence, counter_of, design_dir, refused_of, run_in, t_lines,
 };
@@ -65,42 +69,91 @@ const CALLS_EXPECTED: [&str; 6] = [
     "T 5 calls 22",
 ];
 
-/// The same with a clock of its own, which has three edges.
-const OWN_CLOCK: &str = "`timescale 1ps/1ps
+/// `CALL` for `en` to keep the interpreter from, with its function's calls
+/// counted. `slow` has three edges.
+const ONE_CALL: &str = "`timescale 1ps/1ps
 module top;
-  logic clk = 0, slow = 0, en = 1;
+  logic clk = 0, slow = 0, x = 0, en = 1;
   initial forever #5 clk = ~clk;
   int cyc = 0, n = 0;
-  function automatic bit f(); n++; return 1; endfunction
+  function automatic bit f(bit v); n++; return v; endfunction
   always @(negedge clk) begin
-    cyc <= cyc + 1;
+    cyc <= cyc + 1; x <= ~x;
     if (cyc % 4 == 2) slow <= ~slow;
   end
-  a0: assert property (@(posedge clk) en || $past(f(), 1, , @(posedge slow)));
+  sequence s; @(posedge clk) x ##1 !x; endsequence
+  a0: assert property (@(posedge clk) en || CALL);
   initial #203 begin $display(\"T calls %0d\", n); $finish; end
 endmodule
 ";
+
+/// Functions that need the current value of their operand at ticks where it
+/// is not on file, and their operand's evaluations: with a clock of its own
+/// or a closed gate the watch took no sample, and `triggered` counts by its
+/// value after the sampler ran (§16.13.6), so it is sampled twice a tick.
+const NOT_ON_FILE: [(&str, u64); 8] = [
+    ("$rose(f(1), @(posedge slow))", 5),
+    ("$fell(f(1), @(posedge slow))", 5),
+    ("$stable(f(1), @(posedge slow))", 5),
+    ("$changed(f(1), @(posedge slow))", 5),
+    ("$past(f(1), 0, , @(posedge slow))", 5),
+    ("$past(f(1), 0, 1'b0)", 2),
+    ("$past(f(s.triggered), 0)", 42),
+    ("$rose(f(s.triggered))", 42),
+];
+
+/// The operand's evaluations in `ONE_CALL` are `calls` in every mode, and the
+/// interpreter evaluates the compiled boolean at `no_sample` of its ticks.
+/// `tag` names the test's directory.
+fn assert_calls(tag: &str, call: &str, calls: u64, no_sample: u64) {
+    let dir = design_dir(tag, &ONE_CALL.replace("CALL", call));
+    for (env, compiles) in modes() {
+        let text = run_in(&dir, &env, &[]);
+        let what = format!("{call} {env:?}:\n{text}");
+        assert_eq!(t_lines(&text), [format!("T calls {calls}")], "{what}");
+        assert_no_divergence(&text, &what);
+        if compiles {
+            // Two more booleans are the sequence's.
+            assert_eq!(counter_of(&text, "sva_leaf", "compiled="), 3, "{what}");
+            let left = refused_of(&text, "sva_leaf");
+            let evals = left.iter().find(|r| r.0 == "no_sample").map_or(0, |r| r.2);
+            assert_eq!(evals, no_sample, "{what}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where a function needs a current value that is not on file, the
+/// interpreter evaluates the boolean at that tick (`no_sample`), and gets to
+/// the operand or not as it does with nothing compiled.
+#[test]
+fn a_current_value_not_on_file_is_left_to_the_interpreter() {
+    for (call, calls) in NOT_ON_FILE {
+        assert_calls("gate_live", call, calls, 20);
+    }
+}
+
+/// `$past` of an earlier tick needs no current value (§16.9.3).
+#[test]
+fn a_past_of_an_earlier_tick_is_always_on_file() {
+    assert_calls("gate_past", "$past(f(1), 1, , @(posedge slow))", 5, 0);
+    assert_calls("gate_past", "$past(f(s.triggered), 1)", 42, 0);
+}
 
 /// The operand of `$past` is evaluated where its watch takes a sample, and at
 /// no other tick, in every mode.
 #[test]
 fn a_closed_gate_leaves_the_operand_alone() {
-    let designs = [
-        ("gate_calls", CALLS, &CALLS_EXPECTED[..], 6),
-        ("gate_clock", OWN_CLOCK, &["T calls 5"], 1),
-    ];
-    for (tag, design, want, booleans) in designs {
-        let dir = design_dir(tag, design);
-        for (env, compiles) in modes() {
-            let text = run_in(&dir, &env, &[]);
-            assert_eq!(t_lines(&text), want, "{env:?}:\n{text}");
-            assert_no_divergence(&text, &format!("{env:?}"));
-            let compiled = counter_of(&text, "sva_leaf", "compiled=");
-            let want = if compiles { booleans } else { 0 };
-            assert_eq!(compiled, want, "{env:?}:\n{text}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+    let dir = design_dir("gate_calls", CALLS);
+    for (env, compiles) in modes() {
+        let text = run_in(&dir, &env, &[]);
+        assert_eq!(t_lines(&text), CALLS_EXPECTED, "{env:?}:\n{text}");
+        assert_no_divergence(&text, &format!("{env:?}"));
+        let compiled = counter_of(&text, "sva_leaf", "compiled=");
+        let want = if compiles { 6 } else { 0 };
+        assert_eq!(compiled, want, "{env:?}:\n{text}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Gated `$past` against histories kept in registers: with samples from the
@@ -173,11 +226,14 @@ fn every_row_holds() -> Vec<String> {
 
 /// The booleans of `p10` and `p11` stay with the interpreter, and so does
 /// `p5`'s: an operand that does not compile may call the function that reads
-/// `$past`. The other nine compile.
+/// `$past`. The other nine compile, and `p8`, which needs the current value,
+/// goes to the interpreter at the 14 ticks where its gate is closed.
 fn assert_left_to_the_interpreter(text: &str) {
     assert_eq!(counter_of(text, "sva_leaf", "compiled="), 9, "{text}");
     let left = refused_of(text, "sva_leaf");
-    assert_eq!(left, [("sampled_value".to_string(), 3, 60)], "{text}");
+    let want = [("no_sample", 0, 14), ("sampled_value", 3, 60)];
+    let want = want.map(|(why, n, evals)| (why.to_string(), n, evals));
+    assert_eq!(left, want, "{text}");
 }
 
 /// Every `$past` has the value its registers hold, compiled, checked against

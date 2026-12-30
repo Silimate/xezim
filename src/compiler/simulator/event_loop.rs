@@ -251,7 +251,10 @@ impl Simulator {
     /// Whether a drain reschedules waiter `pid` of `cond_waiter_polled`. An
     /// ungated waiter is re-checked by the first re-pass drain of a time step
     /// and by no later one, so a write seen by a later one is owed to the
-    /// next ordinary drain.
+    /// next ordinary drain. A skip counts as the late resume (§4.4) that the
+    /// check of an ungated waiter is: the late passes of `run_one_tick` hang
+    /// on it, and they also deliver the edges and events of a process that
+    /// `drain_edge_cascade` resumed last.
     fn polled_waiter_due(
         &mut self,
         pid: usize,
@@ -267,6 +270,7 @@ impl Simulator {
         }
         if !due {
             self.check_skipped_cond_waiter(pid);
+            self.late_resume_epoch += 1;
         }
         due
     }

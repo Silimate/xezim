@@ -5867,6 +5867,7 @@ impl Simulator {
             sva_sites: Vec::new(),
             pure_stats: Default::default(),
             pure_stats_op: Default::default(),
+            pure_stats_guard: Default::default(),
             seq_monitor_names: std::collections::HashMap::new(),
             seq_monitor_fired: Vec::new(),
             seq_monitor_wake: false,

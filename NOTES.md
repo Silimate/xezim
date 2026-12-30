@@ -326,6 +326,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   2.5 s and now take 0.6 s. An enum, a structure, an array typedef and a type
   that names a type parameter, a parameterized class or another typedef are
   still entered each time.
+* A `disable iff` guard that reads a member of a packed structure, a select,
+  an array element or `$past` and its like is compiled at its first
+  evaluation (§16.12). It is then looked at only while its assertion has an
+  attempt to cancel, and evaluated again only when a variable it reads has
+  changed; it was interpreted at every clock event of the design. A guard
+  with a call, `$sampled` or `triggered` is interpreted as before. `[PROF]
+  pure_exprs disable_guard` counts the compiled guards.
 * The operand and the `$past` gate of a sampled-value function in a
   concurrent assertion are compiled once and kept, rather than interpreted
   at every tick of their clock (§16.9.3). `[PROF] pure_exprs

@@ -91,7 +91,8 @@ pub(super) struct SvaScan {
     /// wait for future samples (§16.9.4).
     pub(super) every: Vec<usize>,
     /// Sites whose guard is looked at even when their clocks are unmoved and
-    /// nothing is in flight: one that is not quiet (`quiet_disable`).
+    /// nothing is in flight: one that is not quiet (`quiet_disable`). A site
+    /// leaves the list once its guard has a program (`guard_code`).
     pub(super) loud: Vec<usize>,
     /// Sites that may have something in flight (not `idle`), or matured
     /// procedural instances: a superset, trimmed after each tick.
@@ -110,7 +111,8 @@ pub(super) struct SvaScan {
 pub(super) const SVA_CELL_UNSEEN: u8 = u8::MAX;
 
 /// The remembered result of a `disable iff` guard made of signal reads and
-/// operators (`SvaClockedSite::guard_memo`).
+/// operators, or of one whose program reads a few variables and nothing else
+/// (`SvaClockedSite::guard_memo`).
 #[derive(Debug, Clone, Default)]
 pub(super) struct SvaGuardMemo {
     pub(super) ids: Vec<usize>,
@@ -223,6 +225,11 @@ pub(super) struct SvaClockedSite {
     /// restored site evaluates its guard each time.
     #[serde(skip)]
     pub(super) guard_memo: Option<SvaGuardMemo>,
+    /// The program of a guard that was not quiet at registration, built at
+    /// its first evaluation (`sva_guard_holds`). A guard with a program is
+    /// quiet from then on.
+    #[serde(skip)]
+    pub(super) guard_code: super::pure_code::PureCode,
     /// The clock event happened and the attempts it starts have not been
     /// evaluated yet (`sva_note_edges`).
     pub(super) fired: bool,

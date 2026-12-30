@@ -2151,6 +2151,7 @@ impl Simulator {
                                     // Not the result of the guard it had, an
                                     // outer scope's default (§16.15).
                                     site.guard_memo = memo;
+                                    site.guard_code = Default::default();
                                     site.disable = disable;
                                 }
                             }

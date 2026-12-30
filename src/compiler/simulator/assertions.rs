@@ -2331,8 +2331,8 @@ impl Simulator {
     /// §16.12: `disable iff` uses the current value in the assertion's
     /// scope, independently of its sampling clock.
     pub(super) fn sva_site_disabled(&mut self, i: usize) -> bool {
-        // A guard of signal reads and operators gives the same result while
-        // none of its cells moves (#1654).
+        // A guard that reads variables alone gives the same result while none
+        // of its cells moves (#1654).
         if let Some(memo) = &self.sva_sites[i].guard_memo
             && let Some(last) = memo.last
             && memo
@@ -2350,7 +2350,7 @@ impl Simulator {
         let prev_active = self.active_sva_site.replace(i);
         let prev_scope = self.activation_scope.borrow().clone();
         *self.activation_scope.borrow_mut() = Some(self.sva_sites[i].scope.clone());
-        let disabled = self.eval_expr(&guard).is_true();
+        let disabled = self.sva_guard_holds(i, &guard);
         self.sva_sites[i].disable = Some(guard);
         self.active_sva_site = prev_active;
         *self.activation_scope.borrow_mut() = prev_scope;
@@ -4209,6 +4209,7 @@ impl Simulator {
             settled: Vec::new(),
             quiet_disable: disable.as_ref().is_some_and(Self::sva_quiet_disable),
             guard_memo: disable.as_ref().and_then(|g| self.sva_guard_memo(g)),
+            guard_code: Default::default(),
             disable,
             fired: false,
             clk_mask: 0,
@@ -4479,6 +4480,7 @@ impl Simulator {
                 settled: Vec::new(),
                 quiet_disable: true,
                 guard_memo: disable.as_ref().and_then(|g| self.sva_guard_memo(g)),
+                guard_code: Default::default(),
                 disable,
                 fired: false,
                 clk_mask: 0,
@@ -6144,6 +6146,8 @@ impl Simulator {
         }
         self.sva_scan.built = Some((n, self.sva_sites_gen));
         let scan = &mut self.sva_scan;
+        let sites = &self.sva_sites;
+        scan.loud.retain(|&i| !sites[i].quiet_disable);
         for (k, cell) in scan.cells.iter_mut().enumerate() {
             let now = self.signal_table[cell.0].get_bit_code(cell.1);
             if now != cell.2 {

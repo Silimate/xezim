@@ -261,6 +261,21 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   with the same name (§23.9). In a parameterized class, and when another class
   or the module had a collection of that name too, writes to its members were
   lost and they read 0. (Silimate/xezim#694)
+* `$bits` of a member of a declared variable, or of a select below one
+  (`$bits(rq.aw.id)`), is constant in the condition of a generate `if` or
+  `case`, a genvar loop's bound, a dimension and the value that an instance
+  gives a parameter, as it was in a localparam's value. A static assertion on
+  a correct width failed there, and `logic [$bits(rq.aw.id)-1:0]` was a bit
+  wide. It could also be the width of a member of another module's variable
+  of the same name (§20.6.2, §27.5, §23.10, Silimate/xezim#689).
+* A constant function may fill a packed array of structures an element at a
+  time (`m[i] = '{…}`), and has all of the array when it is given one. A
+  parameter set from such a call was all zeros, or counted only the first
+  element. A function that writes a member of an element (`m[0].v = 1`) still
+  gives 0 (§13.4.3, §7.4.1, Silimate/xezim#690).
+* A constant of a package that calls a function by its plain name calls the
+  package's own. It called another package's when both have one of that name
+  (§26.3, §13.4.3, Silimate/xezim#699).
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or
@@ -376,6 +391,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* A name that is a variable where it is used (§23.9) is read as one wherever
+  compiled code looks for a constant, also when the top module, a package
+  imported with a wildcard or another instance has a parameter of that name:
+  an index or a bound (`v[SEL]`), a case label, the exponent of `**`, the left
+  operand of `&&`. So is a formal, a loop variable, a structure member
+  (`s.EN`) or a class property. The parameter's value was used: with
+  `parameter SEL = 0` in the top module, `v[SEL]` in a module with a `SEL` of
+  its own read `v[0]`.
+* An array element whose index is a member of a variable (`un[s.LO]`, §9.2.2.2.1)
+  is read again when the member changes, also when some parameter is named like
+  the member. The index was taken for the parameter.
 * A property whose packed range reads a class parameter (`logic [W-1:0] v`)
   has its own width in each specialization (§8.25). The width was remembered
   under the text of the parameter values, so `3'd5` and `8'd5`, or a signed
@@ -568,11 +594,21 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the interpreter, and so does a frame of the process around the loop: a
   branch of a fork, or an outer `for` that is interpreted and declares its
   own variable. (Silimate/xezim#685)
+* A process without fork children no longer looks for frames that it shares
+  with any (§9.3.2, §6.21). Each time a process left a block or a loop, or gave
+  up control, the search went over every forked process in the design that has
+  a frame in common with it. For 40 children of one task that each stop 50
+  times, it looked at 242,200 processes and now looks at 3,760.
 * A store to a property whose packed range reads a class parameter copies no
   parameter value once its specialization's width is known (§8.25). Each
   store wrote every value parameter of the class out as decimal text to look
   the width up, so in a class with a structure of 8,000 bits as a parameter
   one store took some 20 ms.
+* An element of an instance array whose input port is connected to a bit of a
+  replication (`.clk({4{clk}})`) reads the port's own net again (§23.3.3.5,
+  §11.4.12.1). A process that waited for the port waited for a select of the
+  replication instead, which was evaluated at every wake-up.
+  (Silimate/xezim-core#88)
 
 **Coverage**
 

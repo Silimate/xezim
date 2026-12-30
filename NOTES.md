@@ -406,9 +406,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   declared by the waiting subroutine (§7.5, §7.10), is evaluated again when
   the sample or the collection has been written (§9.4.3), and when another
   process runs before its turn in a scheduling pass (§4.4.2.2). It was
-  evaluated at every pass, as a wait on a `ref` argument or on an associative
-  array of a subroutine still is. It resumes at the same point of the time
-  step as before. 36 such waits that stay false over 400 time steps took
+  evaluated at every pass, as a wait on a `ref` argument, on an associative
+  array of a subroutine, or through a virtual interface that isn't a property
+  of an object (§25.9) still is. It resumes at the same point of the time step
+  as before. 36 such waits that stay false over 400 time steps took
   90,186 evaluations and take 735. `XEZIM_COND_GATE=0` evaluates them as often
   as before.
 * A process without fork children no longer looks for frames that it shares

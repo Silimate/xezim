@@ -7660,6 +7660,111 @@ impl Simulator {
         }
     }
 
+    /// §25.9: may a `wait` that reads a clocking input through `e` rest on
+    /// the sample of the instance its virtual interface is bound to now?
+    /// `None` when `e` goes through no virtual interface. `Some(true)` when
+    /// the handle is a property of an object, not static, reached through
+    /// names that note their writes: binding it again notes its name
+    /// (`try_bind_virtual_iface_inner`). `Some(false)` for every other
+    /// handle, whose binding can change without a note the waiter sees: a
+    /// static property, a formal, a local, a module or package variable, an
+    /// element of a collection, and one that is null now.
+    fn cond_vif_noted(&self, e: &Expression, cls_ctx: Option<(usize, &str)>) -> Option<bool> {
+        // The receivers along the path, the longest first.
+        let mut recvs: Vec<Expression> = Vec::new();
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => cur = expr,
+                ExprKind::RangeSelect(select) => cur = &select.expr,
+                ExprKind::MemberAccess(access) => cur = &access.expr,
+                ExprKind::Ident(h) => {
+                    if h.root.is_some() {
+                        return None;
+                    }
+                    for n in (1..h.path.len()).rev() {
+                        recvs.push(Self::hier_ident_expr(h.path[..n].to_vec(), cur.span));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+            recvs.push(cur.clone());
+        }
+        // The first handle on the path decides: the rest names items of the
+        // instance.
+        let Some((recv, bound)) = recvs
+            .iter()
+            .rev()
+            .find_map(|r| self.vif_recv_target(r).map(|(bound, _)| (r, bound)))
+        else {
+            // Nothing is bound. A name that may be a handle is a null one,
+            // though an instance of that name gives the path a sample.
+            let head = recvs.last().and_then(Self::member_path_head);
+            let null_handle = (cls_ctx.is_some() && self.chain_may_name_vif(e))
+                || head.is_some_and(|n| {
+                    self.vif_frame_alias(n).is_some()
+                        || self
+                            .module
+                            .var_decl_types
+                            .get(self.vif_variable_name(n).as_ref())
+                            .is_some_and(|dt| self.is_virtual_iface_type(dt))
+                });
+            return null_handle.then_some(false);
+        };
+        let Some((this_h, this_cls)) = cls_ctx else {
+            return Some(false);
+        };
+        let (name, owner) = match &recv.kind {
+            ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                let (last, owner) = h.path.split_last()?;
+                let owner =
+                    (!owner.is_empty()).then(|| Self::hier_ident_expr(owner.to_vec(), recv.span));
+                (last.name.name.as_str(), owner)
+            }
+            ExprKind::MemberAccess(access) => {
+                (access.member.name.as_str(), Some((*access.expr).clone()))
+            }
+            _ => return Some(false),
+        };
+        let object = match owner {
+            // A bare name: a formal or a local hides the property.
+            None => {
+                let hidden = self.iface_alias_for(name).is_some()
+                    || self
+                        .local_stack
+                        .last()
+                        .is_some_and(|l| l.contains_key(name));
+                if hidden { 0 } else { this_h }
+            }
+            Some(owner) => match &owner.kind {
+                ExprKind::This => this_h,
+                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].name.name == "this" => this_h,
+                _ if self.cond_operand_gated(&owner, this_h, this_cls) => {
+                    self.vif_owner_of_expr(&owner).map_or(0, |(_, h)| h)
+                }
+                _ => 0,
+            },
+        };
+        let class = self
+            .heap
+            .get(object)
+            .and_then(|o| o.as_ref())
+            .map(|o| o.class_name.as_str());
+        let own_property = class
+            .and_then(|class| self.class_vif_decl(class, name))
+            .and_then(|(decl, _)| self.module.classes.get(decl))
+            .is_some_and(|decl| !decl.static_properties.contains(name));
+        Some(
+            object != 0
+                && own_property
+                && self
+                    .virtual_iface_bindings
+                    .get(&(object, name.to_string()))
+                    .is_some_and(|(instance, _)| *instance == bound),
+        )
+    }
+
     fn collect_cond_signal_ids(
         &mut self,
         e: &Expression,
@@ -7682,17 +7787,29 @@ impl Simulator {
             if !self.collect_vif_prefix_deps(e, sig_ids, extra_names, cls_ctx, budget - 1) {
                 return false;
             }
-            return self.collect_cond_signal_ids(
-                &rebased,
-                sig_ids,
-                extra_names,
-                cls_ctx,
-                budget - 1,
-            );
+            // The rebased path names an instance: whether it reached a sample
+            // is asked here, where the handle's own name is still known.
+            let polled = self.cond_polled_operand.replace(false);
+            let resolved =
+                self.collect_cond_signal_ids(&rebased, sig_ids, extra_names, cls_ctx, budget - 1);
+            let sampled = self.cond_polled_operand.get();
+            self.cond_polled_operand.set(polled || sampled);
+            return resolved && (!sampled || self.cond_vif_noted(e, cls_ctx) != Some(false));
         }
 
         // §14.13: a clocking input changes with its sample, not with the net.
         if let Some(id) = self.clocking_sample_signal(e) {
+            // §25.9: `vif.cb.sig` where `vif` is bound to an instance of its
+            // own name isn't rebased above, so its handle is added here.
+            match self.cond_vif_noted(e, cls_ctx) {
+                Some(false) => return false,
+                Some(true)
+                    if !self.collect_vif_prefix_deps(e, sig_ids, extra_names, cls_ctx, budget) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
             self.cond_polled_operand.set(true);
             sig_ids.push(id);
             return true;

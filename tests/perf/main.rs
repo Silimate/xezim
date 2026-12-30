@@ -141,3 +141,4 @@ mod compiled_aggregates;
 mod loop_block_variables;
 mod loop_two_d_element_stores;
 mod loop_urandom_calls;
+mod parked_wait_gate;

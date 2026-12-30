@@ -48,18 +48,16 @@
 //! named property in one scope share a watch, and each evaluation of the call
 //! gives it that use's gate. The watch's gate stays with the interpreter from
 //! its first change on. A `$past` whose watch samples another use's operand
-//! stays there altogether (`other_operand`), and so does a function whose
-//! operand has another one in a `with` clause or, not compiling itself, may
-//! call a subroutine that has one, as that one's history starts when the
-//! interpreter first gets to it (`sampled_value`, `makes_watches`). A program
-//! takes the width and
-//! the sign of a `$past` from the text of its operand. Its value has those of
-//! the sample; where they differ (`{cb.s.hi, 1'b1}`: the width of `cb.s.hi`
-//! is not on file), the interpreter evaluates the boolean at this tick, which
-//! counts under `sampled_type`. Reading the functions evaluates nothing, as
-//! the interpreter may not get to them (`a || $rose(f(), @(posedge c))`):
-//! where one needs the current value of an operand that is no plain variable
-//! and has no sample at this tick (a clock of its own) or reads `triggered`
+//! stays there altogether (`other_operand`). So does a boolean with a
+//! function whose operand can have an effect when it is evaluated, such as a
+//! call (`sampled_value`, `operand_has_effect`): the interpreter evaluates
+//! that operand at some ticks, and a program at none. A program takes the
+//! width and the sign of a `$past` from the text of its operand. Its value
+//! has those of the sample; where they differ (`{cb.s.hi, 1'b1}`: the width
+//! of `cb.s.hi` is not on file), the interpreter evaluates the boolean at
+//! this tick, which counts under `sampled_type`. Where a function needs the
+//! current value of an operand that is no plain variable and has no sample at
+//! this tick (a clock of its own, a closed gate) or reads `triggered`
 //! (§16.13.6), or the boolean is evaluated for another assertion than it was
 //! compiled for, the interpreter evaluates it, which counts under
 //! `no_sample`. The copy of a boolean that a
@@ -83,7 +81,7 @@
 use super::bytecode::{BytecodeCompiler, CompiledBlock, Insn, RegId, SigId};
 use super::*;
 use crate::ast::Span;
-use crate::elaborate::{for_each_stmt_expr, for_each_sub_expr};
+use crate::elaborate::for_each_sub_expr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use xezim_core::elaborate::interface_ports::resolve as resolve_interface_port;
@@ -443,12 +441,13 @@ impl Simulator {
 
     /// The value of the sampled-value function `i` now, read off its
     /// watch's history as `sampled_fn_via_watch` and the interpreter's
-    /// sampled-value functions read it, without evaluating anything: this
-    /// runs at each tick, also where the interpreter would not get to the
-    /// call (`a || $rose(f(), @(posedge c))`). None when the current value of
-    /// the operand is needed and not on file (`sampled_cur`), as `$past` of
-    /// an earlier tick never needs it, or for another assertion than `site`,
-    /// whose watch may differ.
+    /// sampled-value functions read it, without evaluating anything. None
+    /// when the current value of the operand is needed and not on file
+    /// (`sampled_cur`), or for another assertion than `site`, whose watch may
+    /// differ. `$past` of an earlier tick does not need the current value:
+    /// the interpreter evaluates the operand for it at a tick with no sample,
+    /// but an operand where that matters is not read here
+    /// (`operand_has_effect`).
     fn sampled_input_value(&self, i: &SampledInput, site: Option<usize>) -> Option<Value> {
         if self.active_sva_site != site {
             return None;
@@ -489,44 +488,174 @@ impl Simulator {
             || bytes(kept).is_some_and(|k| Some(k) == bytes(operand))
     }
 
-    /// Whether the interpreter can make the watch of a sampled-value function
-    /// as it evaluates `operand`, so that its history starts there (§16.9.3):
-    /// one where registration does not look (`scan_sampled_expr`), which is
-    /// in a `with` clause or in the body of a subroutine. An operand that
-    /// compiles calls no such subroutine; any other may, if the design has
-    /// one.
-    fn makes_watches(&mut self, operand: &Expression) -> bool {
-        let mut calls = 0;
+    /// Whether evaluating the operand of a sampled-value function can do more
+    /// than give its value, so that it matters where the interpreter does it:
+    /// at a tick with no sample, to find the operand's width (`$past(x) + 1`),
+    /// or the first time, when it makes the watch of a function in a `with`
+    /// clause or in a subroutine's body, whose history starts there. A call,
+    /// an increment, an assignment, a name that is not known to read data
+    /// (`reads_data`) and every kind of expression not listed here count. An
+    /// operand that compiles has none, as a program writes nothing.
+    fn operand_has_effect(&mut self, operand: &Expression) -> bool {
+        let mut effect = false;
+        // The parts of the names, which are judged as a whole: `u[1].cb` and
+        // `u[1]` of `u[1].cb.d`.
+        let mut parts: Vec<*const Expression> = Vec::new();
         for_each_sub_expr(operand, &mut |x| {
-            calls += usize::from(sampled_fn(x).is_some());
+            let part = parts.contains(&std::ptr::from_ref(x));
+            match &x.kind {
+                ExprKind::MemberAccess(m) => parts.push(&*m.expr),
+                ExprKind::Index { expr, .. } if part => parts.push(&**expr),
+                _ => {}
+            }
+            effect |= match &x.kind {
+                ExprKind::Ident(_) | ExprKind::MemberAccess(_) if part => false,
+                ExprKind::Number(_)
+                | ExprKind::StringLiteral(_)
+                | ExprKind::TypeLiteral(_)
+                | ExprKind::Null
+                | ExprKind::Empty
+                | ExprKind::Paren(_)
+                | ExprKind::Conditional { .. }
+                | ExprKind::Concatenation(_)
+                | ExprKind::Replication(_)
+                | ExprKind::Inside(_)
+                | ExprKind::Index { .. }
+                | ExprKind::RangeSelect(_)
+                | ExprKind::Range(..) => false,
+                ExprKind::Unary { op, .. } => matches!(
+                    op,
+                    UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr
+                ),
+                ExprKind::Binary { op, .. } => *op == BinaryOp::Assign,
+                ExprKind::Ident(_) | ExprKind::MemberAccess(_) => !self.reads_data(x),
+                ExprKind::SystemCall(c) => {
+                    sampled_fn(x).is_none()
+                        && !matches!(
+                            c.name.as_str(),
+                            SVA_SIG_MARKER
+                                | SEQ_ENDPOINT_MARKER
+                                | "$isunknown"
+                                | "$countbits"
+                                | "$countones"
+                                | "$onehot"
+                                | "$onehot0"
+                                | "$bits"
+                                | "$clog2"
+                                | "$signed"
+                                | "$unsigned"
+                                | "$__xz_size_cast"
+                                | "$__xz_named_cast"
+                                | "$__xz_type_cast"
+                        )
+                }
+                _ => true,
+            };
         });
-        let mut registered = Vec::new();
-        Self::collect_sampled_sites_expr(operand, &mut registered);
-        calls > registered.len()
-            || (self.subroutines_sample() && self.compile_sva_leaf_sampled(operand).is_err())
+        effect && self.compile_sva_leaf_sampled(operand).is_err()
     }
 
-    /// Whether a function, a task or a class method of the design calls a
-    /// sampled-value function.
-    fn subroutines_sample(&self) -> bool {
-        use crate::ast::decl::ClassMethodKind as K;
-        *self.subroutines_sample.get_or_init(|| {
-            let m = &self.module;
-            let methods = m.classes.values().flat_map(|c| c.methods.values());
-            let methods = methods.map(|m| match &m.kind {
-                K::Function(f) | K::PureVirtual(f) | K::Extern(f) => &f.items,
-                K::Task(t) => &t.items,
-            });
-            let functions = m.functions.values().map(|f| &f.items);
-            let tasks = m.tasks.values().map(|t| &t.items);
-            let mut found = false;
-            for s in functions.chain(tasks).chain(methods).flat_map(|b| b.iter()) {
-                for_each_stmt_expr(s, &mut |e| {
-                    for_each_sub_expr(e, &mut |x| found |= sampled_fn(x).is_some());
-                });
+    /// Whether the name or member access `e` reads data and nothing else: a
+    /// variable, a net, a constant, a clocking block's variable, a class's
+    /// static property (§8.9), or what `type_has_data` finds in one. Any other name can call a function or a
+    /// method without parentheses (§13.5.5), or read a property through a null
+    /// handle, which ends the simulation.
+    fn reads_data(&self, e: &Expression) -> bool {
+        /// The path of `e`, whose names keep their selects.
+        fn path_of(e: &Expression) -> Option<HierarchicalIdentifier> {
+            match &e.kind {
+                ExprKind::Ident(h) => Some((**h).clone()),
+                ExprKind::MemberAccess(m) => {
+                    let mut h = path_of(&m.expr)?;
+                    h.path.push(HierPathSegment {
+                        name: m.member.clone(),
+                        selects: Vec::new(),
+                        scoped: m.scoped,
+                    });
+                    Some(h)
+                }
+                ExprKind::Index { expr, index } => {
+                    let mut h = path_of(expr)?;
+                    h.path.last_mut()?.selects.push((**index).clone());
+                    Some(h)
+                }
+                _ => None,
             }
-            found
-        })
+        }
+        if let ExprKind::Ident(h) = &e.kind {
+            // Registration does not look for functions in a name's selects.
+            let mut sampled = false;
+            for s in h.path.iter().flat_map(|seg| &seg.selects) {
+                for_each_sub_expr(s, &mut |x| sampled |= sampled_fn(x).is_some());
+            }
+            if sampled {
+                return false;
+            }
+            match self.sva_leaf_name(h, &mut Vec::new()) {
+                Err("name_select" | "rooted_name" | "other_name" | "not_a_variable") => {}
+                _ => return true,
+            }
+        }
+        let Some(mut h) = path_of(e) else {
+            return false;
+        };
+        let names: Vec<String> = h.path.iter().map(|s| s.name.name.clone()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let [class, prop, rest @ ..] = &names[..]
+            && self.module.classes.contains_key(*class)
+            && let Some((_, cd)) = self.prop_owners(class).get(*prop)
+            && cd.static_properties.contains(*prop)
+        {
+            let dt = cd.property_types.get(*prop);
+            return rest.is_empty() || dt.is_some_and(|dt| self.type_has_data(dt, rest));
+        }
+        while !h.path.is_empty() {
+            // A clocking block's variable is its last sample (§14.4).
+            if self.sva_leaf_path(&h, "") == Err("clocking_variable") {
+                return true;
+            }
+            h.path.last_mut().unwrap().selects.clear();
+            h.cached_resolved_name = crate::ast::cache::NameCache::new();
+            let name = self.resolve_hier_name(&h);
+            // A name through an interface port (§25.3) has a root as well.
+            if (h.root.is_none() || h.path.len() > 1)
+                && self.sva_leaf_path(&h, &name).is_ok()
+                && let Some(dt) = self.module.var_decl_types.get(name.as_ref())
+            {
+                return self.type_has_data(dt, &names[h.path.len()..]);
+            }
+            h.path.pop();
+        }
+        false
+    }
+
+    /// Whether the names `path` lead from a variable of type `dt` to data
+    /// alone: through members of structures and, behind a virtual interface,
+    /// to a variable that every instance of the interface has (§25.9). A
+    /// handle's members are not followed.
+    fn type_has_data(&self, dt: &DataType, path: &[&str]) -> bool {
+        let Some((first, rest)) = path.split_first() else {
+            return true;
+        };
+        if let DataType::Interface { name: iface, .. } = self.typedef_chain_scoped(dt) {
+            let instances = self.module.instances.iter();
+            let mut instances = instances.filter(|i| i.def_name == iface.name).peekable();
+            return instances.peek().is_some()
+                && instances.all(|i| {
+                    let full = format!("{}.{}", i.path, path.join("."));
+                    let full = self.strip_modport_segments(&full).unwrap_or(full);
+                    self.signal_name_to_id.contains_key(&full)
+                        || self.module.var_decl_types.contains_key(&full)
+                        || self.packed_leaf_of_hier(&full).is_some()
+                });
+        }
+        let DataType::Struct(su) = self.resolve_dt_ref(dt) else {
+            return false;
+        };
+        su.members
+            .iter()
+            .find(|m| m.declarators.iter().any(|d| d.name.name == **first))
+            .is_some_and(|m| self.type_has_data(&m.data_type, rest))
     }
 
     /// The `$past` calls in the sampled-value call `call`, itself included,
@@ -555,8 +684,8 @@ impl Simulator {
     /// is looked up as the interpreter looks it up at each evaluation. Err:
     /// a `$past` of a fill literal, whose number of ticks is not a number or
     /// whose history is another operand's, or a function with no clock to
-    /// sample on or whose operand the interpreter has to evaluate
-    /// (`makes_watches`).
+    /// sample on or whose operand can have an effect when it is evaluated
+    /// (`operand_has_effect`).
     fn sva_sampled_inputs(
         &mut self,
         e: &mut Expression,
@@ -588,7 +717,9 @@ impl Simulator {
             if name == "$past" && !self.watch_has_operand(widx, &args[0]) {
                 return Err("other_operand");
             }
-            if args.first().is_some_and(|a| self.makes_watches(a)) {
+            if self.sampled_watches[widx].sig_id.is_none()
+                && args.first().is_some_and(|a| self.operand_has_effect(a))
+            {
                 return Err("sampled_value");
             }
             let gates = self.past_gates(&call);
@@ -1453,6 +1584,38 @@ impl Simulator {
         }
     }
 
+    /// Whether the first part of `h` is a function of the assertion's scope or
+    /// of one around it that is nearer than the variable `name`, which
+    /// `resolve_hier_name` gives for `h` (§23.9). That search does not look
+    /// for functions, and a call may have no parentheses (§13.5.5).
+    fn names_function(&self, h: &HierarchicalIdentifier, name: &str) -> bool {
+        let first = h.path[0].name.name.as_str();
+        let (active, hint) = (
+            self.activation_scope.borrow(),
+            self.name_resolve_hint.borrow(),
+        );
+        let mut scope = active.as_deref().or(hint.as_deref()).unwrap_or("");
+        loop {
+            let flat = match scope {
+                "" => first.to_string(),
+                _ => format!("{scope}.{first}"),
+            };
+            if name
+                .strip_prefix(&flat)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+            {
+                return false;
+            }
+            if self.module.functions.contains_key(&flat) {
+                return true;
+            }
+            if scope.is_empty() {
+                return false;
+            }
+            scope = scope.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+    }
+
     /// Err when the interpreter does not read the name `h` from the variable
     /// `name`, which `resolve_hier_name` gives for it. That search drops the
     /// first parts of a name it does not find, so where the module has a
@@ -1467,6 +1630,9 @@ impl Simulator {
     /// is another variable even while the interface has the binding of its
     /// declaration, since an assignment can change that.
     fn sva_leaf_path(&self, h: &HierarchicalIdentifier, name: &str) -> Result<(), &'static str> {
+        if self.names_function(h, name) {
+            return Err("other_name");
+        }
         if h.path.len() < 2 {
             return Ok(());
         }

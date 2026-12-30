@@ -286,21 +286,25 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   select's index or `$past` (`bit'('1)`, `{1{'1}}`, `a['1]`, `$past('1)`,
   §5.7.1; `fill_literal`), or has a `$past` whose history is that of another
   use of the same named property with another operand (`other_operand`), or a
-  sampled-value function whose operand has another in a `with` clause, or does
-  not compile in a design where a subroutine has one (`sampled_value`), or has
+  sampled-value function whose operand can have an effect when it is evaluated
+  (`sampled_value`), or has
   a select with a constant index out of the range (`index_range`), an index
   wider than 32 bits (`index_width`), a variable whose declared range is not
   known (`select_range`), or a declared width or sign the compiler does not
   find (`select_width`, `select_sign`); so does the copy a property with a
-  future sampled-value function makes at each tick. At a tick where the index
+  future sampled-value function makes at each tick. An operand can have an
+  effect if it has a call, an increment, an assignment or a name that may call
+  a function or read a property of an object: the interpreter evaluates it at
+  some ticks, and a program at none. At a tick where the index
   of a select has x or z bits or is out of the range (§11.5.1), the interpreter
   evaluates the boolean (`index_value`), and at one where a `$past` has another
   gate than its history does, because another use of the named property set it
   (`gate_changed`, §16.9.3), or a value of another width or sign than the
   program was built for (`sampled_type`), or where a sampled-value function
   other than a `$past` of an earlier tick has an operand that is no plain
-  variable and took no sample at that tick, because of a clocking argument, or
-  reads `triggered` (`no_sample`). The first four runs of a program also
+  variable and took no sample at that tick, because of a clocking argument or
+  a closed gate, or reads `triggered` (`no_sample`). The first four runs of a
+  program also
   run the interpreter; a disagreement leaves the boolean there, prints
   `[PURE-DIVERGE]` and counts in `audit_off`.
   `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…

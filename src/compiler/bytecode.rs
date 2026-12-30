@@ -286,6 +286,9 @@ static FUSED_COPY_FWD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// two-state lowering's copy).
 const FOLD_STORES_PERSISTED: u32 = 1;
 const FOLD_STORES_LOWERING: u32 = 6;
+/// Every store fold, and a changed sign or width of a constant (8), for code
+/// that is only looked at and never runs (`BytecodeCompiler::stored_bits`).
+const FOLD_FOR_ANALYSIS: u32 = 15;
 
 /// Static count of `ClearSigned` insns deleted because the register provably
 /// held an unsigned value already (see `elide_provably_unsigned_scrubs`).

@@ -72,9 +72,10 @@ impl Simulator {
     }
 
     /// The bits `(signal, high, low)` that `target` selects by constant indices
-    /// (`hit[2][0]`, `hit[1 + Cfg.N]`) from a whole packed signal, or from an
-    /// unpacked array of them, whose elements are signals of their own. None
-    /// for any other target, and when an index is outside the range.
+    /// (`hit[2][0]`, `hit[1 + Cfg.N]`) from a whole packed signal, from an
+    /// unpacked array of them, whose elements are signals of their own, or
+    /// from a member (`w[3].f[7:4]`). None for any other target, and when an
+    /// index is outside the range.
     fn packed_index_bits(
         &self,
         target: &Expression,
@@ -88,6 +89,9 @@ impl Simulator {
                 ExprKind::Index { expr, .. } => expr,
                 ExprKind::RangeSelect(r) => &r.expr,
                 ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => break h,
+                ExprKind::MemberAccess(_) if !selects.is_empty() => {
+                    return self.member_part_bits(base, &selects, scope);
+                }
                 _ => return None,
             };
             selects.push(base);
@@ -126,6 +130,29 @@ impl Simulator {
         let dims = self.module.packed_full_dims.get(name)?;
         let (low, width, ..) = Self::member_select_slice(dims, width, packed, label)?;
         Some((id, low + width - 1, low))
+    }
+
+    /// The bits `(signal, high, low)` that `selects`, the last one in the
+    /// source first, select from `member` of a structure. None when the
+    /// member's place or its ranges are unknown, and when an index is not
+    /// constant or outside the range.
+    fn member_part_bits(
+        &self,
+        member: &Expression,
+        selects: &[&Expression],
+        scope: Option<&str>,
+    ) -> Option<(usize, u32, u32)> {
+        let compiler = || self.cont_assign_compiler(scope.map(str::to_string));
+        let types = compiler();
+        let dims = types
+            .member_chain_dims(member)
+            .or_else(|| types.member_chain_struct_elem_dims(member))?;
+        let &[(id, high, low)] = compiler().stored_bits(member)?.as_slice() else {
+            return None;
+        };
+        let label = |index: &Expression| types.const_elem_label(index);
+        let (offset, width, ..) = Self::member_select_slice(&dims, high - low + 1, selects, label)?;
+        Some((id, low + offset + width - 1, low + offset))
     }
 
     /// The bits that a continuous assignment to `target`, whose names are

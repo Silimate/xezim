@@ -4125,9 +4125,9 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         // A constant index is still in a register, as is the one of an
-        // element of an unpacked array: with every store folded (mask 7) it
-        // names the element's own signal and bits.
-        Self::fold_const_regs_masked(&mut self.insns, self.signal_widths, 7);
+        // element of an unpacked array: with every store folded it names the
+        // element's own signal and bits.
+        Self::fold_const_regs_masked(&mut self.insns, self.signal_widths, FOLD_FOR_ANALYSIS);
         self.insns
             .iter()
             .filter(|insn| insn_stores_signal(insn))

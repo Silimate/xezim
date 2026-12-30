@@ -1006,3 +1006,4 @@ mod dynamic_array_write_past_end;
 mod specialized_static_patterns;
 mod typedef_array_formals;
 mod local_struct_hides_collection;
+mod spec_width_by_value;

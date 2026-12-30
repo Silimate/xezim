@@ -69,6 +69,21 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   with the same name (§23.9). In a parameterized class, and when another class
   or the module had a collection of that name too, writes to its members were
   lost and they read 0. (Silimate/xezim#694)
+* `$bits` of a member of a declared variable, or of a select below one
+  (`$bits(rq.aw.id)`), is constant in the condition of a generate `if` or
+  `case`, a genvar loop's bound, a dimension and the value that an instance
+  gives a parameter, as it was in a localparam's value. A static assertion on
+  a correct width failed there, and `logic [$bits(rq.aw.id)-1:0]` was a bit
+  wide. It could also be the width of a member of another module's variable
+  of the same name (§20.6.2, §27.5, §23.10, Silimate/xezim#689).
+* A constant function may fill a packed array of structures an element at a
+  time (`m[i] = '{…}`), and has all of the array when it is given one. A
+  parameter set from such a call was all zeros, or counted only the first
+  element. A function that writes a member of an element (`m[0].v = 1`) still
+  gives 0 (§13.4.3, §7.4.1, Silimate/xezim#690).
+* A constant of a package that calls a function by its plain name calls the
+  package's own. It called another package's when both have one of that name
+  (§26.3, §13.4.3, Silimate/xezim#699).
 * A continuous assignment of a select of a concatenation whose index is x
   or z (`{a, b}[1'bx]`) reads x (§11.5.1). Compiled code read bit 0.
 * Sized and based literals work as the bounds of a part-select of a formal or

@@ -1053,14 +1053,9 @@ impl Simulator {
             v
         } else if Self::sampled_reads_triggered(operand) {
             // Its other signals at their Preponed values.
-            let mut saved = self.sampled_watches[widx].slot_values.clone();
-            for (sid, v) in &mut saved {
-                std::mem::swap(&mut self.signal_table[*sid], v);
-            }
+            let replaced = self.enter_samples(widx);
             let cur = self.eval_expr(operand);
-            for (sid, v) in saved.into_iter().rev() {
-                self.signal_table[sid] = v;
-            }
+            self.leave_samples(replaced);
             cur
         } else {
             self.eval_expr(operand)
@@ -1094,11 +1089,7 @@ impl Simulator {
         // Off the clock's tick the current sample is still the operand's
         // PREPONED value in this slot (§16.5.1), not its live one: an
         // operand written earlier in the slot must not count yet.
-        let sid = w.sig_id?;
-        match &w.slot_val {
-            Some(v) if w.slot_time == Some(self.time) => Some(v.clone()),
-            _ => Some(self.slot_preponed(sid)),
-        }
+        w.sig_id.map(|sid| self.watch_preponed(sid))
     }
 
     /// The sample `n` edges back, at least 1, in the history of watch `widx`
@@ -2135,20 +2126,6 @@ impl Simulator {
         }
     }
 
-    /// §16.5.1: the sampled value of signal `id` in this slot's Preponed
-    /// region. In time slot 0 that is its default sampled value: the
-    /// preponed snapshot is taken after the time-0 settle has run the
-    /// continuous assignments, so it would read what they drive.
-    #[inline]
-    pub(super) fn slot_preponed(&self, id: usize) -> Value {
-        if self.time == 0
-            && let Some(v) = self.sampled_defaults.get(&id)
-        {
-            return v.clone();
-        }
-        self.preponed_value_of(id)
-    }
-
     /// §16.5.1: in time slot 0, the default sampled value of signal `id`
     /// (`sampled_defaults`), when it has one.
     pub(super) fn slot0_default(&self, id: usize) -> Option<Value> {
@@ -2431,11 +2408,8 @@ impl Simulator {
             action_gate: false,
             pending_sample: None,
             sample_ids: Vec::new(),
-            slot_values: Vec::new(),
             depth: depth + 1,
             last_sample_time: None,
-            slot_val: None,
-            slot_time: None,
             default,
             site: clock_site,
             op_code: Default::default(),
@@ -2479,130 +2453,6 @@ impl Simulator {
             _ => {}
         });
         hit
-    }
-
-    /// §16.13.6: correct this slot's sample of every watch whose operand
-    /// reads `triggered`, now that the end-point sites have ticked. The
-    /// operand's other signals keep their Preponed values.
-    pub(super) fn refresh_triggered_samples(&mut self) {
-        for i in 0..self.sampled_watches.len() {
-            let w = &self.sampled_watches[i];
-            if w.last_sample_time != Some(self.time)
-                || w.hist.is_empty()
-                || !Self::sampled_reads_triggered(&w.expr)
-            {
-                continue;
-            }
-            let mut saved = self.sampled_watches[i].slot_values.clone();
-            for (sid, v) in &mut saved {
-                std::mem::swap(&mut self.signal_table[*sid], v);
-            }
-            let e = self.sampled_watches[i].expr.clone();
-            let sample = self.eval_expr(&e);
-            for (sid, v) in saved.into_iter().rev() {
-                self.signal_table[sid] = v;
-            }
-            self.sampled_watches[i].hist[0] = sample;
-        }
-    }
-
-    /// Advance each sampled watch whose clock edged this delta: push the
-    /// PREPONED sample of the operand onto its history.
-    pub(super) fn tick_sampled_watches(&mut self) {
-        for i in 0..self.sampled_watches.len() {
-            if self.sampled_watches[i].slot_time != Some(self.time) {
-                let ids = self.sampled_watches[i].sample_ids.clone();
-                let vals = ids
-                    .into_iter()
-                    .map(|sid| (sid, self.slot_preponed(sid)))
-                    .collect();
-                let slot_val = self.sampled_watches[i]
-                    .sig_id
-                    .map(|sid| self.slot_preponed(sid));
-                let w = &mut self.sampled_watches[i];
-                w.slot_values = vals;
-                w.slot_val = slot_val;
-                w.slot_time = Some(self.time);
-            }
-            let (clk_id, edge) = {
-                let w = &self.sampled_watches[i];
-                (w.clk_id, w.edge)
-            };
-            let fired = if self.sampled_watches[i].clock_events.is_empty() && clk_id == usize::MAX {
-                // An unbound inferred clock has no ticks to sample.
-                false
-            } else if self.sampled_watches[i].clock_events.is_empty() {
-                self.check_edge_id(clk_id, edge)
-            } else {
-                let mut events = std::mem::take(&mut self.sampled_watches[i].clock_events);
-                let fired = self.sva_events_fired(&mut events);
-                self.sampled_watches[i].clock_events = events;
-                fired
-            };
-            if !fired {
-                continue;
-            }
-            let mut saved = self.sampled_watches[i].slot_values.clone();
-            for (sid, v) in &mut saved {
-                std::mem::swap(&mut self.signal_table[*sid], v);
-            }
-            // §16.9.3: a sampled-value call in the operand (`$past(m[$past(i)])`)
-            // takes its clock from the same assertion, so evaluate the operand in
-            // that assertion's context, as its body is.
-            let site = self.sampled_watches[i].site;
-            let prev_site = self.active_sva_site;
-            let prev_scope = site.map(|s| {
-                self.active_sva_site = Some(s);
-                self.activation_scope
-                    .replace(Some(self.sva_sites[s].scope.clone()))
-            });
-            let gate = self.sampled_watches[i].gate.as_ref().map(|_| ());
-            let deferred_gate = self.sampled_watches[i].action_gate && gate.is_some();
-            let qualifies = deferred_gate || gate.is_none() || self.watch_sample(i, true).is_true();
-            let sample = if qualifies {
-                Some(self.watch_sample(i, false))
-            } else {
-                None
-            };
-            if let Some(scope) = prev_scope {
-                self.active_sva_site = prev_site;
-                *self.activation_scope.borrow_mut() = scope;
-            }
-            for (sid, v) in saved.into_iter().rev() {
-                self.signal_table[sid] = v;
-            }
-            if let Some(sample) = sample {
-                let w = &mut self.sampled_watches[i];
-                if deferred_gate {
-                    w.pending_sample = Some((self.time, sample));
-                    continue;
-                }
-                w.last_sample_time = Some(self.time);
-                w.hist.push_front(sample);
-                while w.hist.len() > w.depth + 1 {
-                    w.hist.pop_back();
-                }
-            }
-        }
-    }
-
-    /// §16.9.3 / §16.14.1: the operand is sampled in Preponed, but an
-    /// action block's unsampled gate is evaluated after NBA, before actions.
-    pub(super) fn finish_action_sampled_watches(&mut self) {
-        for i in 0..self.sampled_watches.len() {
-            let Some((time, sample)) = self.sampled_watches[i].pending_sample.take() else {
-                continue;
-            };
-            let gate = self.sampled_watches[i].gate.clone();
-            if gate.as_ref().is_none_or(|g| self.eval_expr(g).is_true()) {
-                let w = &mut self.sampled_watches[i];
-                w.last_sample_time = Some(time);
-                w.hist.push_front(sample);
-                while w.hist.len() > w.depth + 1 {
-                    w.hist.pop_back();
-                }
-            }
-        }
     }
 
     /// One edge pass: detect the edges of `detect_subset` (every edge
@@ -4102,6 +3952,12 @@ impl Simulator {
         // reads as a fresh edge against this prev, so the rescan drain can
         // re-trigger sensitive blocks without re-firing the edge already
         // consumed here.
+        // The baselines move on: the watches' cells keep their Preponed values.
+        if !self.sampled_watches.is_empty() {
+            for &(sid, ..) in &fired_snap {
+                self.keep_slot_sample(sid);
+            }
+        }
         for &(sid, v, x) in &fired_snap {
             self.prev_val[sid] = v;
             self.prev_xz[sid] = x;

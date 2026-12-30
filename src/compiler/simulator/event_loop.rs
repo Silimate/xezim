@@ -4232,6 +4232,12 @@ impl Simulator {
             self.sva_preponed_counts[1]
         );
         chatter!(
+            "[PROF] sampled_watches={} samples={} values_copied={}",
+            self.sampled_watches.len(),
+            self.watch_counts[0],
+            self.watch_counts[1]
+        );
+        chatter!(
             "[PROF] sva_scan sites={} clock_cells={} every_pass={} loud_guards={}",
             self.sva_scan.writes.len(),
             self.sva_scan.cells.len(),

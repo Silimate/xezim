@@ -333,6 +333,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   changed; it was interpreted at every clock event of the design. A guard
   with a call, `$sampled` or `triggered` is interpreted as before. `[PROF]
   pure_exprs disable_guard` counts the compiled guards.
+* A sampled-value function (`$past`, `$rose`, ...) copies the variables of its
+  operand only when its clock moves, and the copies still hold the values from
+  the start of the time slot (§16.5.1, §16.9.3). Every slot with an edge
+  copied them for every such function of the design. `[PROF]
+  sampled_watches=... samples=... values_copied=...` counts them.
 * The operand and the `$past` gate of a sampled-value function in a
   concurrent assertion are compiled once and kept, rather than interpreted
   at every tick of their clock (§16.9.3). `[PROF] pure_exprs

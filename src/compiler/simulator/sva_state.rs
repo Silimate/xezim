@@ -1057,21 +1057,11 @@ pub(super) struct SampledWatch {
     pub(super) action_gate: bool,
     pub(super) pending_sample: Option<(u64, Value)>,
     pub(super) sample_ids: Vec<usize>,
-    pub(super) slot_values: Vec<(usize, Value)>,
     pub(super) depth: usize,
     /// Time of the most recent sample. A PROCEDURAL `$past` runs before this
     /// slot's sampler (an SVA site after it), so the reader checks whether the
     /// current edge is already at the front of `hist` before indexing.
     pub(super) last_sample_time: Option<u64>,
-    /// §16.5.1: a simple-signal operand's value at the START of the time
-    /// slot (`slot_val` taken at `slot_time`'s first sampler pass, when the
-    /// delta snapshot still holds the previous slot's final values). A clock
-    /// that edges in a LATER delta of the slot than an operand change (a
-    /// port clock driven through a continuous assignment, `.ck(a & en)`)
-    /// must still sample the operand's preponed value, not the
-    /// previous delta's.
-    pub(super) slot_val: Option<Value>,
-    pub(super) slot_time: Option<u64>,
     /// §16.9.3 default sampled value — what the operand held before time 0
     /// (its declaration initializer, else its type's default) — used for a
     /// tick before the first one. Known only for a watch registered before

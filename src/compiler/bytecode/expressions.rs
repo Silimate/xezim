@@ -900,9 +900,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // need not compile (`Cfg.HasUnit && f(x)`).
                 if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr)
                     && !self.unresolved_drivers
-                    && let Some(v) = self.fold_const(left)
-                    && !v.is_real
-                    && v.is_nonzero() == Some(*op == BinaryOp::LogOr)
+                    && self.const_condition(left) == Some(*op == BinaryOp::LogOr)
                 {
                     let dest = self.alloc_reg();
                     let bit = u64::from(*op == BinaryOp::LogOr);

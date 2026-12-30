@@ -364,6 +364,206 @@ fn what_a_resumed_process_does_is_seen_at_once() {
     resumes_as_if_polled(LATE, "T|5 first\nT|5 second\nT|5 written\nT|20 end");
 }
 
+const TURNS: &str = r#"
+`timescale 1ns/1ns
+// In each task a process ahead in the queue makes a condition true, then
+// toggles `s`. A wait whose turn comes next resumes before `always @(s)`.
+interface bus_if(input logic clk);
+  logic [1:0] d = 0;
+  clocking cb @(clk); input d; endclocking
+endinterface
+class agent;
+  virtual bus_if vif;
+  int m_q[$];
+  function automatic void fill(input int v, output int x[$]); x = '{v, v}; endfunction
+  function automatic void put(ref int x[$], input int v); x.push_back(v); endfunction
+  function automatic void put_last(ref int y[$], input int v); put(y, v); endfunction
+  // Written by a fork child that starts after the join_any.
+  task automatic child(string id);
+    int q[$];
+    fork
+      begin wait (top.on && q.size() > 0); $display("T|%0t %s child", $time, id); end
+      begin @(vif.cb); fork #0; q.push_back(1); join_any top.s = ~top.s; end
+    join
+  endtask
+  // Written by methods, through an output and a ref argument and a property.
+  task automatic method(string id);
+    int q[$], r[$], p[$];
+    fork
+      begin wait (q.size() > 0); $display("T|%0t %s output", $time, id); end
+      begin wait (r.size() > 0); $display("T|%0t %s ref", $time, id); end
+      begin wait (p.size() > 0 && p[0] == 3); $display("T|%0t %s property", $time, id); end
+      begin @(vif.cb); fork #0; begin fill(1, q); put_last(r, 2); m_q = '{3}; p = m_q; end join_any top.s = ~top.s; end
+    join
+  endtask
+  // Released by a nonblocking assignment: the first process writes what the
+  // second waits for, and the third waits for the assignment as well.
+  task automatic nonblocking(string id);
+    int q[$];
+    fork
+      begin wait (top.en); q.push_back(1); top.s = ~top.s; end
+      begin wait (q.size() > 0); $display("T|%0t %s after en", $time, id); end
+      begin wait (top.en && q.size() == 1); $display("T|%0t %s with en", $time, id); end
+      begin wait (vif.cb.d == 2 && q.size() == 1); $display("T|%0t %s sample", $time, id); end
+      begin @(vif.cb); vif.d <= 2; #1 top.en <= 1; end
+    join
+  endtask
+  // Released by a wait that is polled at every pass: `ev.triggered` is no
+  // variable that a write could wake it on.
+  task automatic polled(string id);
+    int q[$];
+    fork
+      begin wait (top.ev.triggered && top.on); q.push_back(1); $display("T|%0t %s polled", $time, id); end
+      begin wait (q.size() > 0); $display("T|%0t %s after polled", $time, id); end
+    join
+  endtask
+  // The first of two waits on one queue empties it again.
+  task automatic taken(string id);
+    int q[$];
+    fork
+      begin wait (q.size() > 0); $display("T|%0t %s first %0d", $time, id, q[0]); q.delete(); top.s = ~top.s; end
+      begin wait (q.size() > 0); $display("T|%0t %s second %0d", $time, id, q[0]); q.delete(); end
+      begin @(vif.cb); fork #0; q.push_back(4); join_any top.s = ~top.s; #2 q.push_back(5); end
+    join
+  endtask
+  // True for a part of the time step only.
+  task automatic brief(string id);
+    int q[$];
+    fork
+      begin @(top.t); fork top.s = ~top.s; q = '{3, 1}; join wait (top.on); q.delete(); end
+      begin wait (q.size() > 0 && q[0] == 3); $display("T|%0t %s brief", $time, id); end
+    join_none
+    @(vif.cb); #1 disable fork;
+  endtask
+endclass
+module top;
+  logic clk = 0, on = 1, en = 0, s = 0, t = 0;
+  event ev;
+  bus_if bus(clk);
+  always @(s) $display("T|%0t s=%0d", $time, s);
+  always @(posedge clk) t <= ~t;
+  agent a = new;
+  initial begin
+    a.vif = bus;
+    #1;
+    fork #4 clk = 1; a.child("A"); a.child("B"); join
+    fork #5 clk = 0; a.method("A"); a.method("B"); join
+    fork begin #5 clk = 1; #5 clk = 0; end a.nonblocking("A"); a.nonblocking("B"); join
+    fork #5 clk = 1; a.taken("A"); a.taken("B"); join
+    clk = 0;
+    fork #3 -> ev; a.polled("A"); a.polled("B"); join
+    fork #5 clk = 1; a.brief("A"); a.brief("B"); join
+    $display("T|%0t end", $time);
+    $finish;
+  end
+endmodule
+"#;
+
+const TURNS_LINES: &str = r#"T|5 A child
+T|5 B child
+T|5 s=1
+T|5 s=0
+T|10 A output
+T|10 A ref
+T|10 A property
+T|10 B output
+T|10 B ref
+T|10 B property
+T|10 s=1
+T|10 s=0
+T|16 s=1
+T|16 s=0
+T|16 A after en
+T|16 A with en
+T|16 B after en
+T|16 B with en
+T|20 A sample
+T|20 B sample
+T|25 A first 4
+T|25 s=1
+T|25 B first 4
+T|25 s=0
+T|25 s=1
+T|25 s=0
+T|27 A second 5
+T|27 B second 5
+T|30 A polled
+T|30 A after polled
+T|30 B polled
+T|30 B after polled
+T|35 s=1
+T|35 s=0
+T|35 A brief
+T|35 B brief
+T|36 end"#;
+
+/// §4.4.2.2: a wait is evaluated when its turn comes, after the processes
+/// queued before it. It resumes ahead of what they wake, and on a value that
+/// a later process of the same time step takes away again.
+#[test]
+fn a_wait_sees_what_ran_before_its_turn() {
+    resumes_as_if_polled(TURNS, TURNS_LINES);
+}
+
+const STAGES: &str = r#"
+`timescale 1ns/1ns
+// Each stage wakes the next one in a later pass of the same time step. The
+// last one writes the queue.
+class agent;
+  task automatic run(int n);
+    int q[$];
+    fork
+      begin wait (q.size() > 0); $display("T|%0t %0d written", $time, n); end
+      begin wait (top.b[n]); $display("T|%0t %0d second", $time, n); q.push_back(1); end
+      for (int i = 0; i < n; i++) begin wait (top.b[i]); -> top.e[i]; end
+    join
+  endtask
+endclass
+module top;
+  event e[8];
+  logic [8:0] b = 0;
+  for (genvar i = 0; i < 8; i++) always @(e[i]) b[i+1] = 1;
+  agent a = new;
+  initial begin
+    for (int n = 1; n < 8; n++) begin
+      fork a.run(n); join_none
+      #5 b[0] <= 1;
+      #5 b = 0;
+      #5 $display("T|%0t end", $time);
+    end
+    $finish;
+  end
+endmodule
+"#;
+
+const STAGES_LINES: &str = r#"T|5 1 second
+T|5 1 written
+T|15 end
+T|20 2 second
+T|20 2 written
+T|30 end
+T|35 3 second
+T|35 3 written
+T|45 end
+T|50 4 second
+T|50 4 written
+T|60 end
+T|65 5 second
+T|65 5 written
+T|75 end
+T|80 6 second
+T|80 6 written
+T|90 end
+T|95 7 second
+T|95 7 written
+T|105 end"#;
+
+/// §9.4.3: a write in the last pass of a time step still ends the wait.
+#[test]
+fn a_write_in_a_late_pass_ends_the_wait() {
+    resumes_as_if_polled(STAGES, STAGES_LINES);
+}
+
 const COPIES: &str = r#"
 `timescale 1ns/1ns
 function automatic int total(int x[$]); total = 0; foreach (x[i]) total += x[i]; endfunction
@@ -399,7 +599,10 @@ endmodule
 #[test]
 fn a_condition_that_copies_a_queue_wakes_no_wait() {
     let (gated, polled) = resumes_as_if_polled(COPIES, "T|7 sum\nT|8 count");
-    assert!(gated <= polled && polled < 100, "gated {gated}, polled {polled}");
+    assert!(
+        gated <= polled && polled < 100,
+        "gated {gated}, polled {polled}"
+    );
 }
 
 /// §4.4: several clocking events in one time step, and what runs before and

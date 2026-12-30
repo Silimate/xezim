@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `$past` before its operand has the history it asks for gives the default
+  value of the operand's type with the operand's sign; it was unsigned
+  (§16.9.3). The bits were the same, but a comparison of whole values, as
+  the audit of compiled assertion code makes, saw two different values.
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the
@@ -45,6 +49,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   §7.4.2). Compiled, it padded the value to 1,024 bits, so `%s` printed up to
   127 spaces before it. A store in a clocked block with constant indices
   (`s[1][1] = v`, `s[1][1] <= v`) still pads. (Silimate/xezim#685)
+* A select or a member of a name of several parts in an assertion's boolean
+  reads what the name means where the module has a variable with the last
+  part's name: `cb.d[0]` the last sample of a clocking block (§14.4),
+  `S::d[0]` a class's static property (§8.9), `vif.d[0]` the signal of the
+  instance a virtual interface refers to (§25.9), `{2{st.next}}` the enum
+  method (§6.19.5). Compiled, it read the module's `d` when both had the same
+  value at the first four evaluations (§16.7, §23.8, Silimate/xezim#700). The
+  interpreter evaluates such a boolean; `refused` counts it under
+  `clocking_variable` or `other_name`. A whole `cb.d` is read as before.
 * In a design with a clocking block, a concurrent assertion reads a member of
   a packed structure that arrives through a port. It read the whole structure
   (§23.3.3, §16.5.1, issue #691).
@@ -171,6 +184,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* A property whose packed range reads a class parameter (`logic [W-1:0] v`)
+  has its own width in each specialization (§8.25). The width was remembered
+  under the text of the parameter values, so `3'd5` and `8'd5`, or a signed
+  and an unsigned value with the same digits, shared one entry: with
+  `$bits(P)` in the range, the specialization stored to first set the width
+  of the other, and stores to its objects were cut off or padded.
 
 **Usability**
 
@@ -244,6 +263,28 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* The receiver of a member access (`peer.v`, `q[i].v`) is looked for among
+  the typedefs and static arrays of every class only when some class declares
+  one of that name (§8.23). Each class of a design asked every other class
+  once for each such name, and an interpreted `q[i].v` asked them all at each
+  read. In a design of 4,000 classes that was 0.3 s of 4.2 s for 40,000 such
+  reads.
+* A `typedef` in a method body that names the type it named the last time
+  leaves the design's type tables alone, and with them what is kept from
+  them: the plans of method calls, structure layouts, the names of collection
+  members (§6.18). Each run of the typedef dropped all of that, and building
+  it again takes time in proportion to the number of classes. Every copy or
+  comparison of an object with UVM field macros runs such a typedef. In a
+  design of 4,000 classes, 2,000 calls of an interpreted method with one took
+  2.5 s and now take 0.6 s. An enum, a structure, an array typedef and a type
+  that names a type parameter, a parameterized class or another typedef are
+  still entered each time.
+* The operand and the `$past` gate of a sampled-value function in a
+  concurrent assertion are compiled once and kept, rather than interpreted
+  at every tick of their clock (§16.9.3). `[PROF] pure_exprs
+  sampled_operand` counts them; `XEZIM_PURE_EXPRS=0` turns it off. A
+  boolean that reads `$past`, `$rose`, `$fell`, `$stable` or `$changed` is
+  compiled too, the functions' values read off their histories.
 * The booleans of a concurrent assertion's sequences are compiled to
   bytecode the first time they are evaluated, and later evaluations run the
   program (§16.7, Silimate/xezim#684). The interpreter resolved every
@@ -253,26 +294,41 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   cycles and now take 32.9 million; the same assertions over plain names
   cost about the same as before (28.9 million instructions interpreted, 29.5
   million compiled). A boolean stays with the interpreter when it reads a
-  sequence's local variable (§16.10), calls a sampled-value function
-  (§16.9.3), a system function other than `$isunknown`, `$signed` and
-  `$unsigned` or a function that does not inline, names a variable through
+  sequence's local variable (§16.10), calls `$sampled`, a `$past` whose
+  number of ticks is not a number (§16.9.3), a system function other than
+  `$isunknown`, `$signed`, `$unsigned` and the other sampled-value functions
+  or a function that does not inline, names a variable through
   `$root` or a select that does not fold, or reads an automatic variable, a
   class member, a string, a real, a dynamic, associative or queue variable
   or an array of the packed memory arena, or compares by `===` or `!==` a
   signed literal whose top bit is not 0 with a wider operand not known to be
   signed, which the interpreter extends by its sign and the compiler with
   zeros (`refused` counts it under `signed_literal`), or gives a fill literal
-  its own width by a cast, `$signed`, `$unsigned`, a replication or a place
-  in a select's index (`bit'('1)`, `{1{'1}}`, `a['1]`, §5.7.1;
-  `fill_literal`), or has a select with a constant index out of the range
-  (`index_range`), an index wider than 32 bits (`index_width`), a variable
-  whose declared range is not known (`select_range`), or a declared width or
-  sign the compiler does not find (`select_width`, `select_sign`); so does the
-  copy a property with a future sampled-value function makes at each tick. At
-  a tick where the index of a select has x or z bits or is out of the range
-  (§11.5.1), the interpreter evaluates the boolean (`index_value`). The first
-  four runs of a program also run the interpreter; a disagreement leaves the
-  boolean there, prints `[PURE-DIVERGE]` and counts in `audit_off`.
+  its own width by a cast, `$signed`, `$unsigned`, a replication, a place in a
+  select's index or `$past` (`bit'('1)`, `{1{'1}}`, `a['1]`, `$past('1)`,
+  §5.7.1; `fill_literal`), or has a `$past` whose history is that of another
+  use of the same named property with another operand (`other_operand`), or a
+  sampled-value function whose operand can have an effect when it is evaluated
+  (`sampled_value`), or has
+  a select with a constant index out of the range (`index_range`), an index
+  wider than 32 bits (`index_width`), a variable whose declared range is not
+  known (`select_range`), or a declared width or sign the compiler does not
+  find (`select_width`, `select_sign`); so does the copy a property with a
+  future sampled-value function makes at each tick. An operand can have an
+  effect if it has a call, an increment, an assignment or a name that may call
+  a function or read a property of an object: the interpreter evaluates it at
+  some ticks, and a program at none. At a tick where the index
+  of a select has x or z bits or is out of the range (§11.5.1), the interpreter
+  evaluates the boolean (`index_value`), and at one where a `$past` has another
+  gate than its history does, because another use of the named property set it
+  (`gate_changed`, §16.9.3), or a value of another width or sign than the
+  program was built for (`sampled_type`), or where a sampled-value function
+  other than a `$past` of an earlier tick has an operand that is no plain
+  variable and took no sample at that tick, because of a clocking argument or
+  a closed gate, or reads `triggered` (`no_sample`). The first four runs of a
+  program also
+  run the interpreter; a disagreement leaves the boolean there, prints
+  `[PURE-DIVERGE]` and counts in `audit_off`.
   `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…
   refused=… evals_compiled=… evals_interpreted=… audit_off=…` and the
   booleans and evaluations left to the interpreter by reason;
@@ -325,6 +381,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   up control, the search went over every forked process in the design that has
   a frame in common with it. For 40 children of one task that each stop 50
   times, it looked at 242,200 processes and now looks at 3,760.
+* A store to a property whose packed range reads a class parameter copies no
+  parameter value once its specialization's width is known (§8.25). Each
+  store wrote every value parameter of the class out as decimal text to look
+  the width up, so in a class with a structure of 8,000 bits as a parameter
+  one store took some 20 ms.
 
 **Coverage**
 

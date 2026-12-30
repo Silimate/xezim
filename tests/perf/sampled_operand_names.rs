@@ -142,6 +142,72 @@ module top;
 endmodule
 "#;
 
+/// `$past` of operands whose text does not give their width and sign: a
+/// member of a structure that a clocking block samples, in a concatenation,
+/// an input of the block with a name of its own, and the size of a queue.
+/// Each of the first six rows of either scope compares a boolean that needs
+/// every bit, or the sign, with the same one over a variable of the module
+/// (§16.9.3); the last has registers only. All are quiet for eight ticks.
+const TYPES: &str = r#"
+`timescale 1ps/1ps
+package pk;
+  typedef struct packed { logic [2:0] hi; logic [4:0] lo; } st_t;
+endpackage
+
+module sub(input logic clk, input int n, input logic signed [3:0] y, input pk::st_t s,
+           input logic [3:0] x);
+  int c [7][2];
+  logic signed [3:0] ry = 0;
+  pk::st_t rs = 0;
+  clocking cb @(posedge clk); input #1step e = y; input #1step s; endclocking
+  always @(posedge clk) begin ry <= y; rs <= s; end
+  `define T(k, a, b) t``k: assert property (@(posedge clk) n < 4 || (a) === (b)) c[k][0]++; else c[k][1]++;
+  // The queue has `size` elements at each tick.
+  `define QUEUE \
+    int q [$] = '{1, 2, 3, 4, 5, 6}; \
+    int size = 6; \
+    always @(negedge clk) if (n > 8) begin \
+      if (x[1]) begin q.push_back(n); size <= size + 1; end \
+      else if (size > 0) begin void'(q.pop_front()); size <= size - 1; end \
+    end
+  `define ROWS \
+    `T(0, !($past({cb.s.hi, 1'b1}) ^ 1'b1), !($past({rs.hi, 1'b1}) ^ 1'b1)) \
+    `T(1, !(x[1:0] ^ $past(cb.e)), !(x[1:0] ^ $past(ry))) \
+    `T(2, !(x[1:0] ^ $past(cb.e, 2)), !(x[1:0] ^ $past(ry, 2))) \
+    `T(3, $past(cb.e) < $signed(x), $past(ry) < $signed(x)) \
+    `T(4, $past(cb.e) < 0, $past(ry) < 0) \
+    `T(5, $past(q.size()) - 5 < 0, $past(size) - 5 < 0) \
+    `T(6, $past(ry) < $past({rs.hi, 1'b1}), $past(ry) < $past({rs.hi, 1'b1}))
+  `QUEUE
+  `ROWS
+endmodule
+
+module top;
+  logic clk = 0;
+  initial begin #35; forever #5 clk = ~clk; end
+  int n = 0, c [7][2];
+  logic [31:0] r = 32'h2468ace;
+  logic signed [3:0] y = 0, ry = 0;
+  logic [3:0] x = 1;
+  pk::st_t s = 0, rs = 0;
+  clocking cb @(posedge clk); input #1step e = y; input #1step s; endclocking
+  always @(negedge clk) if (n > 8) begin
+    repeat (3) r = {r[30:0], r[31] ^ r[21] ^ r[1] ^ r[0]};
+    s <= r[7:0]; y <= r[21:18]; x <= r[25:22];
+  end
+  always @(posedge clk) begin n++; ry <= y; rs <= s; end
+  sub u(clk, n, y, s, x);
+  `QUEUE
+  `ROWS
+  initial begin
+    #2000;
+    for (int k = 0; k < 7; k++) $display("T %0d pass %0d fail %0d", k, c[k][0], c[k][1]);
+    for (int k = 0; k < 7; k++) $display("T u%0d pass %0d fail %0d", k, u.c[k][0], u.c[k][1]);
+    $finish;
+  end
+endmodule
+"#;
+
 /// The reasons and the numbers of the `kind` that stay with the interpreter.
 fn left(text: &str, kind: &str) -> Vec<(String, u64)> {
     let reasons = refused_of(text, kind).into_iter();
@@ -179,7 +245,45 @@ fn names_that_are_no_path_go_to_the_interpreter() {
             let compiled = counter_of(&text, "sampled_operand", "compiled=");
             assert_eq!(compiled, 30, "{env:?}:\n{text}");
             assert_eq!(left(&text, "sampled_operand"), reasons, "{env:?}:\n{text}");
-            assert!(left(&text, "sva_leaf").is_empty(), "{env:?}:\n{text}");
+            // Row 22 at its first tick: the default is from before `va` was bound.
+            let typed = [("sampled_type".to_string(), 0)];
+            assert_eq!(left(&text, "sva_leaf"), typed, "{env:?}:\n{text}");
+            let interpreted = counter_of(&text, "sva_leaf", "evals_interpreted=");
+            assert_eq!(interpreted, 1, "{env:?}:\n{text}");
+            assert_evals_add_up(&text, &format!("{env:?}"));
+        }
+    }
+    let interpreted = run_in(&dir, &[("XEZIM_PURE_EXPRS", "0")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(t_lines(&interpreted), want, "{interpreted}");
+}
+
+/// Each row holds at each of the 196 ticks. Before, the program lost the upper
+/// bits or the sign of the value. The interpreter evaluates the 12 booleans
+/// with such a value at every tick, and never the other two.
+#[test]
+fn a_past_has_the_width_and_the_sign_of_its_sample() {
+    const TICKS: u64 = 196;
+    let dir = design_dir("operand_types", TYPES);
+    let names = (0..7).map(|k| k.to_string());
+    let names = names.chain((0..7).map(|k| format!("u{k}")));
+    let want: Vec<String> = names
+        .map(|r| format!("T {r} pass {TICKS} fail 0"))
+        .collect();
+    for env in MODES {
+        for verify in [false, true] {
+            let mut env = env.to_vec();
+            if verify {
+                env.push(("XEZIM_PURE_VERIFY", "1"));
+            }
+            let text = run_in(&dir, &env, &[]);
+            assert_eq!(t_lines(&text), want, "{env:?}:\n{text}");
+            assert_no_divergence(&text, &format!("{env:?}"));
+            let leaf = |key| counter_of(&text, "sva_leaf", key);
+            assert_eq!(leaf("compiled="), 14, "{env:?}:\n{text}");
+            assert_eq!(left(&text, "sva_leaf"), [("sampled_type".to_string(), 0)]);
+            let evals = [leaf("evals_interpreted="), leaf("evals_compiled=")];
+            assert_eq!(evals, [12 * TICKS, 2 * TICKS], "{env:?}:\n{text}");
             assert_evals_add_up(&text, &format!("{env:?}"));
         }
     }

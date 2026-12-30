@@ -84,9 +84,11 @@ const REFUSED: [(&str, u64, u64); 5] = [
 
 /// Booleans of `SAMPLED` compiled, and those left to the interpreter by
 /// reason with their evaluations: every boolean with a sampled-value
-/// function compiles but those with a real or a string literal.
+/// function compiles but those with a real or a string literal. The program
+/// of `$past(dq.size())` has another sign than the value (`sampled_type`).
 const LEAF_COMPILED: u64 = 20;
-const LEAF_REFUSED: [(&str, u64, u64); 2] = [("real", 1, 19), ("string", 1, 19)];
+const LEAF_REFUSED: [(&str, u64, u64); 3] =
+    [("real", 1, 19), ("sampled_type", 0, 19), ("string", 1, 19)];
 
 /// A fresh directory holding `design.sv`.
 pub(super) fn design_dir(tag: &str, design: &str) -> PathBuf {

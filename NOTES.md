@@ -285,7 +285,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   its own width by a cast, `$signed`, `$unsigned`, a replication, a place in a
   select's index or `$past` (`bit'('1)`, `{1{'1}}`, `a['1]`, `$past('1)`,
   §5.7.1; `fill_literal`), or has a `$past` whose history is that of another
-  use of the same named property with another operand (`other_operand`), or has
+  use of the same named property with another operand (`other_operand`), or a
+  sampled-value function whose operand has another in a `with` clause, or does
+  not compile in a design where a subroutine has one (`sampled_value`), or has
   a select with a constant index out of the range (`index_range`), an index
   wider than 32 bits (`index_width`), a variable whose declared range is not
   known (`select_range`), or a declared width or sign the compiler does not

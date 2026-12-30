@@ -1064,16 +1064,10 @@ impl Simulator {
             for (sid, v) in saved.into_iter().rev() {
                 self.signal_table[sid] = v;
             }
-            let idx = if sampled_this_slot {
-                n
-            } else {
-                n.saturating_sub(1)
-            };
             let past = if n == 0 {
                 Some(cur.clone())
             } else {
-                let w = &self.sampled_watches[widx];
-                w.hist.get(idx).or(w.default.as_ref()).cloned()
+                self.sampled_past(widx, n)
             };
             return (cur, past);
         }
@@ -1094,20 +1088,23 @@ impl Simulator {
                 }
             },
         };
-        let idx = if sampled_this_slot {
-            n
-        } else {
-            n.saturating_sub(1)
-        };
         let past = if n == 0 {
             Some(cur.clone())
         } else {
-            // §16.9.3: a tick before the first one samples the operand's
-            // default value (its declaration value, else its type's).
-            let w = &self.sampled_watches[widx];
-            w.hist.get(idx).or(w.default.as_ref()).cloned()
+            self.sampled_past(widx, n)
         };
         (cur, past)
+    }
+
+    /// The sample `n` edges back, at least 1, in the history of watch `widx`
+    /// (`sampled_cur_and_past`). §16.9.3: a tick before the first one
+    /// samples the operand's default value (its declaration value, else its
+    /// type's); None when the watch keeps none.
+    pub(super) fn sampled_past(&self, widx: usize, n: usize) -> Option<Value> {
+        let w = &self.sampled_watches[widx];
+        let sampled_this_slot = w.last_sample_time == Some(self.time);
+        let idx = if sampled_this_slot { n } else { n - 1 };
+        w.hist.get(idx).or(w.default.as_ref()).cloned()
     }
 
     /// Fill `sampled_defaults` before the time-0 settle, while every variable

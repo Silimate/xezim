@@ -1796,6 +1796,10 @@ pub struct Simulator {
     /// of sampled-value functions (see `pure_code`).
     #[serde(skip)]
     pure_stats_op: pure_code::PureStats,
+    /// Whether a subroutine of the design calls a sampled-value function
+    /// (`subroutines_sample`), looked up when first asked for.
+    #[serde(skip)]
+    subroutines_sample: std::sync::OnceLock<bool>,
     /// §16.9.5 (#1717): for each sequence-monitor site (`kind == 3`), the
     /// canonical event name its match fires (`fire_named_event`), keyed by
     /// the site's `stat_key`. Not saved: monitors re-register on restore.

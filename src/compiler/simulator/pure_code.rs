@@ -48,7 +48,11 @@
 //! named property in one scope share a watch, and each evaluation of the call
 //! gives it that use's gate. The watch's gate stays with the interpreter from
 //! its first change on. A `$past` whose watch samples another use's operand
-//! stays there altogether (`other_operand`). A program takes the width and
+//! stays there altogether (`other_operand`), and so does a function whose
+//! operand has another one in a `with` clause or, not compiling itself, may
+//! call a subroutine that has one, as that one's history starts when the
+//! interpreter first gets to it (`sampled_value`, `makes_watches`). A program
+//! takes the width and
 //! the sign of a `$past` from the text of its operand. Its value has those of
 //! the sample; where they differ (`{cb.s.hi, 1'b1}`: the width of `cb.s.hi`
 //! is not on file), the interpreter evaluates the boolean at this tick, which
@@ -73,6 +77,7 @@
 use super::bytecode::{BytecodeCompiler, CompiledBlock, Insn, RegId, SigId};
 use super::*;
 use crate::ast::Span;
+use crate::elaborate::{for_each_stmt_expr, for_each_sub_expr};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use xezim_core::elaborate::interface_ports::resolve as resolve_interface_port;
@@ -144,6 +149,16 @@ impl PureProg {
 /// the program reads, not a signal.
 const SAMPLED_INPUT: &str = "__xz_sv_in";
 
+/// The name of `e` if it calls a sampled-value function that has a watch
+/// (§16.9.3).
+fn sampled_fn(e: &Expression) -> Option<&'static str> {
+    const FNS: [&str; 5] = ["$past", "$rose", "$fell", "$stable", "$changed"];
+    match &e.kind {
+        ExprKind::SystemCall(call) => FNS.into_iter().find(|f| *f == call.name),
+        _ => None,
+    }
+}
+
 /// A sampled-value function that a compiled boolean reads (§16.9.3). Its
 /// value comes from the history its watch keeps, as the interpreter
 /// computes it (`sampled_fn_via_watch`), and is put in a register before
@@ -164,8 +179,9 @@ pub(super) struct SampledInput {
     /// (`SAMPLED_TYPE`).
     signed: bool,
     /// The `$past` calls in the call, itself included: each one's watch and
-    /// gate. Reading the value evaluates those in the operand at a tick where
-    /// the watch has no sample (`sampled_cur_and_past`).
+    /// gate. The interpreter evaluates those in the operand too, at a tick
+    /// where the watch has no sample (`sampled_cur_and_past`), and gives
+    /// their watches these gates.
     gates: Vec<(usize, Option<Expression>)>,
     /// The call, for the interpreter to evaluate when the boolean is
     /// evaluated for another assertion than the one it was compiled for.
@@ -420,14 +436,22 @@ impl Simulator {
 
     /// The value of the sampled-value function `i` now, read off its
     /// watch's history as `sampled_fn_via_watch` and the interpreter's
-    /// sampled-value functions read it. For another assertion than `site`,
-    /// whose watch may differ, the interpreter evaluates the call.
+    /// sampled-value functions read it. `$past` of an earlier tick reads only
+    /// the history: this runs at each tick, also where the interpreter would
+    /// not get to the call (`a || $past(f(), 1, g)`), and a closed gate
+    /// leaves no sample to take the operand's current value from. For another
+    /// assertion than `site`, whose watch may differ, the interpreter
+    /// evaluates the call.
     fn sampled_input_value(&mut self, i: &SampledInput, site: Option<usize>) -> Value {
         if self.active_sva_site != site {
             return self.eval_expr(&i.call);
         }
         if i.name == "$past" {
-            let (_, past) = self.sampled_cur_and_past(i.widx, &i.operand, i.n);
+            let past = if i.n == 0 {
+                self.sampled_cur_and_past(i.widx, &i.operand, 0).1
+            } else {
+                self.sampled_past(i.widx, i.n)
+            };
             return past.unwrap_or_else(|| {
                 let mut x = Value::new(i.width);
                 x.is_signed = i.signed;
@@ -459,6 +483,46 @@ impl Simulator {
             || bytes(kept).is_some_and(|k| Some(k) == bytes(operand))
     }
 
+    /// Whether the interpreter can make the watch of a sampled-value function
+    /// as it evaluates `operand`, so that its history starts there (§16.9.3):
+    /// one where registration does not look (`scan_sampled_expr`), which is
+    /// in a `with` clause or in the body of a subroutine. An operand that
+    /// compiles calls no such subroutine; any other may, if the design has
+    /// one.
+    fn makes_watches(&mut self, operand: &Expression) -> bool {
+        let mut calls = 0;
+        for_each_sub_expr(operand, &mut |x| {
+            calls += usize::from(sampled_fn(x).is_some());
+        });
+        let mut registered = Vec::new();
+        Self::collect_sampled_sites_expr(operand, &mut registered);
+        calls > registered.len()
+            || (self.subroutines_sample() && self.compile_sva_leaf_sampled(operand).is_err())
+    }
+
+    /// Whether a function, a task or a class method of the design calls a
+    /// sampled-value function.
+    fn subroutines_sample(&self) -> bool {
+        use crate::ast::decl::ClassMethodKind as K;
+        *self.subroutines_sample.get_or_init(|| {
+            let m = &self.module;
+            let methods = m.classes.values().flat_map(|c| c.methods.values());
+            let methods = methods.map(|m| match &m.kind {
+                K::Function(f) | K::PureVirtual(f) | K::Extern(f) => &f.items,
+                K::Task(t) => &t.items,
+            });
+            let functions = m.functions.values().map(|f| &f.items);
+            let tasks = m.tasks.values().map(|t| &t.items);
+            let mut found = false;
+            for s in functions.chain(tasks).chain(methods).flat_map(|b| b.iter()) {
+                for_each_stmt_expr(s, &mut |e| {
+                    for_each_sub_expr(e, &mut |x| found |= sampled_fn(x).is_some());
+                });
+            }
+            found
+        })
+    }
+
     /// The `$past` calls in the sampled-value call `call`, itself included,
     /// as `SampledInput::gates` keeps them.
     fn past_gates(&mut self, call: &Expression) -> Vec<(usize, Option<Expression>)> {
@@ -485,18 +549,14 @@ impl Simulator {
     /// is looked up as the interpreter looks it up at each evaluation. Err:
     /// a `$past` of a fill literal, whose number of ticks is not a number or
     /// whose history is another operand's, or a function with no clock to
-    /// sample on.
+    /// sample on or whose operand the interpreter has to evaluate
+    /// (`makes_watches`).
     fn sva_sampled_inputs(
         &mut self,
         e: &mut Expression,
         out: &mut Vec<SampledInput>,
     ) -> Result<(), &'static str> {
-        const FNS: [&str; 5] = ["$past", "$rose", "$fell", "$stable", "$changed"];
-        let name = match &e.kind {
-            ExprKind::SystemCall(call) => FNS.into_iter().find(|f| *f == call.name),
-            _ => None,
-        };
-        if let Some(name) = name {
+        if let Some(name) = sampled_fn(e) {
             let call = e.clone();
             let ExprKind::SystemCall(c) = &call.kind else {
                 return Err("sampled_value");
@@ -521,6 +581,9 @@ impl Simulator {
                 .ok_or("sampled_value")?;
             if name == "$past" && !self.watch_has_operand(widx, &args[0]) {
                 return Err("other_operand");
+            }
+            if args.first().is_some_and(|a| self.makes_watches(a)) {
+                return Err("sampled_value");
             }
             let gates = self.past_gates(&call);
             let width = args
@@ -814,6 +877,17 @@ impl Simulator {
         }
     }
 
+    /// The value now of the operand of sampled watch `i`, or of its `$past`
+    /// gate with `gate`, through its program in `code`, which is built at the
+    /// first call. The interpreter evaluates the expression instead when it
+    /// was refused (`no_site` for a watch no concurrent assertion clocks), when
+    /// a check turned its program off, and at a tick whose values the program
+    /// can't take (`run_in_range`); each such evaluation counts under its
+    /// reason. The first runs of a program, or all with
+    /// `XEZIM_PURE_VERIFY=1`, are checked against the interpreter: a gate by
+    /// its truth, an operand by its whole value. A difference prints
+    /// `[PURE-DIVERGE]`, turns the program off and gives the interpreter's
+    /// value.
     fn watch_sample_with(&mut self, i: usize, gate: bool, code: &PureCode) -> Value {
         let built = match code.prog.get() {
             Some(b) => b,

@@ -385,7 +385,8 @@ thread_local! {}
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25c;
+// a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25d;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the

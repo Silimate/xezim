@@ -215,6 +215,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`s.EN`) or a class property. The parameter's value was used: with
   `parameter SEL = 0` in the top module, `v[SEL]` in a module with a `SEL` of
   its own read `v[0]`.
+* A select of a 2-state member of a packed struct formal (`c.i[k]`,
+  `c.i[k +: 4]`, `c.h[5:2]`) reads 0 for the bits outside the member's range,
+  not x (§11.5.1, §7.4.6). And a run-time index of a packed array in such a
+  formal cannot wrap into the range: `c.q[k]` with 2-bit elements and a `k` of
+  -2147483648 read element 0.
 * An array element whose index is a member of a variable (`un[s.LO]`, §9.2.2.2.1)
   is read again when the member changes, also when some parameter is named like
   the member. The index was taken for the parameter.

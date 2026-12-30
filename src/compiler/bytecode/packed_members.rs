@@ -431,11 +431,35 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// Whether `e` selects bits or elements of a 2-state member of a packed
+    /// struct formal, or of an element of such a formal (`c.m[j]`,
+    /// `c.m[k +: 4]`, `a[i].m[j]`).
+    fn selects_two_state_formal_member(&self, e: &Expression) -> bool {
+        if self.unresolved_drivers {
+            return false;
+        }
+        let mut member = e;
+        loop {
+            member = match &member.kind {
+                ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::RangeSelect(select) => &select.expr,
+                _ => break,
+            };
+        }
+        !std::ptr::eq(member, e)
+            && self
+                .formal_member_of(member)
+                .is_some_and(|(_, m)| m.two_state)
+    }
+
     /// §7.4.6, §11.5.1: whether `e` selects a member of a 2-state variable of
-    /// the design, or bits of one, by an index (`q[i].m`, `s.m[j]`), so that
-    /// an index outside the range reads 0 and not x. False for a select with
-    /// no member (`q[i]`), and for a formal or local.
+    /// the design, or bits of one, by an index (`q[i].m`, `s.m[j]`), or bits
+    /// of a 2-state member of a struct formal, so that an index outside the
+    /// range reads 0 and not x. False for a select with no member (`q[i]`).
     pub(super) fn selects_two_state_member(&self, e: &Expression) -> bool {
+        if self.selects_two_state_formal_member(e) {
+            return true;
+        }
         let Some((hier, true)) = Self::select_chain_root(e) else {
             return false;
         };
@@ -1114,6 +1138,20 @@ impl<'a> BytecodeCompiler<'a> {
                     self.emit(Insn::Sub(pos, k, i));
                 }
                 self.emit(Insn::Resize(pos, 32));
+                // The offset `pos * ew` of a position far out of range could
+                // wrap into it: with 2-bit elements, position 2^31 read
+                // element 0. Such a position is checked first.
+                let far = self.expr_max_width(index) + (32 - (ew - 1).leading_zeros()) > 31;
+                let check = (ew > 1 && far).then(|| {
+                    self.emit(Insn::ClearSigned(pos));
+                    let limit = self.alloc_reg();
+                    self.emit(Insn::LoadConst(limit, Box::new(Value::from_u64(size, 32))));
+                    let valid = self.alloc_reg();
+                    self.emit(Insn::Lt(valid, pos, limit));
+                    self.emit(Insn::LoadConst(dest, Box::new(Value::all_x(ew))));
+                    self.emit(Insn::BranchIfFalse(valid, 0));
+                    (self.insns.len() - 1, valid)
+                });
                 let ew_reg = self.alloc_reg();
                 self.emit(Insn::LoadConst(
                     ew_reg,
@@ -1123,6 +1161,9 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit(Insn::Mul(lo, pos, ew_reg));
                 self.emit(Insn::Resize(lo, 32));
                 self.emit(Insn::RangeSelectW(RangeSelectWData::boxed(dest, cur, lo, ew, true)));
+                if let Some((skip, valid)) = check {
+                    self.insns[skip] = Insn::BranchIfFalse(valid, self.insns.len() as u32);
+                }
             }
             cur = dest;
         }

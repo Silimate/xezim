@@ -1049,44 +1049,21 @@ impl Simulator {
         operand: &Expression,
         n: usize,
     ) -> (Value, Option<Value>) {
-        let sampled_this_slot = self.sampled_watches[widx].last_sample_time == Some(self.time);
-        // §16.13.6: `triggered` samples as its current value, which the
-        // end-point site sets in this slot's Observed region, after the
-        // sampler ran: read the operand live (its other signals at their
-        // Preponed values) rather than from the history front.
-        if Self::sampled_reads_triggered(operand) {
+        let cur = if let Some(v) = self.sampled_cur(widx, operand) {
+            v
+        } else if Self::sampled_reads_triggered(operand) {
+            // Its other signals at their Preponed values.
             let mut saved = self.sampled_watches[widx].slot_values.clone();
             for (sid, v) in &mut saved {
                 std::mem::swap(&mut self.signal_table[*sid], v);
             }
-            let op = operand.clone();
-            let cur = self.eval_expr(&op);
+            let cur = self.eval_expr(operand);
             for (sid, v) in saved.into_iter().rev() {
                 self.signal_table[sid] = v;
             }
-            let past = if n == 0 {
-                Some(cur.clone())
-            } else {
-                self.sampled_past(widx, n)
-            };
-            return (cur, past);
-        }
-        // Off the clock's tick the current sample is still the operand's
-        // PREPONED value in this slot (§16.5.1), not its live one: an
-        // operand written earlier in the slot must not count yet.
-        let w = &self.sampled_watches[widx];
-        let cur = match w.hist.front() {
-            Some(v) if sampled_this_slot => v.clone(),
-            _ => match w.sig_id {
-                Some(_) if w.slot_time == Some(self.time) && w.slot_val.is_some() => {
-                    w.slot_val.clone().unwrap()
-                }
-                Some(sid) => self.slot_preponed(sid),
-                None => {
-                    let op = operand.clone();
-                    self.eval_expr(&op)
-                }
-            },
+            cur
+        } else {
+            self.eval_expr(operand)
         };
         let past = if n == 0 {
             Some(cur.clone())
@@ -1094,6 +1071,34 @@ impl Simulator {
             self.sampled_past(widx, n)
         };
         (cur, past)
+    }
+
+    /// The current sample of a sampled-value call's `operand`, whose history
+    /// watch `widx` keeps, where it is on file: this slot's sample, or a
+    /// plain signal's Preponed value. None when the operand has to be
+    /// evaluated for it.
+    pub(super) fn sampled_cur(&self, widx: usize, operand: &Expression) -> Option<Value> {
+        // §16.13.6: `triggered` samples as its current value, which the
+        // end-point site sets in this slot's Observed region, after the
+        // sampler ran: the operand is read live rather than from the
+        // history front.
+        if Self::sampled_reads_triggered(operand) {
+            return None;
+        }
+        let w = &self.sampled_watches[widx];
+        if w.last_sample_time == Some(self.time)
+            && let Some(v) = w.hist.front()
+        {
+            return Some(v.clone());
+        }
+        // Off the clock's tick the current sample is still the operand's
+        // PREPONED value in this slot (§16.5.1), not its live one: an
+        // operand written earlier in the slot must not count yet.
+        let sid = w.sig_id?;
+        match &w.slot_val {
+            Some(v) if w.slot_time == Some(self.time) => Some(v.clone()),
+            _ => Some(self.slot_preponed(sid)),
+        }
     }
 
     /// The sample `n` edges back, at least 1, in the history of watch `widx`

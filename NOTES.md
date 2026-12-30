@@ -297,7 +297,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   evaluates the boolean (`index_value`), and at one where a `$past` has another
   gate than its history does, because another use of the named property set it
   (`gate_changed`, §16.9.3), or a value of another width or sign than the
-  program was built for (`sampled_type`). The first four runs of a program also
+  program was built for (`sampled_type`), or where a sampled-value function
+  other than a `$past` of an earlier tick has an operand that is no plain
+  variable and took no sample at that tick, because of a clocking argument, or
+  reads `triggered` (`no_sample`). The first four runs of a program also
   run the interpreter; a disagreement leaves the boolean there, prints
   `[PURE-DIVERGE]` and counts in `audit_off`.
   `XEZIM_PROFILE_TIMING=1` prints `[PROF] pure_exprs sva_leaf compiled=…

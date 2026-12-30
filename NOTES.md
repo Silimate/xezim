@@ -419,6 +419,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the interpreter, and so does a frame of the process around the loop: a
   branch of a fork, or an outer `for` that is interpreted and declares its
   own variable. (Silimate/xezim#685)
+* A process without fork children no longer looks for frames that it shares
+  with any (§9.3.2, §6.21). Each time a process left a block or a loop, or gave
+  up control, the search went over every forked process in the design that has
+  a frame in common with it. For 40 children of one task that each stop 50
+  times, it looked at 242,200 processes and now looks at 3,760.
 * A continuous assignment that writes or reads a member of an element of a
   packed array of packed structs (`assign rs[i].d = rq[i].aw.addr;`), or
   selects from an array member of one (`q[i].pg[j][k]`), and a port connected
@@ -436,6 +441,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   store wrote every value parameter of the class out as decimal text to look
   the width up, so in a class with a structure of 8,000 bits as a parameter
   one store took some 20 ms.
+* An element of an instance array whose input port is connected to a bit of a
+  replication (`.clk({4{clk}})`) reads the port's own net again (§23.3.3.5,
+  §11.4.12.1). A process that waited for the port waited for a select of the
+  replication instead, which was evaluated at every wake-up.
+  (Silimate/xezim-core#88)
 
 **Coverage**
 

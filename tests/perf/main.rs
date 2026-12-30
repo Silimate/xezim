@@ -155,3 +155,4 @@ mod wide_constant_selects;
 mod local_typedef_table_edits;
 mod class_table_scans;
 mod spec_width_param_copies;
+mod fork_frame_sync;

@@ -303,6 +303,10 @@ fn design_cache_key_for(
     hash.text("config-declarations-v1");
     // §23.8: a hierarchical name's first scope is searched upward only.
     hash.text("upward-path-heads-v1");
+    // §20.6.2, §13.4.3, §26.3: `$bits` of members in generate conditions and
+    // dimensions, constant functions that write struct arrays, and constants
+    // that call a function two packages have, elaborate differently.
+    hash.text("member-bits-and-constant-calls-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
     hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());

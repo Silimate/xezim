@@ -126,7 +126,7 @@ use serde::ser::{SerializeSeq, Serializer};
 // seventh byte is 1 downstream, so no number upstream takes later collides.
 // §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
 // §8.25: the widths of properties per specialization are no longer saved.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xbd";
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xc0";
 
 #[derive(Default)]
 struct Session {

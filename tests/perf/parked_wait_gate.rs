@@ -1101,3 +1101,65 @@ fn a_restored_wait_is_gated() {
     let evaluated = evaluations(&restored);
     assert!(evaluated <= 1000, "evaluated {evaluated}");
 }
+
+const SIGNALS: &str = r#"
+`timescale 1ns/1ns
+// Waits of a module on clocking inputs, false for a long time while the
+// design is busy: their gate holds signals only, no name.
+interface bus_if(input logic clk);
+  logic [3:0] data = 0, noise = 0;
+  clocking cb @(posedge clk);
+    input data;
+  endclocking
+endinterface
+module top;
+  logic clk = 0;
+  always #1 clk = ~clk;
+  bus_if bus(clk);
+  int busy;
+  for (genvar i = 1; i <= 8; i++) begin : g
+    initial begin
+      wait (bus.cb.data == i);
+      $display("T|%0t wait %0d", $time, i);
+    end
+  end
+  initial begin
+    repeat (400) begin #1; bus.noise++; busy++; end
+    for (int i = 1; i <= 8; i++) begin @(posedge clk); bus.data <= i; end
+    #10 $display("T|%0t end", $time);
+    $finish;
+  end
+endmodule
+"#;
+
+const SIGNALS_LINES: &str = r#"T|403 wait 1
+T|405 wait 2
+T|407 wait 3
+T|409 wait 4
+T|411 wait 5
+T|413 wait 6
+T|415 wait 7
+T|417 wait 8
+T|425 end"#;
+
+/// `XEZIM_COND_GATE` of the restoring run decides, whatever the saving run
+/// used: a restored wait is polled under `0` and gated otherwise.
+#[test]
+fn a_restored_wait_follows_the_mode_of_its_run() {
+    let dir = scratch();
+    std::fs::write(dir.join("design.sv"), SIGNALS).expect("write design");
+    for (save, restore) in [("1", "0"), ("2", "0"), ("0", "1"), ("0", "2")] {
+        let saved = run_in(&dir, save, &["--save-at", "50ns,state.ckpt"]);
+        let restored = run_in(&dir, restore, &["--restore", "state.ckpt"]);
+        assert_eq!(saved.lines, expected(SIGNALS_LINES));
+        assert_eq!(restored.lines, expected(SIGNALS_LINES));
+        // The count includes the first 50 ns, some 2,500 when polled.
+        let evaluated = evaluations(&restored);
+        assert_eq!(
+            evaluated > 10_000,
+            restore == "0",
+            "saved with {save}, restored with {restore}: evaluated {evaluated}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

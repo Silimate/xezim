@@ -244,6 +244,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A `typedef` in a method body that names the type it named the last time
+  leaves the design's type tables alone, and with them what is kept from
+  them: the plans of method calls, structure layouts, the names of collection
+  members (§6.18). Each run of the typedef dropped all of that, and building
+  it again takes time in proportion to the number of classes. Every copy or
+  comparison of an object with UVM field macros runs such a typedef. In a
+  design of 4,000 classes, 2,000 calls of a method with one took 1.0 s and
+  now take 0.1 s. An enum, a structure, an array typedef and a type that
+  names a type parameter, a parameterized class or another typedef are still
+  entered each time.
 * The booleans of a concurrent assertion's sequences are compiled to
   bytecode the first time they are evaluated, and later evaluations run the
   program (§16.7, Silimate/xezim#684). The interpreter resolved every

@@ -2101,6 +2101,12 @@ impl Simulator {
         self.type_clone_rows_count.get()
     }
 
+    /// How often a procedural declaration changed the design's type tables
+    /// (§6.18). Every change drops what is kept from them.
+    pub fn type_table_edits(&self) -> u64 {
+        self.type_tables_gen
+    }
+
     pub(super) fn record_type_clone(&self, dt: &DataType) {
         let rows = match dt {
             DataType::Struct(su) => su.members.len() as u64,

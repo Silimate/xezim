@@ -24,7 +24,8 @@
 //! `$past($past(x, 2), 3)`, `$changed($past(x, 1, en))`), from the first
 //! ticks on: the same
 //! design's booleans are counted under `sva_leaf`, and only a real and a
-//! string, which the compiler refuses anywhere, stay with the interpreter.
+//! string, which the compiler refuses anywhere, and the operands that can
+//! have an effect (a call, an object's property) stay with the interpreter.
 //! Operands the compiler leaves to the interpreter (a call with a side
 //! effect, a class member, a queue method, a real, a string, and every
 //! function whose clock no concurrent assertion gives: one with a clocking
@@ -84,11 +85,12 @@ const REFUSED: [(&str, u64, u64); 5] = [
 
 /// Booleans of `SAMPLED` compiled, and those left to the interpreter by
 /// reason with their evaluations: every boolean with a sampled-value
-/// function compiles but those with a real or a string literal. The program
-/// of `$past(dq.size())` has another sign than the value (`sampled_type`).
-const LEAF_COMPILED: u64 = 20;
+/// function compiles but those with a real or a string literal and those
+/// whose operand calls a function or a method or reads an object's property
+/// (`$past(bump())`, `$past(dq.size())`, `$stable(bx.f)`; `sampled_value`).
+const LEAF_COMPILED: u64 = 17;
 const LEAF_REFUSED: [(&str, u64, u64); 3] =
-    [("real", 1, 19), ("sampled_type", 0, 19), ("string", 1, 19)];
+    [("real", 1, 19), ("sampled_value", 3, 57), ("string", 1, 19)];
 
 /// A fresh directory holding `design.sv`.
 pub(super) fn design_dir(tag: &str, design: &str) -> PathBuf {
@@ -102,6 +104,13 @@ pub(super) fn design_dir(tag: &str, design: &str) -> PathBuf {
 /// Simulate `design.sv` in `dir` with `env` set and `args` added; its stdout
 /// and stderr.
 pub(super) fn run_in(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> String {
+    let (ok, text) = try_run_in(dir, env, args);
+    assert!(ok, "simulation failed:\n{text}");
+    text
+}
+
+/// `run_in` for a simulation that may fail, and whether it succeeded.
+pub(super) fn try_run_in(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> (bool, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xezim"));
     cmd.current_dir(dir)
         .args([
@@ -120,8 +129,7 @@ pub(super) fn run_in(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> String 
     let out = cmd.output().expect("run xezim");
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success(), "simulation failed:\n{text}");
-    text
+    (out.status.success(), text)
 }
 
 /// The `T` lines of `text`, sorted (the bound checker prints its own).

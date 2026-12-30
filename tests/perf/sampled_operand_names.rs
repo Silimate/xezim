@@ -260,7 +260,8 @@ fn names_that_are_no_path_go_to_the_interpreter() {
 
 /// Each row holds at each of the 196 ticks. Before, the program lost the upper
 /// bits or the sign of the value. The interpreter evaluates the 12 booleans
-/// with such a value at every tick, and never the other two.
+/// with such a value at every tick, two of them because their operand calls a
+/// method, and never the other two.
 #[test]
 fn a_past_has_the_width_and_the_sign_of_its_sample() {
     const TICKS: u64 = 196;
@@ -280,8 +281,10 @@ fn a_past_has_the_width_and_the_sign_of_its_sample() {
             assert_eq!(t_lines(&text), want, "{env:?}:\n{text}");
             assert_no_divergence(&text, &format!("{env:?}"));
             let leaf = |key| counter_of(&text, "sva_leaf", key);
-            assert_eq!(leaf("compiled="), 14, "{env:?}:\n{text}");
-            assert_eq!(left(&text, "sva_leaf"), [("sampled_type".to_string(), 0)]);
+            assert_eq!(leaf("compiled="), 12, "{env:?}:\n{text}");
+            let reasons = [("sampled_type", 0), ("sampled_value", 2)];
+            let reasons = reasons.map(|(why, n)| (why.to_string(), n));
+            assert_eq!(left(&text, "sva_leaf"), reasons, "{env:?}:\n{text}");
             let evals = [leaf("evals_interpreted="), leaf("evals_compiled=")];
             assert_eq!(evals, [12 * TICKS, 2 * TICKS], "{env:?}:\n{text}");
             assert_evals_add_up(&text, &format!("{env:?}"));

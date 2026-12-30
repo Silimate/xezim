@@ -1,19 +1,23 @@
-//! §16.9.3: a `$past` whose gate is closed or whose own clock did not tick
-//! takes no sample at a tick of the assertion. A compiled boolean reads every
-//! sampled-value function before it runs, also one the interpreter would not
-//! get to (`en || $past(f(), 1, g)`), and must take such a `$past` from its
-//! history alone: evaluating the operand for a current value that nothing
-//! uses called `f` at every tick. The interpreter still evaluates the operand
-//! where it gets to the call, and one thing depends on that: a sampled-value
-//! function in a `with` clause or in the body of a function that the operand
-//! calls has its history from the first evaluation on. Those booleans stay
-//! with the interpreter.
+//! §16.9.3: how often the operand of a sampled-value function is evaluated. A
+//! `$past` whose gate is closed or whose own clock did not tick takes no
+//! sample at a tick of the assertion, and neither do the other functions with
+//! a clock of their own. The interpreter then evaluates the operand for its
+//! current value, but only where it gets to the call
+//! (`en || $past(f(), 1, g)`). An operand like `8'(f())` it also evaluates at
+//! the other ticks, to find its width. A compiled boolean reads every
+//! sampled-value function before it runs and evaluates no operand, so one
+//! with an operand that can have an effect stays with the interpreter: the
+//! calls of `f` are the same in every mode.
 //!
-//! `$rose`, `$fell`, `$stable`, `$changed` and `$past(x, 0)` do use the
-//! current value. At a tick where it is not on file, the interpreter
-//! evaluates the boolean.
+//! Two more things depend on these evaluations. A sampled-value function in a
+//! `with` clause or in the body of a function that the operand calls has its
+//! history from the first one on, and a property read through a null handle
+//! ends the simulation.
+//!
+//! The other booleans compile. At a tick where one needs a current value that
+//! is not on file, the interpreter evaluates it (`no_sample`).
 use super::sampled_operand_code::{
-    MODES, assert_no_divergence, counter_of, design_dir, refused_of, run_in, t_lines,
+    MODES, assert_no_divergence, counter_of, design_dir, refused_of, run_in, t_lines, try_run_in,
 };
 
 /// Every mode by itself, with every evaluation checked and with nothing
@@ -69,75 +73,251 @@ const CALLS_EXPECTED: [&str; 6] = [
     "T 5 calls 22",
 ];
 
-/// `CALL` for `en` to keep the interpreter from, with its function's calls
-/// counted. `slow` has three edges.
-const ONE_CALL: &str = "`timescale 1ps/1ps
+/// One assertion of the boolean `BOOLEAN`, with the calls of the functions in
+/// it counted. `slow` has three edges.
+const ONE: &str = "`timescale 1ps/1ps
+interface bus(input logic clk);
+  typedef struct packed { logic [3:0] h, l; } pair_t;
+  pair_t p = 3; logic [7:0] d = 3;
+  function automatic bit fn(); top.n++; return 1; endfunction
+endinterface
 module top;
   logic clk = 0, slow = 0, x = 0, en = 1;
   initial forever #5 clk = ~clk;
-  int cyc = 0, n = 0;
+  int cyc = 0, n = 0, i = 1;
   function automatic bit f(bit v); n++; return v; endfunction
+  typedef struct packed { logic [3:0] h, l; } pair_t;
+  typedef struct { pair_t p; int b; } row_t;
+  row_t r [2] = '{'{8'h33, 4}, '{8'h45, 6}};
+  class c;
+    int d = 3; static pair_t p = 3;
+    static function bit m(); top.n++; return 1; endfunction
+    function bit k(); top.n++; return 1; endfunction
+  endclass
+  c o = new;
+  bus b(clk), b2(clk); virtual bus v = b; virtual bus va [2] = '{b, b2};
   always @(negedge clk) begin
     cyc <= cyc + 1; x <= ~x;
     if (cyc % 4 == 2) slow <= ~slow;
   end
   sequence s; @(posedge clk) x ##1 !x; endsequence
-  a0: assert property (@(posedge clk) en || CALL);
+  a0: assert property (@(posedge clk) BOOLEAN);
   initial #203 begin $display(\"T calls %0d\", n); $finish; end
 endmodule
 ";
 
-/// Functions that need the current value of their operand at ticks where it
-/// is not on file, and their operand's evaluations: with a clock of its own
-/// or a closed gate the watch took no sample, and `triggered` counts by its
-/// value after the sampler ran (§16.13.6), so it is sampled twice a tick.
-const NOT_ON_FILE: [(&str, u64); 8] = [
-    ("$rose(f(1), @(posedge slow))", 5),
-    ("$fell(f(1), @(posedge slow))", 5),
-    ("$stable(f(1), @(posedge slow))", 5),
-    ("$changed(f(1), @(posedge slow))", 5),
-    ("$past(f(1), 0, , @(posedge slow))", 5),
-    ("$past(f(1), 0, 1'b0)", 2),
-    ("$past(f(s.triggered), 0)", 42),
-    ("$rose(f(s.triggered))", 42),
+/// Functions whose operand calls one that counts, and its calls when the
+/// interpreter gets to the operand at none of the 20 ticks and at each: with
+/// a clock of its own or a closed gate there is no sample, and `triggered`
+/// counts by its value after the sampler ran (§16.13.6), so it is sampled
+/// twice a tick. `c::m`, `o.k`, `b.fn` and `v.fn` are calls without
+/// parentheses (§13.5.5).
+const REACHED: [(&str, u64, u64); 21] = [
+    ("$rose(f(1), @(posedge slow))", 5, 25),
+    ("$fell(f(1), @(posedge slow))", 5, 25),
+    ("$stable(f(1), @(posedge slow))", 5, 25),
+    ("$changed(f(1), @(posedge slow))", 5, 25),
+    ("$rose(f(s.triggered))", 42, 62),
+    ("$past(f(1), 0, , @(posedge slow))", 5, 25),
+    ("$past(f(1), 0, 1'b0)", 2, 22),
+    ("$past(f(s.triggered), 0)", 42, 62),
+    ("$past(f(1), 1, , @(posedge slow))", 5, 25),
+    ("$past(f(1), 1, 1'b0)", 2, 22),
+    ("$past(f(1), 2, x)", 12, 22),
+    ("$past(f(s.triggered), 1)", 42, 62),
+    ("$past($past(f(1), 1, 1'b0), 1, x)", 14, 24),
+    ("$past(r[f(1)].p.h, 1, 1'b0)", 2, 22),
+    ("$past(n++, 1, 1'b0)", 1, 21),
+    ("$past(c::m, 1, 1'b0)", 2, 22),
+    ("$past(o.k, 1, 1'b0)", 2, 22),
+    ("$past(b.fn, 1, 1'b0)", 2, 22),
+    ("$past(v.fn, 1, 1'b0)", 2, 22),
+    // Building a program for these evaluated the operand once more.
+    ("$past(c::m(), 1, 1'b0)", 2, 22),
+    ("$past(8'(f(1)), 1, 1'b0)", 2, 22),
 ];
 
-/// The operand's evaluations in `ONE_CALL` are `calls` in every mode, and the
-/// interpreter evaluates the compiled boolean at `no_sample` of its ticks.
-/// `tag` names the test's directory.
-fn assert_calls(tag: &str, call: &str, calls: u64, no_sample: u64) {
-    let dir = design_dir(tag, &ONE_CALL.replace("CALL", call));
+/// The functions in `boolean` run `calls` times in every mode. With programs,
+/// the interpreter evaluates the boolean at 20 ticks for the reason `left`,
+/// or at none.
+fn assert_calls(tag: &str, boolean: &str, calls: u64, left: Option<&str>) {
+    assert_calls_in(ONE, tag, boolean, calls, left);
+}
+
+/// `assert_calls` with the assertion of `design`.
+fn assert_calls_in(design: &str, tag: &str, boolean: &str, calls: u64, left: Option<&str>) {
+    let dir = design_dir(tag, &design.replace("BOOLEAN", boolean));
     for (env, compiles) in modes() {
         let text = run_in(&dir, &env, &[]);
-        let what = format!("{call} {env:?}:\n{text}");
+        let what = format!("{boolean} {env:?}:\n{text}");
         assert_eq!(t_lines(&text), [format!("T calls {calls}")], "{what}");
         assert_no_divergence(&text, &what);
         if compiles {
-            // Two more booleans are the sequence's.
-            assert_eq!(counter_of(&text, "sva_leaf", "compiled="), 3, "{what}");
-            let left = refused_of(&text, "sva_leaf");
-            let evals = left.iter().find(|r| r.0 == "no_sample").map_or(0, |r| r.2);
-            assert_eq!(evals, no_sample, "{what}");
+            let evals = refused_of(&text, "sva_leaf");
+            let evals: Vec<_> = evals.iter().map(|r| (r.0.as_str(), r.2)).collect();
+            assert_eq!(evals, Vec::from_iter(left.map(|why| (why, 20))), "{what}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Where a function needs a current value that is not on file, the
-/// interpreter evaluates the boolean at that tick (`no_sample`), and gets to
-/// the operand or not as it does with nothing compiled.
+/// The interpreter gets to the operand at every tick or at none, and
+/// evaluates it for its current value there.
 #[test]
-fn a_current_value_not_on_file_is_left_to_the_interpreter() {
-    for (call, calls) in NOT_ON_FILE {
-        assert_calls("gate_live", call, calls, 20);
+fn an_operand_with_an_effect_is_evaluated_where_the_interpreter_does() {
+    let left = Some("sampled_value");
+    for (call, skipped, reached) in REACHED {
+        assert_calls("gate_skipped", &format!("en || {call}"), skipped, left);
+        assert_calls("gate_reached", &format!("!en || {call}"), reached, left);
     }
 }
 
-/// `$past` of an earlier tick needs no current value (§16.9.3).
+/// The addition evaluates the operand for its width too, at every tick with
+/// or without a sample.
 #[test]
-fn a_past_of_an_earlier_tick_is_always_on_file() {
-    assert_calls("gate_past", "$past(f(1), 1, , @(posedge slow))", 5, 0);
-    assert_calls("gate_past", "$past(f(s.triggered), 1)", 42, 0);
+fn an_operand_evaluated_for_its_width_stays_with_the_interpreter() {
+    for more in ["", ", 1, 1'b0", ", 1, x"] {
+        let boolean = format!("$past(8'(f(1)){more}) + 8'd1 > 8'd3");
+        assert_calls("gate_width", &boolean, 42, Some("sampled_value"));
+    }
+}
+
+/// The sampler evaluates the gate, and for it the operand in the gate, which
+/// has no sample.
+#[test]
+fn a_gate_has_its_operand_evaluated() {
+    for en in ["en", "!en"] {
+        let boolean = format!("{en} || $past(x, 1, $past(f(1), 1, 1'b0))");
+        assert_calls("gate_in_gate", &boolean, 22, None);
+    }
+}
+
+/// Evaluating these operands shows nowhere, so their booleans compile: they
+/// read variables, also through a select that does not fold, behind a virtual
+/// interface (§25.9) and in a class (§8.9). The interpreter evaluates those
+/// that need a current value that is not on file.
+#[test]
+fn an_operand_without_an_effect_compiles() {
+    for name in [
+        "!x",
+        "s.triggered",
+        "r[i].p.h",
+        "v.d",
+        "v.p.h",
+        "v.clk",
+        "va[1].d",
+        "va[i].p.l",
+        "c::p.h",
+        "$root.top.b.d",
+        "v == null",
+        "$countones({x, x})",
+    ] {
+        let boolean = format!("!en || $past({name}, 1, 1'b0)");
+        assert_calls("gate_plain", &boolean, 0, None);
+    }
+    for call in [
+        "$rose(!x, @(posedge slow))",
+        "$fell(!x, @(posedge slow))",
+        "$stable(!x, @(posedge slow))",
+        "$changed(!x, @(posedge slow))",
+        "$rose(!s.triggered)",
+        "$past(!x, 0, , @(posedge slow))",
+        "$past(!x, 0, 1'b0)",
+        "$past(s.triggered, 0)",
+    ] {
+        let boolean = format!("!en || {call}");
+        assert_calls("gate_live", &boolean, 0, Some("no_sample"));
+    }
+}
+
+/// One assertion in a module with an interface port.
+const PORT: &str = "`timescale 1ps/1ps
+interface bus(input logic clk);
+  typedef struct packed { logic [3:0] h, l; } pair_t;
+  pair_t p = 8'h35; logic [7:0] d = 3;
+  function automatic bit fn(); top.n++; return 1; endfunction
+endinterface
+module sub(input logic clk, bus b);
+  a0: assert property (@(posedge clk) BOOLEAN);
+endmodule
+module top;
+  logic clk = 0;
+  initial forever #5 clk = ~clk;
+  int n = 0;
+  bus b(clk);
+  sub u(clk, b);
+  initial #203 begin $display(\"T calls %0d\", n); $finish; end
+endmodule
+";
+
+/// A select and a structure's member of an interface port's variable (§25.3)
+/// are data, and the interface's function is a call.
+#[test]
+fn an_operand_read_through_an_interface_port_compiles() {
+    for name in ["b.d[1]", "b.p.h"] {
+        let boolean = format!("$past({name}, 1, 1'b0) == 1");
+        assert_calls_in(PORT, "gate_port", &boolean, 0, None);
+    }
+    let left = Some("sampled_value");
+    assert_calls_in(PORT, "gate_port_call", "$past(b.fn, 1, 1'b0)", 22, left);
+}
+
+/// A function of an instance, with a variable of its name in the top module.
+/// It returns another value from the eighth tick on.
+const HIDDEN: &str = "`timescale 1ps/1ps
+module sub(input logic clk);
+  int calls = 0, k = 0, fails = 0;
+  function automatic logic [3:0] f; calls++; return 4'(k / 8); endfunction
+  always @(posedge clk) k <= k + 1;
+  a0: assert property (@(posedge clk) BOOLEAN) else fails++;
+  final $display(\"T calls %0d fails %0d\", calls, fails);
+endmodule
+module top;
+  logic clk = 0;
+  logic [3:0] f = 0;
+  always #5 clk = ~clk;
+  sub u(clk);
+  initial #900 $finish;
+endmodule
+";
+
+/// `f` is the function of the instance and not the outer variable (§23.9), so
+/// the interpreter evaluates the operand, once for each sample at 90 ticks.
+#[test]
+fn a_function_with_the_name_of_an_outer_variable_is_called() {
+    for (boolean, fails) in [("$past(f) == 4'h0", 81), ("$stable(f) || k < 0", 11)] {
+        let dir = design_dir("gate_hidden", &HIDDEN.replace("BOOLEAN", boolean));
+        for (env, compiles) in modes() {
+            let text = run_in(&dir, &env, &[]);
+            let what = format!("{boolean} {env:?}:\n{text}");
+            let want = format!("T calls 90 fails {fails}");
+            assert_eq!(t_lines(&text), [want], "{what}");
+            assert_no_divergence(&text, &what);
+            if compiles {
+                let left = [("other_name".to_string(), 1, 90)];
+                assert_eq!(refused_of(&text, "sampled_operand"), left, "{what}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A null handle's property ends the simulation where the interpreter gets to
+/// it, at a tick with no sample too.
+#[test]
+fn a_property_of_a_null_handle_ends_the_simulation() {
+    let design = ONE
+        .replace("BOOLEAN", "!en || $past(o.d, 1, cyc < 5)")
+        .replace("c o = new;", "c o = new; initial #142 o = null;");
+    let dir = design_dir("gate_null", &design);
+    for (env, _) in modes() {
+        let (ok, text) = try_run_in(&dir, &env, &[]);
+        assert!(!ok, "{env:?}:\n{text}");
+        let fault = "null object dereference: 'o.d' read through a null handle (t=145)";
+        assert!(text.contains(fault), "{env:?}:\n{text}");
+        assert!(t_lines(&text).is_empty(), "{env:?}:\n{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The operand of `$past` is evaluated where its watch takes a sample, and at
@@ -149,9 +329,10 @@ fn a_closed_gate_leaves_the_operand_alone() {
         let text = run_in(&dir, &env, &[]);
         assert_eq!(t_lines(&text), CALLS_EXPECTED, "{env:?}:\n{text}");
         assert_no_divergence(&text, &format!("{env:?}"));
-        let compiled = counter_of(&text, "sva_leaf", "compiled=");
-        let want = if compiles { 6 } else { 0 };
-        assert_eq!(compiled, want, "{env:?}:\n{text}");
+        if compiles {
+            let want = [("sampled_value".to_string(), 6, 120)];
+            assert_eq!(refused_of(&text, "sva_leaf"), want, "{env:?}:\n{text}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -224,10 +405,10 @@ fn every_row_holds() -> Vec<String> {
     rows
 }
 
-/// The booleans of `p10` and `p11` stay with the interpreter, and so does
-/// `p5`'s: an operand that does not compile may call the function that reads
-/// `$past`. The other nine compile, and `p8`, which needs the current value,
-/// goes to the interpreter at the 14 ticks where its gate is closed.
+/// The booleans of `p5`, `p10` and `p11` stay with the interpreter, as their
+/// operands have calls. The other nine compile, and `p8`, which needs the
+/// current value, goes to the interpreter at the 14 ticks where its gate is
+/// closed.
 fn assert_left_to_the_interpreter(text: &str) {
     assert_eq!(counter_of(text, "sva_leaf", "compiled="), 9, "{text}");
     let left = refused_of(text, "sva_leaf");

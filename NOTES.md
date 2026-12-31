@@ -34,6 +34,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as
   the audit of compiled assertion code makes, saw two different values.
+* `$past`, `$rose`, `$fell`, `$stable` and `$changed` have the block's clock
+  also in an immediate assertion's condition, a case item, the condition of a
+  `for`, `while` or `do`, the count of a `repeat` and the initial value of a
+  block's variable (§16.14.6). They gave the value of now there.
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the

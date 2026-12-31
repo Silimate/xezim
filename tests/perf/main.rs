@@ -3,6 +3,7 @@
 //! Guards against PERFORMANCE regressions using deterministic work counters
 //! rather than wall-clock, which would flake. See the module below.
 
+mod idle_assertions;
 mod work_counters;
 
 mod specify_memory;
@@ -16,6 +17,7 @@ mod packed_matrix_workload;
 mod design_shape_regression;
 mod front_end_levers;
 mod comb_fixed_bit;
+mod late_default_disable;
 mod loop_block_counters;
 mod packed_record_edge_loop;
 mod packed_member_path_store;
@@ -42,6 +44,7 @@ mod eqc_branch;
 
 mod struct_resolver_compiled;
 
+mod disable_guard_code;
 mod displaced_local_meta_reapply;
 
 mod same_name_live_frames_943;
@@ -80,6 +83,7 @@ mod sva_leaf_names;
 mod sampled_operand_code;
 mod sampled_operand_gates;
 mod sampled_operand_names;
+mod sampled_watch_samples;
 mod class_spec_caching;
 mod struct_operand_type_probe;
 mod struct_member_read_copies;

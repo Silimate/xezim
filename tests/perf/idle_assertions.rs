@@ -32,6 +32,7 @@ const DESIGN: &str = include_str!("idle_assertions.sv");
 const LATE_CLOCK: &str = include_str!("idle_late_clock.sv");
 const SHARED_GATE: &str = include_str!("idle_shared_gate.sv");
 const GUARD_SLOT: &str = include_str!("idle_guard_slot.sv");
+const CHECKS: &str = include_str!("idle_checks.sv");
 const PROCEDURAL: &str = include_str!("idle_procedural.sv");
 
 /// Per assertion, the times of its failures; `a..b` is one at every tick
@@ -260,7 +261,7 @@ fn a_guard_that_moves_with_the_clock_disables_the_attempt() {
                 "top.g_continuous.r_continuous 20 15 0 0 5",
             ];
             assert_eq!(counts(&dir), expected, "{env:?}:\n{text}");
-            assert_eq!(repeats(&text, "ticks=") > 20, idle != "0", "{text}");
+            assert_eq!(repeats(&text, "ticks=") > 15, idle != "0", "{text}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -300,6 +301,71 @@ fn an_assertion_in_a_procedure_is_not_repeated() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program reads the variables of its boolean or guard, whichever moves
+/// during its first evaluations, which the interpreter checks, or later.
+#[test]
+fn a_change_during_the_checks_is_seen() {
+    let dir = design_dir("idle_checks", CHECKS);
+    for env in MODES {
+        for idle in ["1", "check", "0"] {
+            let mut env = env.to_vec();
+            env.push(("XEZIM_SVA_IDLE", idle));
+            let text = run_in(&dir, &env, &[]);
+            let expected = [
+                "r_a 115..205",
+                "r_b 15..205",
+                "r_c 115..205",
+                "r_d 5..105",
+                "r_e 5",
+                "r_f 5..105",
+            ];
+            assert_eq!(rows(&text), expected, "{env:?}:\n{text}");
+            assert!(text.contains("CHECKS_DONE 212"), "{env:?}:\n{text}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The interpreter checks the first four evaluations of a program, and with
+/// `XEZIM_PURE_VERIFY=1` all of them. A repeat, or the kept result of a
+/// guard, would skip a check, so both start only afterwards: of 20 ticks at
+/// rest, four are checked, and the result of the fifth is repeated.
+#[test]
+fn a_result_is_repeated_only_after_the_checks_of_its_programs() {
+    let src = "`timescale 1ns/1ns
+module top;
+  logic clk = 0, a = 1, b = 0, off = 0;
+  r_pass: assert property (@(posedge clk) disable iff (off ? 1'b1 : 1'b0) a);
+  r_vacuous: assert property (@(posedge clk) b |-> !a);
+  always #5 clk = ~clk;
+  initial #202 $finish;
+endmodule
+";
+    let dir = design_dir("idle_after_checks", src);
+    for idle in ["1", "check"] {
+        let text = run_in(&dir, &[("XEZIM_SVA_IDLE", idle)], &[]);
+        assert_eq!(repeats(&text, "ticks="), 2 * 15, "{idle}:\n{text}");
+        assert_eq!(guard_evals(&text), 4, "{idle}:\n{text}");
+        let env = [("XEZIM_SVA_IDLE", idle), ("XEZIM_PURE_VERIFY", "1")];
+        let text = run_in(&dir, &env, &[]);
+        assert_eq!(repeats(&text, "ticks="), 0, "{idle}:\n{text}");
+        assert!(guard_evals(&text) >= 20, "{idle}:\n{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How often the programs of guards ran.
+fn guard_evals(text: &str) -> u64 {
+    text.lines()
+        .find(|l| l.starts_with("[PROF] pure_exprs disable_guard "))
+        .and_then(|l| {
+            l.split_whitespace()
+                .find_map(|w| w.strip_prefix("evals_compiled="))
+        })
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("missing guard counts:\n{text}"))
 }
 
 /// §16.5.1, §16.9.3: a tick at which a function that the assertion reads has

@@ -1092,6 +1092,10 @@ pub(super) struct SampledWatch {
     /// The concurrent assertion that clocks this watch, if any.
     #[serde(default)]
     pub(super) site: Option<usize>,
+    /// `activation_scope` where the call is evaluated. A sampled-value call in
+    /// the operand or the gate has its clock and history by it
+    /// (`in_watch_context`).
+    pub(super) scope: Option<String>,
     /// The program of the operand (`pure_code`), built at the first tick.
     /// Not saved: a restored watch builds it again.
     #[serde(skip)]

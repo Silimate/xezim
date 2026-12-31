@@ -1687,7 +1687,7 @@ impl Simulator {
             }
             let e = self.sampled_watches[i].expr.clone();
             let ops = self.sampled_watches[i].sample_ids.clone();
-            let v = self.eval_with_defaults(&e, &ops);
+            let v = self.in_watch_context(i, |sim| sim.eval_with_defaults(&e, &ops));
             self.sampled_watches[i].default = Some(v);
         }
     }
@@ -2539,6 +2539,7 @@ impl Simulator {
             last_sample_time: None,
             default,
             site: clock_site,
+            scope: self.activation_scope.borrow().clone(),
             op_code: Default::default(),
             gate_code: Default::default(),
         });

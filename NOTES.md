@@ -57,7 +57,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   names it so. `##N` still has one default clocking for the design.
 * These calls in a function, an initial block or an `always_comb` keep a
   history for each instance (§16.9.3). The second instance of a module
-  read the operand and the clock of the first one.
+  read the operand and the clock of the first one. So does such a call inside
+  the operand of another (`$past($rose(req))`), in an `always` block too.
 * `$past`, `$rose`, `$fell`, `$stable` and `$changed` have the block's clock
   also in an immediate assertion's condition, a case item, the condition of a
   `for`, `while` or `do`, the count of a `repeat` and the initial value of a

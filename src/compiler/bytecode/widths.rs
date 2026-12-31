@@ -414,6 +414,7 @@ impl<'a> BytecodeCompiler<'a> {
             | ExprKind::This => true,
             ExprKind::Paren(x) | ExprKind::Index { expr: x, .. } => Self::has_no_operator(x),
             ExprKind::MemberAccess(m) => Self::has_no_operator(&m.expr),
+            ExprKind::TypedPattern { pattern, .. } => Self::has_no_operator(pattern),
             ExprKind::RangeSelect(r) => Self::has_no_operator(&r.expr),
             ExprKind::Concatenation(parts) => parts.iter().all(Self::has_no_operator),
             ExprKind::Replication(r) => r.exprs.iter().all(Self::has_no_operator),

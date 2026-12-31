@@ -4092,6 +4092,15 @@ impl<'a> BytecodeCompiler<'a> {
                     if !self.compile_blocking_target(lvalue, store_reg, width) {
                         return None;
                     }
+                    // §11.4.1: a member with its own width is read back as an
+                    // operand of the enclosing expression, which extends it by
+                    // its declared sign or by zeros (§11.8.2).
+                    if !self.members_as_int.get()
+                        && self.in_subroutine()
+                        && self.member_signal(lvalue).is_some()
+                    {
+                        return self.compile_expr(lvalue, ctx_width);
+                    }
                     let out = if matches!(
                         &lvalue.kind,
                         ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty())

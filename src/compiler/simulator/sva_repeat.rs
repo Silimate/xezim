@@ -33,6 +33,9 @@
 //! `XEZIM_SVA_IDLE=0` evaluates every tick. `XEZIM_SVA_IDLE=check` evaluates
 //! those that would have been repeated too, and ends the run if one differs
 //! from what the site kept in its result, its counts or a value it reads.
+//! As `check` evaluates every tick, it does not show what else an evaluation
+//! leaves behind for a later one, such as the gate above: for that, compare a
+//! run with one under `XEZIM_SVA_IDLE=0`.
 
 use super::*;
 

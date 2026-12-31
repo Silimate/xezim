@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* An assertion that names a package constant or an enumeration label which
+  another package in use declares too takes the one its module imports, or the
+  one `pkg::NAME` names. Concurrent assertions could take the other package's,
+  so a right design failed or a wrong one passed (§16.7, §26.3). Compiled
+  booleans read such a constant from the parameter table, so they stay
+  compiled.
 * A VHDL condition that reads a bit or a slice of an array element, or of a
   function's result, is no longer always `'U'`: the element is read before the
   condition is tested, again on each turn of a `while` and at each event of a

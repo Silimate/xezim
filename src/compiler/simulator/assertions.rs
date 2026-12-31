@@ -6756,6 +6756,9 @@ impl Simulator {
         span: Span,
     ) -> Option<Expression> {
         let name = self.resolve_hier_name(h).into_owned();
+        if self.scope_is_lost(h, &name) {
+            return None;
+        }
         let &id = self.signal_name_to_id.get(name.as_str())?;
         if self.has_array_entry(&name)
             || self.has_array_2d_or_nd(&name)

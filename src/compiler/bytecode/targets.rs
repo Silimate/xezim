@@ -3061,7 +3061,9 @@ impl<'a> BytecodeCompiler<'a> {
             // e.g. `a.field1 = Tsum(...).field1;` where `a.field1` is a separate signal.
             ExprKind::MemberAccess(bx_member_access7) => {let (expr, member) = (&bx_member_access7.expr, &bx_member_access7.member);
                 if let Some((id, name)) = self.member_signal(lhs) {
-                    if self.string_signals.is_some_and(|s| s.contains(&name)) {
+                    if self.in_subroutine()
+                        && self.string_signals.is_some_and(|s| s.contains(&name))
+                    {
                         self.emit(Insn::BlockingAssignString(as_sig_id(id), val_reg));
                         return true;
                     }

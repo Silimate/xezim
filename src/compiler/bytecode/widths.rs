@@ -354,11 +354,15 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    /// §7.2, §23.6, §11.6.1: a target that `member_signal` finds is as wide as
-    /// that signal. Any other gets no guess: 32 bits cut a wider value, a
-    /// string and a real before the store saw them, and kept the carry of a
-    /// narrower one, so the statement is refused.
+    /// §7.2, §23.6, §11.6.1: in a subroutine, a target that `member_signal`
+    /// finds is as wide as that signal. Any other gets no guess: 32 bits cut a
+    /// wider value, a string and a real before the store saw them, and kept
+    /// the carry of a narrower one, so the statement is refused. Other code
+    /// names such a signal by a dotted identifier.
     fn member_signal_width(&self, lhs: &Expression) -> u32 {
+        if !self.in_subroutine() {
+            return 32;
+        }
         self.member_signal(lhs)
             .and_then(|(id, _)| self.signal_widths.get(id).copied())
             .unwrap_or_else(|| {

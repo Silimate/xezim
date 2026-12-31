@@ -713,11 +713,17 @@ impl<'a> BytecodeCompiler<'a> {
         found.cloned()
     }
 
+    /// Whether the code being compiled is the body of a subroutine, inlined or
+    /// compiled on its own.
+    pub(super) fn in_subroutine(&self) -> bool {
+        self.method_mode || !self.inlining_stack.is_empty()
+    }
+
     /// §7.2, §23.6: the signal, and its name, that a member access in a
     /// subroutine body names: a member of an unpacked-struct variable (`lv.f`)
-    /// or a signal of an instance or interface (`bus.data`). A process body has
-    /// the dotted identifier, which `lookup_signal_id` finds. None when the
-    /// frame binds the base name.
+    /// or a signal of an instance or interface (`bus.data`). Other code has the
+    /// dotted identifier, which `lookup_signal_id` finds. None when the
+    /// subroutine binds the base name.
     pub(super) fn member_signal(&self, e: &Expression) -> Option<(usize, String)> {
         let ExprKind::MemberAccess(m) = &e.kind else {
             return None;
@@ -728,7 +734,7 @@ impl<'a> BytecodeCompiler<'a> {
         let [base] = h.path.as_slice() else {
             return None;
         };
-        if self.frame_binds(&base.name.name) {
+        if self.in_subroutine() && self.frame_binds(&base.name.name) {
             return None;
         }
         let name = cat_dot(&base.name.name, &m.member.name);

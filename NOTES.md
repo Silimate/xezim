@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A function or class method that stores an element of a packed array
+  (`a[i] = v;` with `logic [3:0][7:0] a`), in a module, a package, an instance
+  or an interface, writes that element (§7.4.1, §7.4.6). Once the subroutine
+  was compiled, at its 33rd call at the latest, it wrote one bit of the array
+  instead, and an index outside the range wrote one too. Tasks and code in
+  `always` and `initial` blocks were right.
 * `$past` before its operand has the history it asks for gives the default
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as

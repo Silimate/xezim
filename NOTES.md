@@ -34,6 +34,20 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as
   the audit of compiled assertion code makes, saw two different values.
+* `$past`, `$rose`, `$fell`, `$stable` and `$changed` without a clock argument
+  in an `always` block take the block's own clock before a default clocking:
+  the one edge whose signal the body names nowhere else, in a body without a
+  further wait (§16.9.3, §16.14.6). `@(negedge rst_n or posedge clk)` samples at
+  `clk`; it sampled at `rst_n`. Everywhere else, and in a concurrent assertion or
+  a sequence without a clock, the default clocking is the one of the call's own
+  module, interface or program instance (§14.12), with its own edge. One default
+  clocking served the whole design, also modules without any, so two instances
+  on different clocks shared one of them. A design's only clocking block no
+  longer counts as the default for these calls and assertions when nothing
+  names it so. `##N` still has one default clocking for the design.
+* These calls in a function, an initial block or an `always_comb` keep a
+  history for each instance (§16.9.3). The second instance of a module
+  read the operand and the clock of the first one.
 * `$past`, `$rose`, `$fell`, `$stable` and `$changed` have the block's clock
   also in an immediate assertion's condition, a case item, the condition of a
   `for`, `while` or `do`, the count of a `repeat` and the initial value of a

@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A macro of the command line (`+define+`, `-D`) keeps its value over a
+  `` `define `` in the source, in library files too. One with another text is
+  reported once, with its file, line and both texts. `` `undef `` removes the
+  macro, and a `` `define `` after it counts. The standard rules only on macros
+  the source defines, and simulators differ (§22.5; xezim-core)
 * A VHDL condition that reads a bit or a slice of an array element, or of a
   function's result, is no longer always `'U'`: the element is read before the
   condition is tested, again on each turn of a `while` and at each event of a

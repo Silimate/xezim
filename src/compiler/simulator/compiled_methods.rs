@@ -2693,6 +2693,15 @@ impl Simulator {
         {
             return None;
         }
+        // A failed VHDL check ends the run, and the interpreter runs no further
+        // statement. A compiled check later in the same expression would
+        // report a second failure.
+        if self.finished
+            && xezim_core::vhdl::enabled()
+            && xezim_core::vhdl::is_generated_span(fd.name.name.span)
+        {
+            return None;
+        }
         let cname = self.free_fn_class_name(pkg_scope);
         let ret_is_string = Self::is_string_data_type(&fd.return_type);
         self.try_run_compiled_method(

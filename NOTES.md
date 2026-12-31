@@ -19,6 +19,33 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   still computes at 32 bits. It affected functions and tasks called from
   `always` blocks, and functions, class methods and package functions called
   from `initial` blocks after their first 32 calls.
+* `$bits` and the array queries (`$size`, `$left` and so on) of a member of an
+  interface port are known at elaboration, and each instance has those of the
+  interface connected to it (§20.6.2, §20.7, §25.3). They read 0 there without
+  a message: a port or variable sized by `$bits(bus.id)` was one bit wide, `if
+  ($bits(bus.user) > 32)` left its generate block out and a loop up to
+  `$bits(bus.addr)` made no blocks. The same query at run time was right. A
+  size that is known only at run time, such as that of a queue in the
+  interface, is an error in a constant expression (§11.2.1), and so is a member
+  that xezim cannot size at elaboration yet.
+* `$bits` of a package's constant is its width, by its scope name, in the
+  package itself and in a module that imports it (§20.6.2, §26.3). It read 0
+  unless the top module imported the package too, so `logic [$bits(Default)-1:0]`
+  was one bit wide.
+* A size query in the arguments, the result or the variables of a subroutine
+  (§13.3, §13.4), or in the value of a parameter (`.WIDTH($size(bus))`, §23.10),
+  is answered in the scope that it is written in. Such an argument was one bit
+  wide and such a parameter 0 or the default.
+* A VHDL call, operator or enumeration literal denotes the declaration that the
+  visibility rules give. A subprogram hides one with the same profile further
+  out, the operators of a type count only where they are visible, and a function
+  that needs arguments no longer competes with a literal of its name. Valid
+  designs stopped with "ambiguous call" or "no matching subprogram" (IEEE 1076
+  §4.5.1, §5.2, §9.3.6, §12.3–§12.5; xezim-core).
+* An assertion written before the `default disable iff` of its own block, in
+  a module whose default guards a different signal, follows its block's guard
+  alone (§16.15). It kept the last result while the signal of the module's
+  guard held, so it could stay disabled after its own guard had ended.
 * A VHDL condition that reads a bit or a slice of an array element, or of a
   function's result, is no longer always `'U'`: the element is read before the
   condition is tested, again on each turn of a `while` and at each event of a
@@ -356,6 +383,30 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   2.5 s and now take 0.6 s. An enum, a structure, an array typedef and a type
   that names a type parameter, a parameterized class or another typedef are
   still entered each time.
+* A concurrent assertion whose inputs all hold their values gives the result
+  of its last tick again without being evaluated (§16.5, §16.14). At most
+  clock ticks most assertions of a design are at rest, and each one was
+  evaluated at every tick. The result stands until the sampled value of a
+  variable that the property reads changes, the history of one of its
+  sampled-value functions does, its guard holds, or an assertion or coverage
+  control is called. An assertion with a pass action, several clocks, an
+  abort condition or a match item, and one that the interpreter evaluates,
+  runs at every tick as before. `[PROF] sva_repeat` counts the repeated ticks
+  and says why the other assertions have none. `XEZIM_SVA_IDLE=0` turns it
+  off; `XEZIM_SVA_IDLE=check` evaluates those ticks as well and ends the run
+  if one gives another result.
+* A `disable iff` guard that reads a member of a packed structure, a select,
+  an array element or `$past` and its like is compiled at its first
+  evaluation (§16.12). It is then looked at only while its assertion has an
+  attempt to cancel, and evaluated again only when a variable it reads has
+  changed; it was interpreted at every clock event of the design. A guard
+  with a call, `$sampled` or `triggered` is interpreted as before. `[PROF]
+  pure_exprs disable_guard` counts the compiled guards.
+* A sampled-value function (`$past`, `$rose`, ...) copies the variables of its
+  operand only when its clock moves, and the copies still hold the values from
+  the start of the time slot (§16.5.1, §16.9.3). Every slot with an edge
+  copied them for every such function of the design. `[PROF]
+  sampled_watches=... samples=... values_copied=...` counts them.
 * The operand and the `$past` gate of a sampled-value function in a
   concurrent assertion are compiled once and kept, rather than interpreted
   at every tick of their clock (§16.9.3). `[PROF] pure_exprs

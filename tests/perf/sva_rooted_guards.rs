@@ -5,8 +5,8 @@
 //! hold. The guard still sees every change of the net, from a hierarchical
 //! write, a nonblocking write, `force` and `release`, or a VPI deposit, while
 //! idle and with an attempt in flight, and after a checkpoint restore. A
-//! guard that calls a function, a rooted name of a net of the top module (no
-//! `.` in its path) and a bit of a vector stay evaluated at every pass. The
+//! guard that calls a function and a rooted name of a net of the top module
+//! (no `.` in its path) stay evaluated at every pass. The
 //! `[PROF]` counters (`XEZIM_PROFILE_TIMING=1`) count the guards evaluated
 //! and the guards the edge pass looks at between ticks (`loud_guards`).
 //!
@@ -31,9 +31,9 @@ const ROOTED: &str = r#"
 //   force/release and nonblocking writes, while idle and with an attempt in
 //   flight; g[1]'s stays low. Each `b` pulse starts an attempt that fails
 //   three ticks later unless the guard cancels it.
-//   Sites that stay evaluated at every pass: a guard calling a function, a
-//   rooted name of a net of `top` (`$root.r1`, through `wrap1`), and a bit
-//   of a vector.
+//   Sites that stay evaluated at every pass: a guard calling a function, and
+//   a rooted name of a net of `top` (`$root.r1`, through `wrap1`). A bit of a
+//   vector is compiled.
 `timescale 1ps/1ps
 module leaf (input logic clock, input logic reset, input logic b);
   int fails = 0;
@@ -292,9 +292,12 @@ fn counter(text: &str, line: &str, key: &str) -> u64 {
 }
 
 /// The two rooted guards, whose paths hold a generate index
-/// (`$root.g[0].ui.rst_q`), are quiet: of the five sites only the three that
-/// must stay are evaluated at every pass. Before, all five were, at each of
-/// the 440 picosecond slots (2,200 guard evaluations).
+/// (`$root.g[0].ui.rst_q`), are quiet. So is `rv[1] !== 1'b0`, a bit of a
+/// vector: it is compiled, so the variables that decide it are known. Of the
+/// five sites only the two that must stay are evaluated at every pass.
+/// Before, all five were, at each of the 440 picosecond slots (2,200 guard
+/// evaluations). `ROOTED_EXPECTED` holds the failures under each guard: the
+/// two rooted ones first, then `$root.r1`, the function and the bit.
 #[test]
 fn a_rooted_parent_net_in_a_guard_keeps_it_quiet() {
     for env in MODES {
@@ -302,12 +305,12 @@ fn a_rooted_parent_net_in_a_guard_keeps_it_quiet() {
         assert_eq!(t_lines(&text), [ROOTED_EXPECTED], "{env:?}:\n{text}");
         let loud = counter(&text, "[PROF] sva_scan ", "loud_guards=");
         assert_eq!(
-            loud, 3,
+            loud, 2,
             "{env:?}: the rooted guards are evaluated at every pass:\n{text}"
         );
         let guards = counter(&text, "[PROF] sva_site_visits=", "sva_guard_evals=");
         assert!(
-            guards <= 3 * 440 + 100,
+            guards <= 2 * 440 + 100,
             "{env:?}: {guards} guard evaluations: a rooted guard is evaluated while its cells hold"
         );
     }

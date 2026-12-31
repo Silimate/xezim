@@ -158,6 +158,7 @@ mod instance_collections_resolve_by_scope;
 mod instance_loop_local_shadows_module_var;
 mod instance_task_in_forever_loop;
 mod interface_port_inside;
+mod interface_port_member_sizes;
 mod interface_same_name_drive_1123;
 
 mod explicit_dollar_root_read_1124;

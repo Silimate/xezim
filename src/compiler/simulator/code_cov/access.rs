@@ -310,6 +310,7 @@ impl Simulator {
         let Some(sel) = self.cov_selection_raw(ty, mode, target, literal) else {
             return SV_COV_ERROR;
         };
+        self.sva_all_stale();
         let control = &mut self.coverage_control;
         let mut active = 0;
         let mut sites = 0;

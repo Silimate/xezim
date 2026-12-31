@@ -498,6 +498,7 @@ impl Simulator {
             }
             self.assert_ctl = Some(Box::new(c));
         }
+        self.sva_all_stale();
         if entry.ctl == CTL_KILL {
             self.assert_ctl_kill(&entry);
         }

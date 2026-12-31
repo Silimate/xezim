@@ -1052,6 +1052,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Stuck-clock detector: wall-clock window (seconds)",
     ),
     (
+        "XEZIM_SVA_IDLE",
+        "Concurrent assertions: 0 evaluates every tick, also when nothing the last result was computed from has changed; `check` evaluates those ticks too and ends the run if one gives another result (default 1)",
+    ),
+    (
         "XEZIM_SVA_OR_SETTLE_EARLY",
         "Same as --sva-or-settle-early: a vacuous `or` operand settles the `or` beside a pending one (§16.14.8; 1 enables)",
     ),

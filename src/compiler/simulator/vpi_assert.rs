@@ -475,6 +475,7 @@ impl Simulator {
         }
         self.sva_sites[i].attempts = live;
         self.sva_sites[i].attempt_meta = live_meta;
+        self.sva_sites[i].repeat.forget();
         if self.vpi_assert_on {
             for start in killed {
                 self.vpi_assert_fire(i, CB_KILL, start);
@@ -495,6 +496,7 @@ impl Simulator {
         }
         s.matured.clear();
         s.past_snapshots.clear();
+        s.repeat.forget();
         s.fired = false;
         self.sva_proc_pending.retain(|p| p.0 != i);
     }
@@ -762,6 +764,7 @@ pub unsafe extern "C" fn vpi_register_assertion_cb(
             user_data: user_data as usize,
         });
         sim.vpi_assert_on = true;
+        sim.sva_all_stale();
         Some(id)
     });
     match id {

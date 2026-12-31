@@ -387,7 +387,9 @@ thread_local! {}
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
 // a25e: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25e;
+// a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
+// a266: a25e and a265 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a266;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the

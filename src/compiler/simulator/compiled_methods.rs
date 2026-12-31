@@ -4455,6 +4455,11 @@ impl Simulator {
                         &self.module.arrays,
                         &self.widths,
                     );
+                    // §7.4.1: a store to an element of a packed array needs the
+                    // declared ranges here as in a process. Without them it
+                    // compiled to a store of the wrong bits.
+                    compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
+                    compiler.set_packed_full_dims(&self.module.packed_full_dims);
                     compiler.set_array_first_id(&self.array_first_id);
                     compiler.set_array_nd_first_id(&self.array_nd_first_id);
                     compiler.set_unpacked_structs(&self.unpacked_struct_leaves);

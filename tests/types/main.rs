@@ -590,6 +590,7 @@ mod block_local_param_dims;
 mod self_determined_ternary_mixed_signed_width;
 mod narrow_signed_index_negative_lsb;
 mod packed_struct_local_member_store;
+mod two_state_static_locals;
 
 mod nested_string_concat_param;
 mod submodule_struct_array_member_writes;
@@ -609,5 +610,9 @@ mod packed_field_select_range;
 mod member_chain_width;
 mod frame_names_hide_signals;
 mod bits_of_member_constant_689;
+mod bits_of_builtin_type_constant;
 mod const_fn_struct_array_690;
 mod package_function_names;
+mod packed_element_stores_in_subroutines;
+mod packed_array_names_in_methods;
+mod packed_struct_array_names_in_methods;

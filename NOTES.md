@@ -14,6 +14,26 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   a module whose default guards a different signal, follows its block's guard
   alone (§16.15). It kept the last result while the signal of the module's
   guard held, so it could stay disabled after its own guard had ended.
+* A VHDL condition that reads a bit or a slice of an array element, or of a
+  function's result, is no longer always `'U'`: the element is read before the
+  condition is tested, again on each turn of a `while` and at each event of a
+  `wait until`, and only when the operand of `and`/`or` or the assertion message
+  that needs it is evaluated (IEEE 1076 §9.2.2, §10.2, §10.3, §10.8–§10.10;
+  xezim-core)
+* A function or class method that stores an element of a packed array
+  (`a[i] = v;` with `logic [3:0][7:0] a`), in a module, a package, an instance
+  or an interface, writes that element (§7.4.1, §7.4.6). Once the subroutine
+  was compiled, at its 33rd call at the latest, it wrote one bit of the array
+  instead, and an index outside the range wrote one too. Tasks and code in
+  `always` and `initial` blocks were right.
+* A static local of a task or function that has a 2-state type and an
+  initializer (`static bit [31:0] r = 0;`) drops x and z when it is written,
+  as other 2-state variables do (§6.3.1, §6.11.2). It kept them, so
+  `r = x; r === 0` was false, and a checker that copies a bus with unused
+  bits into such a variable reported a mismatch. So does a member of a
+  2-state packed struct (`s.a = x`) in such a local and in the locals of an
+  `initial` block. A select or member of a class property keeps x and z
+  when a 2-state module variable has the property's name (§23.9).
 * `$past` before its operand has the history it asks for gives the default
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as
@@ -237,6 +257,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and an unsigned value with the same digits, shared one entry: with
   `$bits(P)` in the range, the specialization stored to first set the width
   of the other, and stores to its objects were cut off or padded.
+* `$bits(logic)`, `$bits(bit)`, `$bits(reg)` and `$bits` of a real type are the
+  size of the type in every constant (§20.6.2). They were 0 in a `localparam`,
+  an instance's parameter, a generate condition, a package constant and a
+  constant function, so a register with `WIDTH = $bits(logic)` never took its
+  input. (Silimate/xezim-core#89)
 
 **Usability**
 

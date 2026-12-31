@@ -262,7 +262,8 @@ impl<'a> BytecodeCompiler<'a> {
     /// belong to a variable of another scope. A `$root`-marked name is the
     /// full name of a signal, written by the module that connected it to a
     /// port (§23.3.3, §23.6), so it is never looked up in this scope. None
-    /// when the name is no signal, or is marked with any other root.
+    /// when the name is no signal, is marked with any other root, or is one
+    /// that the subroutine binds itself (`method_binds_root`).
     pub(super) fn signal_and_declared_name(
         &self,
         hier: &HierarchicalIdentifier,
@@ -272,6 +273,9 @@ impl<'a> BytecodeCompiler<'a> {
             Some(crate::ast::expr::HierRoot::Root) if !self.unresolved_drivers => true,
             Some(_) => return None,
         };
+        if self.method_binds_root(hier) {
+            return None;
+        }
         let id = self.lookup_signal_id(hier)?;
         let raw = Self::hier_raw_name(hier);
         let scoped = self
@@ -1202,7 +1206,7 @@ impl<'a> BytecodeCompiler<'a> {
         hier: &HierarchicalIdentifier,
         member: &str,
     ) -> Option<(u32, Option<(i64, i64)>)> {
-        let widths = self.packed_elem_widths?;
+        let widths = self.packed_elem_widths_for(hier)?;
         for candidate in self.packed_member_keys(root_key, hier, member) {
             if let Some(&elem_w) = widths.get(candidate.as_str()).filter(|&&w| w > 0) {
                 let dim = self
@@ -1266,7 +1270,7 @@ impl<'a> BytecodeCompiler<'a> {
         let (root_value, root_key, hier, layout) = self.compile_packed_struct_value(root)?;
         let f = layout.get(&member.name)?;
         let (field_offset, field_w) = (f.offset, f.width);
-        let all_dims = self.packed_full_dims?;
+        let all_dims = self.packed_full_dims_for(&hier)?;
         let dims: Vec<(i64, i64)> = self
             .packed_member_keys(&root_key, &hier, &member.name)
             .iter()
@@ -1352,7 +1356,10 @@ impl<'a> BytecodeCompiler<'a> {
         if self.lookup_signal_id_by_name(&key) != Some(id) || self.lookup_array_name(&hier).is_some() {
             return None;
         }
-        let dims = self.packed_full_dims?.get(&format!("{key}.{member}"))?.to_vec();
+        let dims = self
+            .packed_full_dims_for(&hier)?
+            .get(&format!("{key}.{member}"))?
+            .to_vec();
         if dims.len() <= indices.len() { return None; }
         tail.reverse();
         let leaf = tail.join(".");
@@ -1858,7 +1865,7 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let raw = Self::hier_raw_cow(hier);
-        let m = self.packed_full_dims?;
+        let m = self.packed_full_dims_for(hier)?;
         // §23.6 / §7.4.1: absolute names use the same top-prefix
         // normalization as signal lookup, including their packed geometry.
         let top_rest = self.top_module_name.as_ref()
@@ -2169,13 +2176,13 @@ impl<'a> BytecodeCompiler<'a> {
         let (Some(mut dt), Some(types)) = (declared, self.typedef_types) else {
             // No declaration on record (a net, say): the packed shape tables
             // decide, and a name in neither is a plain vector.
-            if let Some(&ew) = self.packed_elem_widths.and_then(|m| {
+            if let Some(&ew) = self.packed_elem_widths_for(h).and_then(|m| {
                 scoped.and_then(|q| self.packed_shape_at(m, q)).or_else(|| self.packed_shape_at(m, raw))
             }) {
                 return (ew > 0).then_some(ew);
             }
             if self
-                .packed_full_dims
+                .packed_full_dims_for(h)
                 .and_then(|m| {
                     scoped
                         .and_then(|q| self.packed_dims_at(m, q))

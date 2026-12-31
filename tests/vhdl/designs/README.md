@@ -13,5 +13,7 @@ holds run options (GHDL's, which xezim accepts too) for both simulators.
 cannot call instantiated generic subprograms (it reports an internal
 error), so `regen.sh` reports it as failed and leaves the golden alone.
 
-`condition_selects.golden` is xezim's output, checked by hand against the
-LRM and not yet with GHDL.
+`condition_selects.golden`, `array_between_calls.golden` and
+`plain_functions.golden` are xezim's output, checked by hand against the LRM
+and not yet with GHDL. `array_in_procedure.golden` was calculated outside
+the simulator and not checked with GHDL either.

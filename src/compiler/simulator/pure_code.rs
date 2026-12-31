@@ -159,6 +159,22 @@ impl PureProg {
         }
     }
 
+    /// Add what decides the value of the program to `cells`, as (first id,
+    /// count), and to `watches`, those of the sampled-value functions it
+    /// reads, each with whether the function reads its operand's current
+    /// sample too (all but `$past`).
+    pub(super) fn reads(&self, cells: &mut Vec<(usize, usize)>, watches: &mut Vec<(usize, bool)>) {
+        cells.extend_from_slice(&self.cells);
+        let current = |i: &SampledInput| i.name != "$past" || i.n == 0;
+        watches.extend(self.inputs.iter().map(|i| (i.widx, current(i))));
+        for select in &self.selects {
+            match &select.index {
+                SelectIndex::Signal(id) => cells.push((*id, 1)),
+                SelectIndex::Program(p) => p.reads(cells, watches),
+            }
+        }
+    }
+
     /// An empty `SvaGuardMemo` with the cells that decide the value of the
     /// program, or None when a sampled-value function's history does as well,
     /// or when it reads more than eight, as from an array.
@@ -270,6 +286,23 @@ const SAMPLED_TYPE: u8 = 5;
 const NO_SAMPLE: u8 = 6;
 
 impl PureCode {
+    /// The program, if one has been built and no check has turned it off.
+    pub(super) fn program(&self) -> Option<&PureProg> {
+        let built = self.prog.get()?.as_ref().ok();
+        built.filter(|_| !self.off.load(Relaxed))
+    }
+
+    /// Whether a program has been built, one that a check has turned off
+    /// since included.
+    pub(super) fn built(&self) -> bool {
+        self.prog.get().is_some_and(Result::is_ok)
+    }
+
+    /// Whether the interpreter evaluates the expression for good.
+    pub(super) fn refused(&self) -> bool {
+        self.prog.get().is_some() && self.program().is_none()
+    }
+
     /// The code of a boolean that `sva_fold_edge` copied for one tick of a
     /// property with a future sampled-value function (§16.9.3): evaluated
     /// once, so it stays with the interpreter without being compiled. Its
@@ -353,6 +386,11 @@ impl Default for PureStats {
 }
 
 impl PureStats {
+    /// How many evaluations the interpreter made.
+    pub(super) fn interpreted(&self) -> u64 {
+        self.counts[3]
+    }
+
     /// The index of the reason `why` in `reasons`, added at its first use;
     /// `OTHER` once the table holds 256 reasons.
     fn reason(&mut self, why: &'static str) -> u8 {

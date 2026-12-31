@@ -230,6 +230,11 @@ pub(super) struct SvaClockedSite {
     /// quiet from then on.
     #[serde(skip)]
     pub(super) guard_code: super::pure_code::PureCode,
+    /// The result of the last tick, while nothing it was computed from has
+    /// changed (`sva_repeat`). Not saved: a restored site evaluates its
+    /// next tick.
+    #[serde(skip)]
+    pub(super) repeat: super::sva_repeat::SvaRepeat,
     /// The clock event happened and the attempts it starts have not been
     /// evaluated yet (`sva_note_edges`).
     pub(super) fired: bool,
@@ -1058,6 +1063,10 @@ pub(super) struct SampledWatch {
     pub(super) pending_sample: Option<(u64, Value)>,
     pub(super) sample_ids: Vec<usize>,
     pub(super) depth: usize,
+    /// How many of the latest samples, the ones gone from `hist` too, are
+    /// known to be equal. Not saved: a restored watch counts again.
+    #[serde(skip)]
+    pub(super) same: usize,
     /// Time of the most recent sample. A PROCEDURAL `$past` runs before this
     /// slot's sampler (an SVA site after it), so the reader checks whether the
     /// current edge is already at the front of `hist` before indexing.

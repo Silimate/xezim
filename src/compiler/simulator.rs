@@ -1932,6 +1932,10 @@ pub struct Simulator {
     /// not saved.
     #[serde(skip)]
     sva_scan: SvaScan,
+    /// The assertions whose last result stands until something they read
+    /// changes, by what they read (`sva_repeat`). Not saved.
+    #[serde(skip)]
+    sva_readers: sva_repeat::SvaReaders,
     /// Moves when a site's guard or clocks change after registration, so
     /// `sva_scan` is built again.
     #[serde(skip)]
@@ -6415,6 +6419,7 @@ mod rand_state;
 mod run_options;
 mod scheduler_state;
 mod signal_map;
+mod sva_repeat;
 mod sva_state;
 mod vpi_entry;
 mod word_ops;

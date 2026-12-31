@@ -4237,6 +4237,7 @@ impl Simulator {
             self.watch_counts[0],
             self.watch_counts[1]
         );
+        self.sva_repeat_report();
         chatter!(
             "[PROF] sva_scan sites={} clock_cells={} every_pass={} loud_guards={}",
             self.sva_scan.writes.len(),

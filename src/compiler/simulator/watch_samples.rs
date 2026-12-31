@@ -216,7 +216,14 @@ impl Simulator {
         if deferred_gate {
             self.sampled_watches[i].pending_sample = Some((self.time, sample));
         } else {
-            self.sampled_watches[i].push_sample(self.time, sample);
+            self.push_watch_sample(i, self.time, sample);
+        }
+    }
+
+    /// Add the sample of watch `i` taken at `time` to its history.
+    fn push_watch_sample(&mut self, i: usize, time: u64, sample: Value) {
+        if self.sampled_watches[i].push_sample(time, sample) {
+            self.sva_watch_changed(i);
         }
     }
 
@@ -230,7 +237,7 @@ impl Simulator {
             };
             let gate = self.sampled_watches[i].gate.clone();
             if gate.as_ref().is_none_or(|g| self.eval_expr(g).is_true()) {
-                self.sampled_watches[i].push_sample(time, sample);
+                self.push_watch_sample(i, time, sample);
             }
         }
     }
@@ -249,19 +256,35 @@ impl Simulator {
             let replaced = self.enter_samples(i);
             let sample = self.eval_expr(&e);
             self.leave_samples(replaced);
-            self.sampled_watches[i].hist[0] = sample;
+            let w = &mut self.sampled_watches[i];
+            if w.hist[0] != sample {
+                w.hist[0] = sample;
+                w.same = 1;
+                self.sva_watch_changed(i);
+            }
         }
     }
 }
 
 impl SampledWatch {
     /// Add the sample taken at `time` to the history, which keeps `depth`
-    /// samples before it.
-    fn push_sample(&mut self, time: u64, sample: Value) {
+    /// samples before it. Gives whether a reader can tell: not if the sample
+    /// equals all those the history held, which is the same as before then.
+    fn push_sample(&mut self, time: u64, sample: Value) -> bool {
+        let equal = self.hist.front() == Some(&sample);
+        self.same = if equal { self.same + 1 } else { 1 };
         self.last_sample_time = Some(time);
         self.hist.push_front(sample);
         while self.hist.len() > self.depth + 1 {
             self.hist.pop_back();
         }
+        self.same <= self.depth + 1
+    }
+
+    /// Whether the history is full and holds one value throughout: a tick
+    /// with an equal sample leaves it as it is, and a reader gets that value
+    /// whether or not the function has sampled at the current tick.
+    pub(super) fn rests(&self) -> bool {
+        self.hist.len() == self.depth + 1 && self.same > self.depth
     }
 }

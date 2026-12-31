@@ -5893,6 +5893,7 @@ impl Simulator {
             sva_preponed_counts: [0; 2],
             sva_edge_counts: [0; 3],
             sva_scan: SvaScan::default(),
+            sva_readers: Default::default(),
             sva_sites_gen: 0,
             sva_owed: false,
             sva_clk_mask: u64::MAX,

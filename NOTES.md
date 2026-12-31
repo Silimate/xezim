@@ -326,6 +326,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   2.5 s and now take 0.6 s. An enum, a structure, an array typedef and a type
   that names a type parameter, a parameterized class or another typedef are
   still entered each time.
+* A concurrent assertion whose inputs all hold their values gives the result
+  of its last tick again without being evaluated (§16.5, §16.14). At most
+  clock ticks most assertions of a design are at rest, and each one was
+  evaluated at every tick. The result stands until the sampled value of a
+  variable that the property reads changes, the history of one of its
+  sampled-value functions does, its guard holds, or an assertion or coverage
+  control is called. An assertion with a pass action, several clocks, an
+  abort condition or a match item, and one that the interpreter evaluates,
+  runs at every tick as before. `[PROF] sva_repeat` counts the repeated ticks
+  and says why the other assertions have none. `XEZIM_SVA_IDLE=0` turns it
+  off; `XEZIM_SVA_IDLE=check` evaluates those ticks as well and ends the run
+  if one gives another result.
 * A `disable iff` guard that reads a member of a packed structure, a select,
   an array element or `$past` and its like is compiled at its first
   evaluation (§16.12). It is then looked at only while its assertion has an

@@ -2152,6 +2152,7 @@ impl Simulator {
                                     // outer scope's default (§16.15).
                                     site.guard_memo = memo;
                                     site.guard_code = Default::default();
+                                    site.repeat = Default::default();
                                     site.disable = disable;
                                 }
                             }

@@ -923,6 +923,8 @@ impl Simulator {
         if !Self::same_past_gate(w.gate.as_ref(), gate) {
             w.gate = gate.cloned();
             w.gate_code.gate_changed();
+            // The other uses have to be evaluated to get their gate back.
+            self.sva_watch_changed(widx);
         }
         if self.sampled_registering
             && let Some(g) = args.get(2)
@@ -2409,6 +2411,7 @@ impl Simulator {
             pending_sample: None,
             sample_ids: Vec::new(),
             depth: depth + 1,
+            same: 0,
             last_sample_time: None,
             default,
             site: clock_site,
@@ -2535,6 +2538,8 @@ impl Simulator {
     #[inline(never)]
     fn check_edges_small(&mut self, subset: &[usize]) {
         if self.edge_pass_depth >= EDGE_PASS_DEPTH_LIMIT {
+            // A clock may have moved with no sample taken (§16.9.3).
+            self.sva_all_stale();
             return;
         }
         self.edge_pass_depth += 1;
@@ -2866,6 +2871,8 @@ impl Simulator {
         // outer pass's post-exec rescan still delivers what is pending.
         const EDGE_PASS_DEPTH_LIMIT: u32 = 8;
         if self.edge_pass_depth >= EDGE_PASS_DEPTH_LIMIT {
+            // A clock may have moved with no sample taken (§16.9.3).
+            self.sva_all_stale();
             return;
         }
         self.edge_pass_depth += 1;

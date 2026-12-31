@@ -788,3 +788,10 @@ fn array_between_calls() {
 fn array_in_procedure() {
     check("array_in_procedure");
 }
+
+/// The visibility rules (§12.3, §12.4) give the subprogram, the enumeration
+/// literal or the predefined operator that a name denotes (§12.5).
+#[test]
+fn name_visibility() {
+    check("name_visibility");
+}

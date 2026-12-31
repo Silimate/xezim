@@ -536,6 +536,29 @@ impl Simulator {
         self.package_parameter(&pkg.name.name, &name.name.name)
     }
 
+    /// §26.3: the constant or enumeration label that `h` writes with its
+    /// package, or the member of a struct constant (`pkg::S.m`). It decides
+    /// the sign, the width and the type of the operand (§11.6.1, §11.8.1):
+    /// the bare name that `resolve_hier_name` gives can be a constant of
+    /// another type, of another package or of the module.
+    pub(super) fn package_constant_value(&self, h: &HierarchicalIdentifier) -> Option<&Value> {
+        let [pkg, name, members @ ..] = h.path.as_slice() else {
+            return None;
+        };
+        if !name.scoped || h.path.iter().any(|seg| !seg.selects.is_empty()) {
+            return None;
+        }
+        let mut key = self.package_parameter(&pkg.name.name, &name.name.name)?;
+        for member in members {
+            key.push('.');
+            key.push_str(&member.name.name);
+        }
+        self.module
+            .parameters
+            .get(key.as_str())
+            .filter(|v| v.width > 0)
+    }
+
     /// `pkg::name`, if the package `pkg` has a constant `name` that is no
     /// array.
     fn package_parameter(&self, pkg: &str, name: &str) -> Option<String> {

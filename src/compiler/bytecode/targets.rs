@@ -2100,7 +2100,11 @@ impl<'a> BytecodeCompiler<'a> {
         };
         // A constant field moves by selects and a concatenation, which take
         // any width; a run-time one is spliced in at most 64 bits.
-        let max_fw = if lo_const.is_some() { i64::from(u32::MAX) } else { 64 };
+        let max_fw = if lo_const.is_some() {
+            i64::from(u32::MAX)
+        } else {
+            64
+        };
         if fw > max_fw {
             return None;
         }

@@ -31,6 +31,7 @@ use super::sampled_operand_code::{MODES, design_dir, run_in};
 const DESIGN: &str = include_str!("idle_assertions.sv");
 const LATE_CLOCK: &str = include_str!("idle_late_clock.sv");
 const SHARED_GATE: &str = include_str!("idle_shared_gate.sv");
+const GUARD_SLOT: &str = include_str!("idle_guard_slot.sv");
 
 /// Per assertion, the times of its failures; `a..b` is one at every tick
 /// from `a` to `b`.
@@ -212,25 +213,54 @@ fn every_form_of_input_can_rest() {
 }
 
 /// The results are not saved: a restored run evaluates each assertion before
-/// it repeats one.
+/// it repeats one. At 187 everything has rested since the start and rests
+/// until 300; at 1287 some inputs have just changed.
 #[test]
 fn a_restored_run_reports_the_same() {
     let dir = design_dir("idle_ckpt", DESIGN);
-    for idle in ["1", "check"] {
+    for idle in ["1", "check", "0"] {
         let env = [("XEZIM_SVA_IDLE", idle)];
-        let whole = run_in(&dir, &env, &["--save-at", "1287ns,idle.ckpt"]);
-        let rest = run_in(&dir, &env, &["--restore", "idle.ckpt"]);
-        assert_eq!(rows(&whole), ROWS, "{whole}");
-        let after = |text: &str| -> Vec<String> {
-            text.lines()
-                .filter(|l| l.starts_with("r_") || l.starts_with("i_"))
-                .filter(|l| l.split(' ').nth(1).and_then(|t| t.parse().ok()) > Some(1287u64))
-                .map(str::to_string)
-                .collect()
-        };
-        assert_eq!(after(&rest), after(&whole), "{rest}");
-        assert_eq!(counts(&dir), COUNTS, "{rest}");
-        assert!(repeats(&rest, "ticks=") > 3000, "{rest}");
+        for save in [187u64, 1287] {
+            let whole = run_in(&dir, &env, &["--save-at", &format!("{save}ns,idle.ckpt")]);
+            let rest = run_in(&dir, &env, &["--restore", "idle.ckpt"]);
+            assert_eq!(rows(&whole), ROWS, "{whole}");
+            let after = |text: &str| -> Vec<String> {
+                text.lines()
+                    .filter(|l| l.starts_with("r_") || l.starts_with("i_"))
+                    .filter(|l| l.split(' ').nth(1).and_then(|t| t.parse().ok()) > Some(save))
+                    .map(str::to_string)
+                    .collect()
+            };
+            assert_eq!(after(&rest), after(&whole), "{idle} {save}:\n{rest}");
+            assert_eq!(counts(&dir), COUNTS, "{idle} {save}:\n{rest}");
+            let repeated = repeats(&rest, "ticks=");
+            assert_eq!(repeated > 3000, idle != "0", "{idle} {save}:\n{rest}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// §16.12, §16.15: a guard that becomes true in the slot of the tick, by any
+/// of the three ways, disables the attempt though everything the assertion
+/// reads rests: the guard is looked at before a result is repeated. Each is
+/// true at five of the twenty ticks.
+#[test]
+fn a_guard_that_moves_with_the_clock_disables_the_attempt() {
+    let dir = design_dir("idle_guard_slot", GUARD_SLOT);
+    for env in MODES {
+        for idle in ["1", "check", "0"] {
+            let mut env = env.to_vec();
+            env.push(("XEZIM_SVA_IDLE", idle));
+            let text = run_in(&dir, &env, &[]);
+            assert!(text.contains("GUARD_DONE 203"), "{env:?}:\n{text}");
+            let expected = [
+                "top.g_before.r_before 20 15 0 0 5",
+                "top.g_nonblocking.r_nonblocking 20 15 0 0 5",
+                "top.g_continuous.r_continuous 20 15 0 0 5",
+            ];
+            assert_eq!(counts(&dir), expected, "{env:?}:\n{text}");
+            assert_eq!(repeats(&text, "ticks=") > 20, idle != "0", "{text}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

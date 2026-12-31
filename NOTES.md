@@ -19,6 +19,25 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   still computes at 32 bits. It affected functions and tasks called from
   `always` blocks, and functions, class methods and package functions called
   from `initial` blocks after their first 32 calls.
+* An assertion that names a package constant or an enumeration label which
+  another package in use declares too takes the one its module imports, or the
+  one `pkg::NAME` names. Concurrent assertions could take the other package's,
+  so a right design failed or a wrong one passed (§16.7, §26.3). Compiled
+  booleans read such a constant from the parameter table, so they stay
+  compiled.
+* `pkg::NAME` has the sign, the width and the type of that package's constant
+  or label (§11.6.1, §11.8.1, §26.3), in assertions and in procedural code.
+  Interpreted code took them from the bare name, so where the module imports or
+  declares another constant of that name, `p::K < 2` with a signed `p::K` of -1
+  could be false.
+* A macro of the command line (`+define+`, `-D`) keeps its value over a
+  `` `define `` in the source, in library files too. One with another text is
+  reported once, with its file, line and both texts. `` `undef `` removes the
+  macro, and a `` `define `` after it counts. The standard rules only on macros
+  the source defines, and simulators differ (§22.5; xezim-core). A macro given
+  without a value stays empty: with `+define+FOO` and `` `define FOO 1 `` in
+  the source, `` if (`FOO) `` worked before and is now a syntax error, after
+  that warning. Write `+define+FOO=1`; `` `ifdef FOO `` is not affected
 * `$bits` and the array queries (`$size`, `$left` and so on) of a member of an
   interface port are known at elaboration, and each instance has those of the
   interface connected to it (§20.6.2, §20.7, §25.3). They read 0 there without

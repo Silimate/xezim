@@ -88,6 +88,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`foreach (x[i]) twice[i] = 2 * x[i];`), element by element or whole
   (§13.4.1). The caller got zeros, or kept its old values. An array of two or
   more dimensions is returned too, also by `return x;`. (Silimate/xezim#665)
+* A static local of a task or function that has a 2-state type and an
+  initializer (`static bit [31:0] r = 0;`) drops x and z when it is written,
+  as other 2-state variables do (§6.3.1, §6.11.2). It kept them, so
+  `r = x; r === 0` was false, and a checker that copies a bus with unused
+  bits into such a variable reported a mismatch. So does a member of a
+  2-state packed struct (`s.a = x`) in such a local and in the locals of an
+  `initial` block. A select or member of a class property keeps x and z
+  when a 2-state module variable has the property's name (§23.9).
 * `$past` before its operand has the history it asks for gives the default
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as

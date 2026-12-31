@@ -10,6 +10,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A process goes on until it waits or ends. A loop whose body may wait but
+  did not for some hundred turns (32 in a `forever`) went to the back of the
+  event queue, so every process queued for that time ran in the middle of it.
+  A `fork...join_none` child then started before its parent blocked (§9.3.2),
+  a testbench that empties a queue on the edge on which another process moves
+  an item found the item again afterwards, and a `final` block lost the rest
+  of the loop and what follows it (§9.2.3). A loop that polls a flag without
+  waiting (`while (!flag) poll();`) now keeps the others from running until
+  the stall check trips, as §4.7 allows.
 * A VHDL condition that reads a bit or a slice of an array element, or of a
   function's result, is no longer always `'U'`: the element is read before the
   condition is tested, again on each turn of a `while` and at each event of a

@@ -390,9 +390,11 @@ thread_local! {}
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
+// a25e: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
 // a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
-// a268: class type parameter widths (a260) and a265 together.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a268;
+// a266: a25e and a265 together.
+// a26c: class type parameter widths (a260, a268) and a266 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a26c;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -990,9 +992,11 @@ macro_rules! write_sig {
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
-// parameter that it hides.
-// §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs35";
+// parameter that it hides (s32).
+// §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
+// formal reads 0 out of range (s33).
+// §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width (s39).
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs39";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1095,6 +1099,7 @@ mod self_latch;
 mod sens_check;
 mod sensitivity;
 mod settling;
+mod shared_target_bits;
 mod setup;
 mod signal_commits;
 mod signal_width_table;

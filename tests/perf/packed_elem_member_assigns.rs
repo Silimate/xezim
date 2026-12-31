@@ -27,6 +27,8 @@
 //! `shared_element_drivers.sv` has pairs of assignments that drive the same
 //! bits. Elaboration does not resolve these (§6.6.1), and the one that runs
 //! last wins, so none of its assignments may change form.
+//! `far_element_drivers.sv` has targets outside the declared range, which
+//! count as such a pair too.
 //! `separate_element_drivers.sv` has no such pair, though its indices are
 //! sums and products with parameters, so its assignments do compile.
 
@@ -176,6 +178,25 @@ SHARED_ELEMENT_DRIVERS_DONE",
     ] {
         assert!(text.contains(count), "missing `{count}` in:\n{text}");
     }
+}
+
+#[test]
+fn drivers_far_outside_the_range_write_nothing() {
+    let text = run("far_element_drivers.sv");
+    check_rows(
+        &text,
+        "\
+f0: 111000 101001 010110 011011
+f1: 100011 110100 101101 000110
+f2: 001110 011111 000000 101001
+f3: 110001 100010 011111 010100
+FAR_ELEMENT_DRIVERS_DONE",
+    );
+    // Three drivers in each of the four arrays.
+    assert!(
+        text.contains("12 drivers share bits with another one"),
+        "{text}"
+    );
 }
 
 #[test]

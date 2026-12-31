@@ -3,6 +3,7 @@
 //! Guards against PERFORMANCE regressions using deterministic work counters
 //! rather than wall-clock, which would flake. See the module below.
 
+mod idle_assertions;
 mod work_counters;
 
 mod specify_memory;

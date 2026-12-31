@@ -1109,6 +1109,7 @@ mod udp;
 mod unpacked_slices;
 mod value_display;
 mod virtual_interfaces;
+mod watch_samples;
 mod waveforms;
 mod assert_ctl;
 mod code_cov;
@@ -1725,6 +1726,18 @@ pub struct Simulator {
     /// `$past`, …): their preponed value lives in `prev_*` and is read by
     /// `preponed_value_of`, so the incremental snapshot always walks them.
     preponed_ids: Vec<usize>,
+    /// §16.5.1: Preponed values that the edge baseline holds no longer. Not in
+    /// a checkpoint, which is taken at the end of a time slot.
+    #[serde(skip)]
+    slot_samples: watch_samples::SlotSamples,
+    /// The sampled watches by clock and by kind. Derived, not saved: a restored
+    /// run lists them again.
+    #[serde(skip)]
+    watch_lists: watch_samples::WatchLists,
+    /// For the profile (`[PROF] sampled_watches`): the samples the watches
+    /// took, and the Preponed values copied for them.
+    #[serde(skip)]
+    watch_counts: [u64; 2],
     /// Reverse index signal_id → edge_block_idx lists by edge kind, built once after
     /// edge_blocks are classified. Lets `check_edges` iterate edge-sensitive
     /// signals (typically ~100s on c910: clk, rst_b, a few enables) instead
@@ -1819,6 +1832,10 @@ pub struct Simulator {
     /// of sampled-value functions (see `pure_code`).
     #[serde(skip)]
     pure_stats_op: pure_code::PureStats,
+    /// `[PROF] pure_exprs disable_guard`: the compiled `disable iff` guards
+    /// (see `pure_code`).
+    #[serde(skip)]
+    pure_stats_guard: pure_code::PureStats,
     /// §16.9.5 (#1717): for each sequence-monitor site (`kind == 3`), the
     /// canonical event name its match fires (`fire_named_event`), keyed by
     /// the site's `stat_key`. Not saved: monitors re-register on restore.
@@ -1917,6 +1934,10 @@ pub struct Simulator {
     /// not saved.
     #[serde(skip)]
     sva_scan: SvaScan,
+    /// The assertions whose last result stands until something they read
+    /// changes, by what they read (`sva_repeat`). Not saved.
+    #[serde(skip)]
+    sva_readers: sva_repeat::SvaReaders,
     /// Moves when a site's guard or clocks change after registration, so
     /// `sva_scan` is built again.
     #[serde(skip)]
@@ -6400,6 +6421,7 @@ mod rand_state;
 mod run_options;
 mod scheduler_state;
 mod signal_map;
+mod sva_repeat;
 mod sva_state;
 mod vpi_entry;
 mod word_ops;

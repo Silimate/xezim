@@ -782,6 +782,14 @@ fn array_between_calls() {
     check("array_between_calls");
 }
 
+/// §9.2.7: two checks fail in one expression, with every function compiled on
+/// its first call (`.env`). The run ends at the first; compiled, the second
+/// printed its error too.
+#[test]
+fn two_failed_checks() {
+    check("two_failed_checks");
+}
+
 /// §4.2.2: a function without a run-time-sized array of its own reaches one
 /// through a procedure, on its first call (`.env`).
 #[test]

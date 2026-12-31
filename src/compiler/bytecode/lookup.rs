@@ -713,6 +713,28 @@ impl<'a> BytecodeCompiler<'a> {
         found.cloned()
     }
 
+    /// §7.2, §23.6: the signal, and its name, that a member access in a
+    /// subroutine body names: a member of an unpacked-struct variable (`lv.f`)
+    /// or a signal of an instance or interface (`bus.data`). A process body has
+    /// the dotted identifier, which `lookup_signal_id` finds. None when the
+    /// frame binds the base name.
+    pub(super) fn member_signal(&self, e: &Expression) -> Option<(usize, String)> {
+        let ExprKind::MemberAccess(m) = &e.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &m.expr.kind else {
+            return None;
+        };
+        let [base] = h.path.as_slice() else {
+            return None;
+        };
+        if self.frame_binds(&base.name.name) {
+            return None;
+        }
+        let name = cat_dot(&base.name.name, &m.member.name);
+        self.lookup_signal_id_by_name(&name).map(|id| (id, name))
+    }
+
     pub(super) fn expr_to_signal_id(&self, expr: &Expression) -> Option<usize> {
         if let Some(k) = self.own_package_var(expr, false) {
             return self.lookup_signal_id_by_name(&k);

@@ -10,6 +10,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A subroutine that writes a member of an unpacked struct variable
+  (`s.m = v`) or a signal of an instance or interface (`bus.data = v`)
+  stores the whole value (§7.2, §11.6.1, §23.6). Compiled code sized the
+  right-hand side at 32 bits: it cut a wider value to its low 32 bits and a
+  string to its last four characters, rounded a real to an integer, and in
+  a target narrower than 32 bits kept a carry that `(a + b) >> 1` shifts
+  back in. It affected functions and tasks called from `always` blocks, and
+  functions, class methods and package functions called from `initial`
+  blocks after their first 32 calls.
 * `$past` before its operand has the history it asks for gives the default
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as

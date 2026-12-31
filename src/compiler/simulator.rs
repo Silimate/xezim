@@ -386,7 +386,8 @@ thread_local! {}
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a25d;
+// a264: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a264;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -985,7 +986,8 @@ macro_rules! write_sig {
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
 // parameter that it hides.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs32";
+// §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs38";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

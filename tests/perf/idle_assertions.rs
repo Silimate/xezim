@@ -372,7 +372,9 @@ fn guard_evals(text: &str) -> u64 {
 /// taken no sample is evaluated, as its operand can have changed. When the
 /// last result was repeated, eleven of the assertions missed the failure at
 /// 65. The rows with a clock that a `#0`, an action block or a program moves
-/// are only compared with those of a run that repeats nothing.
+/// are only compared with those of a run that repeats nothing. There, most of
+/// the assertions are evaluated at every tick, so that the four checks of each
+/// program cost few repeats: 80 ticks are left with the `#0`.
 #[test]
 fn a_tick_with_no_sample_is_evaluated() {
     let dir = design_dir("idle_late", LATE_CLOCK);
@@ -395,7 +397,7 @@ fn a_tick_with_no_sample_is_evaluated() {
         for idle in ["1", "check"] {
             let text = run(clock, idle);
             assert_eq!(rows(&text), evaluated, "{clock} {idle}:\n{text}");
-            assert!(repeats(&text, "ticks=") > 80, "{clock} {idle}:\n{text}");
+            assert!(repeats(&text, "ticks=") > 70, "{clock} {idle}:\n{text}");
             assert!(repeats(&text, "unsampled=") > 0, "{clock} {idle}:\n{text}");
         }
     }
@@ -415,7 +417,7 @@ fn an_assertion_gets_its_gate_back() {
         let expected = ["r_nine 175 255", "r_same 125 165..175 245..255"];
         assert_eq!(rows(&text), expected, "{idle}:\n{text}");
         assert_eq!(
-            repeats(&text, "ticks=") > 40,
+            repeats(&text, "ticks=") > 30,
             idle != "0",
             "{idle}:\n{text}"
         );

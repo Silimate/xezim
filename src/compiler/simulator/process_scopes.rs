@@ -7962,6 +7962,7 @@ impl Simulator {
         // New snapshot generation: waiters registered before this point
         // become eligible for edges detected against it (see EventWaiter).
         self.snap_gen = self.snap_gen.wrapping_add(1);
+        self.keep_slot_samples();
         let walk_edges = full || !self.dirty_edge || self.dirty_edge_shadow;
         #[inline]
         fn snap_one(

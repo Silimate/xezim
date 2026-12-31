@@ -286,6 +286,56 @@ endmodule
 module other; int n = 0; always #7 n++; endmodule
 "#;
 
+const NESTED: &str = r#"
+// Sampled-value calls inside the operand or the gate of another, read in an always block, a function, an initial block, an always_comb and an assertion of two instances with a clock of their own.
+`timescale 1ns/10ps
+interface shared (input logic k, input logic [15:0] d);
+  default clocking cb @(posedge k); endclocking
+  function automatic logic [15:0] past_d(); return $past(d); endfunction
+  function automatic logic [15:0] past_past_d(); return $past($past(d)); endfunction
+  logic [15:0] h1 = 'x, h2 = 'x; always @(posedge k) begin h1 <= d; h2 <= h1; end
+endinterface
+module reader (shared s, input logic k, other, input logic [15:0] d);
+  default clocking cb @(posedge k); endclocking
+  logic [15:0] h1 = 'x, h2 = 'x, o1 = 'x, q6 = 'x, q7 = 'x, q8 = 'x, mem [0:7] = '{16'h12, 16'h35, 16'h77, 16'h1f, 16'h80, 16'h4a, 16'h5c, 16'h99};
+  always @(posedge k) begin h1 <= d; h2 <= h1; q6 <= o1; if (h1[0]) q8 <= d; end
+  always @(posedge other) begin o1 <= d; q7 <= h1; end
+  function automatic logic [15:0] prev(); return $past(d); endfunction
+  int n = 0; logic t = 0; always @(posedge k) begin if ($realtime > 200) n++; #0.2 t = ~t; end
+`define ROW(i, name, call, want) \
+  int b``i = 0, f``i = 0, p``i = 0, c``i = 0, a``i = 0, g``i = 0; logic [15:0] z``i; \
+  always @(posedge k) if (call !== (want) && $realtime > 200) b``i++; \
+  function automatic logic [15:0] fn``i(); return call; endfunction \
+  always @(posedge k) if (fn``i() !== (want) && $realtime > 200) f``i++; \
+  initial forever begin @(posedge k); #0.1 if (call !== (want) && $realtime > 200) p``i++; end \
+  always_comb z``i = t ? call : call; always @(t) #0.1 if (z``i !== (want) && $realtime > 200) c``i++; \
+  assert property (call === (want)) begin if ($realtime > 200) g``i++; end else if ($realtime > 200) a``i++; \
+  initial #3990 $display("T %m %s: block %0d function %0d initial %0d comb %0d assertion %0d of %0d", name, b``i, f``i, p``i, c``i, n - g``i, n);
+  `ROW(1, "past of past", $past($past(d)), h2)
+  `ROW(2, "rose of past", $rose($past(d[3])), h1[3] === 1'b1 && h2[3] !== 1'b1)
+  `ROW(3, "past of rose", $past($rose(d[3])), h1[3] === 1'b1 && h2[3] !== 1'b1)
+  `ROW(4, "past of sampled", $past($sampled(d)), h1)
+  `ROW(5, "past of a sum", $past(d + $past(d)), 16'(h1 + h2))
+  `ROW(10, "past of an element", $past(mem[$past(d[2:0])]), mem[h2[2:0]])
+  `ROW(9, "past of a function", $past(prev()), h2)
+  `ROW(6, "inner clock", $past($past(d, 1, , @(posedge other))), q6)
+  `ROW(7, "outer clock", $past($past(d), 1, , @(posedge other)), q7)
+  `ROW(8, "gate", $past(d, 1, $past(d[0])), q8)
+  int sb = 0, sp = 0; always @(posedge s.k) begin if (s.past_d() !== s.h1 && $realtime > 200) sb++; if (s.past_past_d() !== s.h2 && $realtime > 200) sp++; end
+  initial #3990 $display("T %m interface: past %0d past of past %0d", sb, sp);
+endmodule
+module middle (shared s, input logic k, other, input logic [15:0] d); reader r (s, k, other, d); endmodule
+module top;
+  logic clk = 0, slow = 0; logic [15:0] d = 16'h1111; always #5 clk = ~clk; always #17 slow = ~slow; always #1 d <= #0.5 d * 16'd4093 + 16'd77;
+  shared s (slow, d);
+  reader u (s, slow, clk, d);
+`ifndef ONE
+  middle v (s, clk, slow, d);
+`endif
+  initial #3999 $finish;
+endmodule
+"#;
+
 /// The only clocking block of a design isn't its default clocking (§14.12), so
 /// it clocks no call (§16.9.3): without a clock, `$past` gives the value of now.
 const NO_DEFAULT: &str = r#"
@@ -509,6 +559,29 @@ fn sequences_take_the_default_clocking_of_their_scope() {
                 ],
                 "{env:?} {args:?}"
             );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A call in the operand or the gate of another one is evaluated when the
+/// other one takes its sample. It keeps the clock and the history of its own
+/// instance then, with one instance of the module and with two (§16.9.3).
+#[test]
+fn a_call_inside_another_keeps_its_clock_and_history() {
+    let dir = design_dir("nested", NESTED);
+    for env in MODES {
+        for (args, n) in [(&["+define+ONE"][..], 11), (&[], 22)] {
+            let rows = rows(&dir, env, args);
+            assert_eq!(rows.len(), n, "{env:?} {args:?}");
+            for row in rows {
+                let (_, counts) = row.split_once(": ").expect("a name and counts");
+                let right = "block 0 function 0 initial 0 comb 0 assertion 0 of ";
+                assert!(
+                    counts.starts_with(right) || counts == "past 0 past of past 0",
+                    "{env:?} {args:?}: {row}"
+                );
+            }
         }
     }
     let _ = std::fs::remove_dir_all(dir);

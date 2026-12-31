@@ -20,6 +20,15 @@
 //! no concurrent assertion gives (a clocking argument, a procedure) stays
 //! with the interpreter as `no_site`.
 //!
+//! A `disable iff` guard (§16.12) that the scan cannot tell to be quiet by its
+//! form (`sva_quiet_disable`), such as one that reads a member of a packed
+//! structure, was interpreted at every pass over the clocks. It is compiled
+//! under the same rules (kind `disable_guard`) and reads the current values,
+//! which the signal table holds when a guard is evaluated. A program writes
+//! nothing, so such a guard is looked at only while the assertion has an
+//! attempt it could cancel, and once its checks (below) are over only when a
+//! variable it reads has changed.
+//!
 //! A boolean compiles only when it writes nothing and reads only variables
 //! of the design, constants and sampled-value functions (§16.9.3), whose
 //! values are read off their watches' histories before the program runs
@@ -73,10 +82,10 @@
 //! and why.
 //!
 //! A program reads the signal table, where the tick of the assertion has
-//! installed the Preponed samples (§16.5.1, `install_preponed`), so it reads
-//! what the interpreter reads; the inline mirror, which still holds the live
-//! values, is not read. It runs in a register window of its own above
-//! the current one.
+//! installed the Preponed samples (§16.5.1, `install_preponed`; not yet for a
+//! guard), so it reads what the interpreter reads; the inline mirror, which
+//! still holds the live values, is not read. It runs in a register window of
+//! its own above the current one.
 
 use super::bytecode::{BytecodeCompiler, CompiledBlock, Insn, RegId, SigId};
 use super::*;
@@ -100,6 +109,8 @@ pub(super) struct PureProg {
     /// The selects whose index has to be looked at before each run, each
     /// after those that its own base and index hold.
     selects: Box<[SelectCheck]>,
+    /// The cells its names denote, as (first id, count).
+    cells: Box<[(usize, usize)]>,
 }
 
 /// A select in a compiled boolean whose index is known at run time only.
@@ -144,7 +155,43 @@ impl PureProg {
             inputs: Box::default(),
             input_site: None,
             selects: Box::default(),
+            cells: Box::default(),
         }
+    }
+
+    /// Add what decides the value of the program to `cells`, as (first id,
+    /// count), and to `watches`, those of the sampled-value functions it
+    /// reads, each with whether the function reads its operand's current
+    /// sample too (all but `$past`).
+    pub(super) fn reads(&self, cells: &mut Vec<(usize, usize)>, watches: &mut Vec<(usize, bool)>) {
+        cells.extend_from_slice(&self.cells);
+        let current = |i: &SampledInput| i.name != "$past" || i.n == 0;
+        watches.extend(self.inputs.iter().map(|i| (i.widx, current(i))));
+        for select in &self.selects {
+            match &select.index {
+                SelectIndex::Signal(id) => cells.push((*id, 1)),
+                SelectIndex::Program(p) => p.reads(cells, watches),
+            }
+        }
+    }
+
+    /// An empty `SvaGuardMemo` with the cells that decide the value of the
+    /// program, or None when a sampled-value function's history does as well,
+    /// or when it reads more than eight, as from an array.
+    fn guard_memo(&self) -> Option<SvaGuardMemo> {
+        let mut ids = Vec::new();
+        for &(first, n) in &self.cells {
+            if ids.len() + n > 8 {
+                return None;
+            }
+            ids.extend(first..first + n);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        self.inputs.is_empty().then(|| SvaGuardMemo {
+            ids,
+            ..Default::default()
+        })
     }
 }
 
@@ -239,6 +286,38 @@ const SAMPLED_TYPE: u8 = 5;
 const NO_SAMPLE: u8 = 6;
 
 impl PureCode {
+    /// The program, if one has been built and no check has turned it off.
+    pub(super) fn program(&self) -> Option<&PureProg> {
+        let built = self.prog.get()?.as_ref().ok();
+        built.filter(|_| !self.off.load(Relaxed))
+    }
+
+    /// The program, if its checks are over and all agreed. Only such a one
+    /// tells what a result depends on, so that the result can stand while
+    /// that rests: a check finds that a program reads the wrong variable at
+    /// an evaluation after the right one has changed, which would not take
+    /// place. None with `XEZIM_PURE_VERIFY=1`, whose checks are never over.
+    fn checked_program(&self) -> Option<&PureProg> {
+        let over = self.audits.load(Relaxed) == 0 && !pure_verify();
+        self.program().filter(|_| over)
+    }
+
+    /// Whether a check has turned the program off.
+    pub(super) fn turned_off(&self) -> bool {
+        self.off.load(Relaxed)
+    }
+
+    /// Whether a program has been built, one that a check has turned off
+    /// since included.
+    pub(super) fn built(&self) -> bool {
+        self.prog.get().is_some_and(Result::is_ok)
+    }
+
+    /// Whether the interpreter evaluates the expression for good.
+    pub(super) fn refused(&self) -> bool {
+        self.prog.get().is_some() && self.program().is_none()
+    }
+
     /// The code of a boolean that `sva_fold_edge` copied for one tick of a
     /// property with a future sampled-value function (§16.9.3): evaluated
     /// once, so it stays with the interpreter without being compiled. Its
@@ -267,13 +346,15 @@ impl std::fmt::Debug for PureCode {
 }
 
 /// The kinds of compiled expression, each with counts of its own: the
-/// booleans of a concurrent assertion's sequences, and the operands and
-/// `$past` gates of sampled-value functions (§16.9.3), evaluated at each
-/// tick of their clock.
+/// booleans of a concurrent assertion's sequences, the operands and `$past`
+/// gates of sampled-value functions (§16.9.3), evaluated at each tick of
+/// their clock, and the `disable iff` guards that are not quiet by their form
+/// (§16.12).
 #[derive(Clone, Copy)]
 pub(super) enum PureKind {
     SvaLeaf,
     SampledOperand,
+    DisableGuard,
 }
 
 impl PureKind {
@@ -282,6 +363,7 @@ impl PureKind {
         match self {
             PureKind::SvaLeaf => "sva_leaf",
             PureKind::SampledOperand => "sampled_operand",
+            PureKind::DisableGuard => "disable_guard",
         }
     }
 }
@@ -297,6 +379,8 @@ pub(super) struct PureStats {
     /// the name, the booleans refused for it and their evaluations through
     /// the interpreter. The evaluations add up to `counts[3]`.
     reasons: Vec<(&'static str, u64, u64)>,
+    /// The evaluations through a program that the interpreter checked.
+    checks: u64,
 }
 
 impl Default for PureStats {
@@ -314,11 +398,18 @@ impl Default for PureStats {
             ]
             .map(|why| (why, 0, 0))
             .to_vec(),
+            checks: 0,
         }
     }
 }
 
 impl PureStats {
+    /// How many evaluations the interpreter made, those that check a program
+    /// included.
+    pub(super) fn interpreted(&self) -> u64 {
+        self.counts[3] + self.checks
+    }
+
     /// The index of the reason `why` in `reasons`, added at its first use;
     /// `OTHER` once the table holds 256 reasons.
     fn reason(&mut self, why: &'static str) -> u8 {
@@ -876,10 +967,104 @@ impl Simulator {
             inner = &call.args[0];
             neg = !neg;
         }
+        let kind = PureKind::SvaLeaf;
+        let v = self.pure_value(kind, code, |sim| sim.build_pure(kind, inner, None));
+        let Some(v) = v else {
+            return self.sva_eval_env(e, env).is_true();
+        };
+        let mut held = v.is_true();
+        if self.pure_check_due(kind, code) {
+            let want = self.sva_eval_env(inner, env).is_true();
+            if want != held {
+                let (site, span) = (self.active_sva_site, inner.span);
+                let (from, to) = (span.start, span.end);
+                self.pure_diverged(
+                    kind,
+                    code,
+                    format_args!(
+                        "site={site:?} bytes={from}..{to} compiled={held} interpreted={want}"
+                    ),
+                );
+                held = want;
+            }
+        }
+        held != neg
+    }
+
+    /// §16.12: whether the `disable iff` guard of site `i` holds now, with the
+    /// current values of its variables. A guard that is quiet by its form is
+    /// interpreted. Any other gets a program at its first evaluation, or
+    /// stays with the interpreter if that is refused. One with a program is
+    /// quiet from then on (`quiet_disable`), and once its checks are over
+    /// (`checked_program`) has its result kept if it can be
+    /// (`PureProg::guard_memo`).
+    pub(super) fn sva_guard_holds(&mut self, i: usize, guard: &Expression) -> bool {
+        let first = self.sva_sites[i].guard_code.prog.get().is_none();
+        if first && self.sva_sites[i].quiet_disable {
+            return self.eval_expr(guard).is_true();
+        }
+        let kind = PureKind::DisableGuard;
+        let code = std::mem::take(&mut self.sva_sites[i].guard_code);
+        let v = self.pure_value(kind, &code, |sim| sim.build_pure(kind, guard, None));
+        let mut check = false;
+        let holds = match v {
+            None => self.eval_expr(guard).is_true(),
+            Some(v) => {
+                let holds = v.is_true();
+                check = self.pure_check_due(kind, &code);
+                let want = if check {
+                    self.eval_expr(guard).is_true()
+                } else {
+                    holds
+                };
+                if want != holds {
+                    let (from, to) = (guard.span.start, guard.span.end);
+                    self.pure_diverged(
+                        kind,
+                        &code,
+                        format_args!(
+                            "site={i} bytes={from}..{to} compiled={holds} interpreted={want}"
+                        ),
+                    );
+                }
+                want
+            }
+        };
+        let site = &mut self.sva_sites[i];
+        if first && code.built() {
+            site.quiet_disable = true;
+        }
+        if check {
+            site.guard_memo = code.checked_program().and_then(PureProg::guard_memo);
+        }
+        site.guard_code = code;
+        holds
+    }
+
+    /// The counts of `kind`.
+    fn pure_stats_of(&mut self, kind: PureKind) -> &mut PureStats {
+        match kind {
+            PureKind::SvaLeaf => &mut self.pure_stats,
+            PureKind::SampledOperand => &mut self.pure_stats_op,
+            PureKind::DisableGuard => &mut self.pure_stats_guard,
+        }
+    }
+
+    /// The value now of the program in `code`, for an expression of `kind`,
+    /// which `build` compiles at the first call. None when the interpreter
+    /// has to evaluate the expression: it was refused, a check turned its
+    /// program off, or the program can't take the values of this tick
+    /// (`run_in_range`). Each evaluation counts, the latter under its reason.
+    fn pure_value(
+        &mut self,
+        kind: PureKind,
+        code: &PureCode,
+        build: impl FnOnce(&mut Self) -> Result<PureProg, u8>,
+    ) -> Option<Value> {
         let built = match code.prog.get() {
             Some(b) => b,
             None => {
-                let b = self.build_sva_leaf(inner);
+                let b = build(self);
                 code.audits.store(COND_AUDIT_EVALS, Relaxed);
                 code.prog.get_or_init(|| b)
             }
@@ -889,50 +1074,39 @@ impl Simulator {
             Ok(p) => self.run_in_range(p),
             Err(why) => Err(*why),
         };
-        let v = match v {
-            Ok(v) => v,
+        let stats = self.pure_stats_of(kind);
+        match v {
+            Ok(v) => {
+                stats.counts[2] += 1;
+                Some(v)
+            }
             Err(why) => {
-                self.pure_stats.counts[3] += 1;
-                if let Some(r) = self.pure_stats.reasons.get_mut(why as usize) {
+                stats.counts[3] += 1;
+                if let Some(r) = stats.reasons.get_mut(why as usize) {
                     r.2 += 1;
                 }
-                return self.sva_eval_env(e, env).is_true();
+                None
             }
-        };
-        self.pure_stats.counts[2] += 1;
-        let mut held = v.is_true();
+        }
+    }
+
+    /// Whether to check the value that `code`'s program just gave against the
+    /// interpreter: its first runs, or all with `XEZIM_PURE_VERIFY=1`.
+    fn pure_check_due(&mut self, kind: PureKind, code: &PureCode) -> bool {
         let audits = code.audits.load(Relaxed);
-        if audits > 0 || pure_verify() {
-            code.audits.store(audits.saturating_sub(1), Relaxed);
-            let want = self.sva_eval_env(inner, env).is_true();
-            if want != held {
-                // A wrong program: always reported, so that the fallback to
-                // the interpreter does not hide it.
-                self.pure_stats.counts[4] += 1;
-                eprintln!(
-                    "[PURE-DIVERGE] sva_leaf site={:?} bytes={}..{} compiled={held} interpreted={want}",
-                    self.active_sva_site, inner.span.start, inner.span.end
-                );
-                code.off.store(true, Relaxed);
-                held = want;
-            }
-        }
-        held != neg
+        code.audits.store(audits.saturating_sub(1), Relaxed);
+        let due = audits > 0 || pure_verify();
+        self.pure_stats_of(kind).checks += u64::from(due);
+        due
     }
 
-    /// The program for the boolean `e`, or why it stays with the
-    /// interpreter: the index in `PureStats::reasons` of a reason of
-    /// `compile_sva_leaf`, or of `disabled` with `XEZIM_PURE_EXPRS=0`.
-    fn build_sva_leaf(&mut self, e: &Expression) -> Result<PureProg, u8> {
-        self.build_pure(PureKind::SvaLeaf, e, None)
-    }
-
-    /// The counts of `kind`.
-    fn pure_stats_of(&mut self, kind: PureKind) -> &mut PureStats {
-        match kind {
-            PureKind::SvaLeaf => &mut self.pure_stats,
-            PureKind::SampledOperand => &mut self.pure_stats_op,
-        }
+    /// A check found another value (`what`) than the program of `code` gave:
+    /// the interpreter evaluates the expression from now on. Always reported,
+    /// so that the fallback does not hide a wrong program.
+    fn pure_diverged(&mut self, kind: PureKind, code: &PureCode, what: std::fmt::Arguments<'_>) {
+        self.pure_stats_of(kind).counts[4] += 1;
+        eprintln!("[PURE-DIVERGE] {} {what}", kind.label());
+        code.off.store(true, Relaxed);
     }
 
     /// The program for `e`, an expression of `kind`, or why it stays with
@@ -1026,36 +1200,17 @@ impl Simulator {
     /// `[PURE-DIVERGE]`, turns the program off and gives the interpreter's
     /// value.
     fn watch_sample_with(&mut self, i: usize, gate: bool, code: &PureCode) -> Value {
-        let built = match code.prog.get() {
-            Some(b) => b,
-            None => {
-                let e = self.watch_expr(i, gate);
-                let refuse = self.sampled_watches[i].site.is_none().then_some("no_site");
-                let b = self.build_pure(PureKind::SampledOperand, &e, refuse);
-                code.audits.store(COND_AUDIT_EVALS, Relaxed);
-                code.prog.get_or_init(|| b)
-            }
+        let kind = PureKind::SampledOperand;
+        let v = self.pure_value(kind, code, |sim| {
+            let e = sim.watch_expr(i, gate);
+            let refuse = sim.sampled_watches[i].site.is_none().then_some("no_site");
+            sim.build_pure(kind, &e, refuse)
+        });
+        let Some(mut v) = v else {
+            let e = self.watch_expr(i, gate);
+            return self.eval_expr(&e);
         };
-        let v = match built {
-            Ok(_) if code.off.load(Relaxed) => Err(AUDIT_OFF),
-            Ok(p) => self.run_in_range(p),
-            Err(why) => Err(*why),
-        };
-        let mut v = match v {
-            Ok(v) => v,
-            Err(why) => {
-                self.pure_stats_op.counts[3] += 1;
-                if let Some(r) = self.pure_stats_op.reasons.get_mut(why as usize) {
-                    r.2 += 1;
-                }
-                let e = self.watch_expr(i, gate);
-                return self.eval_expr(&e);
-            }
-        };
-        self.pure_stats_op.counts[2] += 1;
-        let audits = code.audits.load(Relaxed);
-        if audits > 0 || pure_verify() {
-            code.audits.store(audits.saturating_sub(1), Relaxed);
+        if self.pure_check_due(kind, code) {
             let e = self.watch_expr(i, gate);
             let want = self.eval_expr(&e);
             // A gate counts by its truth; an operand's sample is kept, so
@@ -1066,12 +1221,14 @@ impl Simulator {
                 want == v
             };
             if !same {
-                self.pure_stats_op.counts[4] += 1;
-                eprintln!(
-                    "[PURE-DIVERGE] sampled_operand watch={i} gate={gate} bytes={}..{} compiled={v:?} interpreted={want:?}",
-                    e.span.start, e.span.end
+                let (from, to) = (e.span.start, e.span.end);
+                self.pure_diverged(
+                    kind,
+                    code,
+                    format_args!(
+                        "watch={i} gate={gate} bytes={from}..{to} compiled={v:?} interpreted={want:?}"
+                    ),
                 );
-                code.off.store(true, Relaxed);
                 v = want;
             }
         }
@@ -1096,6 +1253,7 @@ impl Simulator {
         self.sva_leaf_flat(&mut flat, &mut reads)?;
         let mut prog = self.compile_sva_flat(&flat, &reads.cells, inputs)?;
         prog.selects = reads.selects.into_boxed_slice();
+        prog.cells = reads.cells.into_boxed_slice();
         Ok(prog)
     }
 
@@ -1305,11 +1463,17 @@ impl Simulator {
                 None
             }
             ExprKind::Index { expr, index } => {
+                if self.sva_leaf_is_package_constant(expr) {
+                    return Err("scoped_name");
+                }
                 self.sva_leaf_flat(expr, reads)?;
                 self.sva_leaf_index(index, reads)?;
                 None
             }
             ExprKind::RangeSelect(r) => {
+                if self.sva_leaf_is_package_constant(&r.expr) {
+                    return Err("scoped_name");
+                }
                 self.sva_leaf_flat(&mut r.expr, reads)?;
                 self.sva_leaf_index(&mut r.left, reads)?;
                 self.sva_leaf_index(&mut r.right, reads)?;
@@ -1502,6 +1666,23 @@ impl Simulator {
         Ok(super::vpi_model::ident_expr(name))
     }
 
+    /// §26.3: the name that a program reads for the constant or enumeration
+    /// label `pkg::NAME`. An imported name has this form too where several
+    /// packages declare it. None for a real or a string, and for any other
+    /// name.
+    fn sva_package_constant(&self, h: &HierarchicalIdentifier) -> Option<String> {
+        let key = self.package_constant_name(h)?;
+        let string = self.string_signals.contains(h.path[1].name.name.as_str());
+        let real = self.module.parameters.get(key.as_str())?.is_real;
+        (!string && !real).then_some(key)
+    }
+
+    /// Whether `e` names a constant of a package with its package: a select of
+    /// one stays with the interpreter.
+    fn sva_leaf_is_package_constant(&self, e: &Expression) -> bool {
+        matches!(&e.kind, ExprKind::Ident(h) if self.sva_package_constant(h).is_some())
+    }
+
     /// Check the name `h`, and give the flat name to read instead when the
     /// assertion's scope resolves it elsewhere than the flat namespace does.
     fn sva_leaf_name(
@@ -1521,9 +1702,15 @@ impl Simulator {
         {
             return Err("name_select");
         }
+        if let Some(key) = self.sva_package_constant(h) {
+            return Ok(Some(super::vpi_model::ident_expr(&key)));
+        }
         let name = self.resolve_hier_name(h);
         let name = name.as_ref();
         self.sva_leaf_path(h, name)?;
+        if self.scope_is_lost(h, name) {
+            return Err("scoped_name");
+        }
         if self.string_signals.contains(name) {
             return Err("string");
         }
@@ -1816,6 +2003,7 @@ impl Simulator {
         for (kind, stats) in [
             (PureKind::SvaLeaf, &self.pure_stats),
             (PureKind::SampledOperand, &self.pure_stats_op),
+            (PureKind::DisableGuard, &self.pure_stats_guard),
         ] {
             let label = kind.label();
             let c = stats.counts;

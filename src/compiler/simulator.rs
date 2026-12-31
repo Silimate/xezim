@@ -387,9 +387,11 @@ thread_local! {}
 // a25a: nor is one whose result is a typedef'd array of two or more dimensions (§13.4.1).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
+// a25e: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
 // a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
-// a269: a25a and a265 together.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a269;
+// a266: a25e and a265 together.
+// a26d: a25a (a269) and a266 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a26d;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -989,8 +991,11 @@ macro_rules! write_sig {
 // typedef of a package, is in the block's sensitivity.
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
-// parameter that it hides.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs36";
+// parameter that it hides (s32).
+// §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
+// formal reads 0 out of range (s33).
+// s3a: this branch's changes (s36) and s33 together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs3a";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1093,6 +1098,7 @@ mod self_latch;
 mod sens_check;
 mod sensitivity;
 mod settling;
+mod shared_target_bits;
 mod setup;
 mod signal_commits;
 mod signal_width_table;

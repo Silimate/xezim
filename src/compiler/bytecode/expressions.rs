@@ -219,6 +219,11 @@ impl<'a> BytecodeCompiler<'a> {
         {
             self.emit(Insn::SetSigned(result));
         }
+        // §7.4.6, §11.5.1: an index outside the range reads 0 from a 2-state
+        // variable, but the selects above leave x there.
+        if self.selects_two_state_member(expr) {
+            self.emit(Insn::DropXz(result));
+        }
         let propagates = matches!(
             expr.kind,
             ExprKind::Binary { .. }
@@ -282,6 +287,7 @@ impl<'a> BytecodeCompiler<'a> {
             expr.kind,
             ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::MemberAccess(_)
         ) && self.inst_array_multidim_elem(expr)
+            && !self.starts_from_packed_struct_array(expr)
         {
             // #1108: an element of a multidimensional array member of an
             // instance-array element (`lane[0].nest[1][2]`) is resolved by
@@ -889,6 +895,18 @@ impl<'a> BytecodeCompiler<'a> {
                 Some(dest)
             }
             ExprKind::Binary { op, left, right } => {
+                // §11.4.7: a constant left operand that decides `&&` or `||` is
+                // the result, and the right operand is not evaluated, so it
+                // need not compile (`Cfg.HasUnit && f(x)`).
+                if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr)
+                    && !self.unresolved_drivers
+                    && self.const_condition(left) == Some(*op == BinaryOp::LogOr)
+                {
+                    let dest = self.alloc_reg();
+                    let bit = u64::from(*op == BinaryOp::LogOr);
+                    self.emit(Insn::LoadConst(dest, Box::new(Value::from_u64(bit, 1))));
+                    return Some(dest);
+                }
                 // §11.4.7: `&&` / `||` / `->` do not evaluate the right operand
                 // once the left decides the result. Matters whenever it has an
                 // effect (`h != null && h.f()` must not call through null;
@@ -3860,6 +3878,12 @@ impl<'a> BytecodeCompiler<'a> {
                 let start = self.insns.len();
                 let reg = self.next_reg;
                 if let Some(r) = self.compile_indexed_leaf(expr) {
+                    return Some(r);
+                }
+                self.truncate_insns(start);
+                self.next_reg = reg;
+                // `req[i].aw.addr` on a packed array of packed structs.
+                if let Some(r) = self.compile_elem_member_path(expr) {
                     return Some(r);
                 }
                 self.truncate_insns(start);

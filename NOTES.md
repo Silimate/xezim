@@ -277,6 +277,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   without it compiles and runs as before. (#48) It stands in for upstream's
   condition coverage, which counts each atomic condition's true and false
   outcomes; the waveform viewer lists the terms that never decided.
+* A member of an element of a packed array (`q[2].aw.neg`) counts with its
+  declared width and sign in the expression around it (§11.6.1, §11.8.1).
+  `w < (~q[2].aw.neg)` inverted the one bit before it was extended, and
+  `c ? (q[1].len | s) : (~s)` inverted 16 bits of a 32-bit expression. And
+  `p[k].f`, or `p[k].f[j]`, of a 2-state array reads 0, not x, when an index
+  is out of range (§7.4.6). An assignment that is still interpreted, such as
+  one that reads a struct with both 2-state and 4-state members this way,
+  keeps the faults.
 * A name that is a variable where it is used (§23.9) is read as one wherever
   compiled code looks for a constant, also when the top module, a package
   imported with a wildcard or another instance has a parameter of that name:
@@ -285,9 +293,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`s.EN`) or a class property. The parameter's value was used: with
   `parameter SEL = 0` in the top module, `v[SEL]` in a module with a `SEL` of
   its own read `v[0]`.
+* A select of a 2-state member of a packed struct formal (`c.i[k]`,
+  `c.i[k +: 4]`, `c.h[5:2]`) reads 0 for the bits outside the member's range,
+  not x (§11.5.1, §7.4.6). And a run-time index of a packed array in such a
+  formal cannot wrap into the range: `c.q[k]` with 2-bit elements and a `k` of
+  -2147483648 read element 0.
 * An array element whose index is a member of a variable (`un[s.LO]`, §9.2.2.2.1)
   is read again when the member changes, also when some parameter is named like
   the member. The index was taken for the parameter.
+* With `XEZIM_JIT=1` in a `jit` build, a select of a constant wider than 64
+  bits, such as a member of a struct parameter that a function gets as an
+  argument, reads its own bits (§11.5.1, §6.20.2). It read the low 64 bits of
+  the constant. Such a block now runs as bytecode.
 * A property whose packed range reads a class parameter (`logic [W-1:0] v`)
   has its own width in each specialization (§8.25). The width was remembered
   under the text of the parameter values, so `3'd5` and `8'd5`, or a signed
@@ -500,6 +517,18 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   up control, the search went over every forked process in the design that has
   a frame in common with it. For 40 children of one task that each stop 50
   times, it looked at 242,200 processes and now looks at 3,760.
+* A continuous assignment that writes or reads a member of an element of a
+  packed array of packed structs (`assign rs[i].d = rq[i].aw.addr;`), or
+  selects from an array member of one (`q[i].pg[j][k]`), and a port connected
+  to such a member, is compiled (§10.3.2, §23.3.3, §7.4.1).
+  So is a call that passes a packed struct with 2-state and 4-state members
+  to a function that only reads it (`f(Cfg, addr)`, §7.2.1), a function with
+  a `case inside` over constant ranges (§12.5.4), and `P && f(x)` when the
+  constant left operand decides the result (§11.4.7). Each ran on the
+  interpreter whenever an operand changed. A design with overlapping drivers
+  of such a member, or of an unpacked array or its elements, which are not
+  resolved yet (§6.6.1), keeps interpreting them;
+  `XEZIM_COMPILE_FAIL_STATS=1` counts those drivers.
 * A store to a property whose packed range reads a class parameter copies no
   parameter value once its specialization's width is known (§8.25). Each
   store wrote every value parameter of the class out as decimal text to look

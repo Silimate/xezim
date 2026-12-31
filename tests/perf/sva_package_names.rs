@@ -241,3 +241,86 @@ fn a_package_constant_stays_compiled() {
     assert_eq!(counter(&text, "compiled="), 4, "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Constants, a label and a struct member that `ps` declares signed and `pu`
+/// unsigned, with the same bits. `WRITTEN` is the package that the assertions
+/// name, `SCOPE` what the module imports or declares.
+const SIGNS: &str = r#"
+`timescale 1ps/1ps
+package ps;
+  parameter logic signed [7:0] K = -8'sd1;
+  typedef enum logic signed [3:0] {A = -4'sd3} e_t;
+  typedef struct packed { logic signed [7:0] x; logic [3:0] y; } s_t;
+  parameter s_t S = '{x: -8'sd15, y: 4'd9};
+endpackage
+package pu;
+  parameter logic [7:0] K = 8'hff;
+  typedef enum logic [3:0] {A = 4'hd} e_t;
+  typedef struct packed { logic [7:0] x; logic [3:0] y; } s_t;
+  parameter s_t S = '{x: 8'hf1, y: 4'd9};
+endpackage
+module top;
+  SCOPE
+  logic clk = 0;
+  logic signed [7:0] s = 2;
+  logic signed [15:0] w = -1;
+  int p [8] = '{default: 0}, f [8] = '{default: 0};
+  always #5 clk = ~clk;
+  a0: assert property (@(posedge clk) WRITTEN::K < 8'sd2) p[0]++; else f[0]++;
+  a1: assert property (@(posedge clk) WRITTEN::K < s) p[1]++; else f[1]++;
+  a2: assert property (@(posedge clk) WRITTEN::A < 4'sd1) p[2]++; else f[2]++;
+  a3: assert property (@(posedge clk) WRITTEN::K == w) p[3]++; else f[3]++;
+  a4: assert property (@(posedge clk) (WRITTEN::K >>> 1) == WRITTEN::K) p[4]++; else f[4]++;
+  a5: assert property (@(posedge clk) $signed(WRITTEN::K) > WRITTEN::A) p[5]++; else f[5]++;
+  a6: assert property (@(posedge clk) s > WRITTEN::K + 8'sd1) p[6]++; else f[6]++;
+  a7: assert property (@(posedge clk) WRITTEN::S.x < 0) p[7]++; else f[7]++;
+  initial begin
+    #1000;
+    for (int i = 0; i < 8; i++) $display("T %0d pass %0d fail %0d", i, p[i], f[i]);
+    $finish;
+  end
+endmodule
+"#;
+
+/// §11.8.1: `pkg::NAME` has the sign of that package's constant, whatever
+/// sign the constant has that the module imports under the name, or its own.
+/// The interpreter took the sign of the bare name, and the compiled boolean
+/// that of the package: the two differed, and the interpreter's result counts.
+#[test]
+fn a_package_constant_keeps_its_sign() {
+    // Which of the eight pass at every clock edge; the others fail at each.
+    let signed = [true; 8];
+    let unsigned = [false, false, false, false, false, true, true, false];
+    let cases = [
+        ("ps", "import pu::*;", signed),
+        ("pu", "import ps::*;", unsigned),
+        ("ps", "localparam bit [7:0] K = 3, A = 4, S = 5;", signed),
+        ("pu", "localparam byte K = -3, A = -4, S = -5;", unsigned),
+    ];
+    for (i, (written, scope, passes)) in cases.into_iter().enumerate() {
+        let source = SIGNS.replace("WRITTEN", written).replace("SCOPE", scope);
+        let dir = design_dir(&format!("package_signs_{i}"), &source);
+        let want: Vec<String> = passes
+            .iter()
+            .enumerate()
+            .map(|(n, &ok)| {
+                let (p, f) = if ok { (100, 0) } else { (0, 100) };
+                format!("T {n} pass {p} fail {f}")
+            })
+            .collect();
+        let extra: [&[(&str, &str)]; 3] = [
+            &[("XEZIM_METHOD_TIER", "0")],
+            &[("XEZIM_SVA_IDLE", "0")],
+            &[("XEZIM_SVA_IDLE", "check")],
+        ];
+        for env in MODES.into_iter().chain(extra) {
+            let text = run_in(&dir, env, &["--no-cache"]);
+            assert_eq!(t_lines(&text), want, "{written}, {scope} {env:?}:\n{text}");
+            assert!(
+                !text.contains("[PURE-DIVERGE]"),
+                "{written}, {scope} {env:?}:\n{text}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

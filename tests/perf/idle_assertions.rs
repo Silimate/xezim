@@ -19,9 +19,9 @@
 //!
 //! In `idle_late_clock.sv` the assertion's clock rises after the samples of
 //! the slot were taken (§16.9.3), so that a changed operand does not show in
-//! the history of a function yet. In `idle_shared_gate.sv` an evaluation has
-//! an effect on the next tick, which `XEZIM_SVA_IDLE=check` cannot see, as it
-//! evaluates every tick.
+//! the history of a function yet, or never does (`idle_late_pulse.sv`). In
+//! `idle_shared_gate.sv` an evaluation has an effect on the next tick, which
+//! `XEZIM_SVA_IDLE=check` cannot see, as it evaluates every tick.
 //!
 //! With `XEZIM_SVA_IDLE=check` a tick that could repeat a result evaluates
 //! the property as well, and the run ends if the two differ.
@@ -30,6 +30,7 @@ use super::sampled_operand_code::{MODES, design_dir, run_in};
 
 const DESIGN: &str = include_str!("idle_assertions.sv");
 const LATE_CLOCK: &str = include_str!("idle_late_clock.sv");
+const LATE_PULSE: &str = include_str!("idle_late_pulse.sv");
 const SHARED_GATE: &str = include_str!("idle_shared_gate.sv");
 const GUARD_SLOT: &str = include_str!("idle_guard_slot.sv");
 const CHECKS: &str = include_str!("idle_checks.sv");
@@ -399,6 +400,37 @@ fn a_tick_with_no_sample_is_evaluated() {
             assert_eq!(rows(&text), evaluated, "{clock} {idle}:\n{text}");
             assert!(repeats(&text, "ticks=") > 70, "{clock} {idle}:\n{text}");
             assert!(repeats(&text, "unsampled=") > 0, "{clock} {idle}:\n{text}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// §16.5.1, §16.9.3: nor is the result of such a tick kept. The operands are
+/// back before the next sample, so that no sample ever differs from the
+/// others. When the result was kept, `r_fails` missed its failures from 95 on,
+/// `r_passes` counted passes as vacuous successes and `r_vacuous` the other way
+/// round, and a run with `XEZIM_SVA_IDLE=check` ended at 95. Verilator 5.046
+/// gives the same rows.
+#[test]
+fn the_result_of_a_tick_with_no_sample_is_not_kept() {
+    let dir = design_dir("idle_pulse", LATE_PULSE);
+    for env in MODES {
+        let mut evaluated = Vec::new();
+        for idle in ["0", "1", "check"] {
+            let mut env = env.to_vec();
+            env.push(("XEZIM_SVA_IDLE", idle));
+            let text = run_in(&dir, &env, &[]);
+            assert!(text.contains("PULSE_DONE 126"), "{env:?}:\n{text}");
+            assert_eq!(rows(&text), ["r_fails 5..75 95..125"], "{env:?}:\n{text}");
+            let counts = counts(&dir);
+            if idle == "0" {
+                assert_eq!(counts[0], "top.r_fails 13 0 1 12 0", "{env:?}:\n{text}");
+                evaluated = counts;
+            } else {
+                assert_eq!(counts, evaluated, "{env:?}:\n{text}");
+                assert!(repeats(&text, "ticks=") > 5, "{env:?}:\n{text}");
+                assert_eq!(repeats(&text, "unsampled="), 2, "{env:?}:\n{text}");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

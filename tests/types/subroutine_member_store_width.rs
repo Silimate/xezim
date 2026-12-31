@@ -95,6 +95,71 @@ endmodule
     );
 }
 
+/// §11.4.1, §11.8.1, §11.8.2: an assignment used as a value has the member's
+/// type: a signed one keeps its sign, and in an unsigned expression it is
+/// extended by zeros. The same expressions with plain variables beside it.
+#[test]
+fn assignments_used_as_values() {
+    check(
+        r#"
+module top;
+  typedef struct {
+    byte b; byte unsigned u; shortint h; logic [2:0] n; logic signed [39:0] w; int i; bit [63:0] d; real r;
+  } r_t;
+  r_t s;
+  bit tick;
+  longint l;
+  int j;
+  real x;
+  function automatic longint same(longint a); return a; endfunction
+  function automatic void values();
+    j = (s.b = 32'hffff_ffff); $display("%0d %0d", j, s.b);
+    j = (s.u = 32'hffff_ffff); $display("%0d %0d", j, s.u);
+    j = (s.h = 32'h0001_8001); $display("%0d %0d", j, s.h);
+    j = (s.n = 32'hffff_fffd); $display("%0d %0d", j, s.n);
+    l = (s.w = 64'h12ff_ffff_fff0); $display("%0d %0d", l, s.w);
+    l = (s.i = 64'h1_ffff_fff0); $display("%0d %0d", l, s.i);
+    l = (s.d = 64'hfedc_ba98_7654_3210); $display("%h %h", l, s.d);
+    x = (s.r = 2.75); $display("%0.2f %0.2f", x, s.r);
+  endfunction
+  function automatic void contexts();
+    j = (s.b = 8'h80) + 32'd0; $display("%0d", j);
+    j = (s.b = 8'h80) + 0; $display("%0d", j);
+    j = (s.b = 8'h80) >>> 2; $display("%0d", j);
+    j = (s.b = 8'h80) < 0; $display("%0d", j);
+    j = {(s.b = 8'h80), 4'h3}; $display("%h", j);
+    l = -(s.h = 16'hffff); $display("%0d", l);
+    l = same((s.h = 16'hfff0)); $display("%0d", l);
+    s.w = (s.b = 8'h81); $display("%0d", s.w);
+  endfunction
+  always @(posedge tick) begin values(); contexts(); end
+  initial begin
+    #1 tick = 1;
+    #1;
+  end
+endmodule
+"#,
+        &[
+            "-1 -1",
+            "255 255",
+            "-32767 -32767",
+            "5 5",
+            "-16 -16",
+            "-16 -16",
+            "fedcba9876543210 fedcba9876543210",
+            "2.75 2.75",
+            "128",
+            "-128",
+            "-32",
+            "1",
+            "00000803",
+            "1",
+            "-16",
+            "-127",
+        ],
+    );
+}
+
 /// §6.12.1, §6.16, §10.7: a string member keeps its text, which was cut to
 /// four characters, and a real member its fraction.
 #[test]
@@ -298,6 +363,8 @@ module top;
   function automatic void f11(); o.m = same(w); endfunction
   function automatic void f12(); {o.b, o.n} = c.w; endfunction
   function automatic void f13(); o.r = half; endfunction
+  function automatic void f14(); o.p = p_t'{x: 8'ha5, y: 40'h12_3456_789a}; endfunction
+  function automatic void f15(bit [39:0] v); o.p = p_t'{y: v, default: 1}; endfunction
   always @(posedge tick) begin
     f0(); $display("%h", o.m);
     f1(); $display("%h", o.m);
@@ -313,6 +380,8 @@ module top;
     f11(); $display("%h", o.m);
     f12(); $display("%h %h", o.b, o.n);
     f13(); $display("%0.2f", o.r);
+    f14(); $display("%h", o.p);
+    f15(40'hfe_dcba_9876); $display("%h", o.p);
   end
   always @(negedge tick) begin c.put(); $display("%h", o.m); end
   initial begin
@@ -338,6 +407,8 @@ endmodule
             "fedcba987654",
             "9a bcdef01234",
             "0.50",
+            "a5123456789a",
+            "01fedcba9876",
             "9abcdef01234",
         ],
     );

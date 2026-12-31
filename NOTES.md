@@ -331,6 +331,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A VHDL process, function or procedure on scalars and arrays of static size
+  is compiled like a SystemVerilog function; all of them ran in the
+  interpreter. One that works on a record or an array sized at run time, or
+  calls one that does, still does (docs/vhdl-guide.md, "Limits").
 * The receiver of a member access (`peer.v`, `q[i].v`) is looked for among
   the typedefs and static arrays of every class only when some class declares
   one of that name (§8.23). Each class of a design asked every other class

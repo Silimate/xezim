@@ -346,6 +346,23 @@ and a nested procedure that waits or assigns signals and names objects of
 its enclosing subprogram. A NUL character in a report message is
 dropped (GHDL prints it).
 
+## Limits
+
+Functions and processes on scalars and on arrays of static size run
+compiled. One that works on a record, or on an array sized at run time (a
+slice with non-static bounds, a parameter or result of an unconstrained
+array type), stays in the interpreter and is slower. So does one that calls
+a function or procedure that does, at any depth. The reason: such a value
+becomes a struct, a compiled call hands a struct on without its dynamic
+array, and a compiled function in an instance can lose the copy of a whole
+struct. This process stays there because its function returns a
+`std_ulogic_vector`:
+
+    process (clk)
+      variable value : std_ulogic_vector(63 downto 0);
+    begin
+      value := pseudorand(64);
+
 ## Verification
 
 The designs under `tests/vhdl/designs/` have expected output and exit

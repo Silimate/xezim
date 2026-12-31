@@ -1367,6 +1367,9 @@ fn process_command_file(
                 }
                 _ if handle_gls_flag(t) => {}
                 _ if handle_relax_flag(t) => {}
+                _ if compat
+                    .vhdl_work_option(t)
+                    .map_err(|e| format!("{} (in args file '{}')", e, path))? => {}
                 "--keywords" => {
                     i += 1;
                     let v = toks
@@ -1453,7 +1456,10 @@ fn process_command_file(
                         .filter(|_| !Path::new(&file).exists())
                     {
                         Some(top) => top_modules.push(top),
-                        None => source_files.push(file),
+                        None => {
+                            compat.note_vhdl_file(&file);
+                            source_files.push(file);
+                        }
                     }
                 }
             }
@@ -2637,12 +2643,9 @@ fn run_main() -> i32 {
     let mut dump_files_list = false;
     let mut dump_merged_sv: Option<String> = None;
     let mut upf_files: Vec<String> = Vec::new();
-    // VHDL design library of the VHDL files that follow (`--work=<lib>`).
     let mut ena_vhd = false;
     let mut vhdl_option = false;
-    let mut vhdl_work = String::from("work");
     let mut vhdl_options = xezim_core::vhdl::VhdlOptions::default();
-    let mut vhdl_file_libs: Vec<(String, String)> = Vec::new();
     let mut dpi_libs: Vec<String> = Vec::new();
     let mut vpi_libs: Vec<String> = Vec::new();
     let mut vpi_net_drivers = false;
@@ -3501,10 +3504,8 @@ fn run_main() -> i32 {
                 }
             }
             _ if arg.starts_with("--work=") => {
-                vhdl_option = true;
-                vhdl_work = arg["--work=".len()..].to_ascii_lowercase();
-                if vhdl_work.is_empty() {
-                    eprintln!("Error: --work= requires a VHDL library name");
+                if let Err(e) = compat.vhdl_work_option(arg) {
+                    eprintln!("Error: {}", e);
                     std::process::exit(1);
                 }
             }
@@ -3804,15 +3805,14 @@ fn run_main() -> i32 {
                     top_modules.push(top);
                 }
                 None => {
-                    if xezim_core::vhdl::is_vhdl_path(arg) {
-                        vhdl_file_libs.push((arg.clone(), vhdl_work.clone()));
-                    }
+                    compat.note_vhdl_file(arg);
                     source_files.push(arg.clone())
                 }
             },
         }
         i += 1;
     }
+    let vhdl_option = vhdl_option || compat.vhdl_work.is_some();
     if !ena_vhd && (vhdl_option || source_files.iter().chain(&lib_files).any(|p| xezim_core::vhdl::is_vhdl_path(p))) {
         eprintln!("Error: VHDL inputs and options require --ena-vhd");
         return 1;
@@ -4186,7 +4186,7 @@ fn run_main() -> i32 {
     }
     if ena_vhd && source_files.iter().any(|p| xezim_core::vhdl::is_vhdl_path(p)) {
         // VHDL sources go to the VHDL front end, each into the library the
-        // last `--work=` before it named (args-file entries: `work`).
+        // last `--work=` before it named.
         let (vhdl_sources, sv_sources): (Vec<String>, Vec<String>) = std::mem::take(&mut source_files)
             .into_iter()
             .partition(|f| xezim_core::vhdl::is_vhdl_path(f));
@@ -4197,7 +4197,8 @@ fn run_main() -> i32 {
             vhdl_sources
                 .into_iter()
                 .map(|path| {
-                    let library = vhdl_file_libs
+                    let library = compat
+                        .vhdl_file_libs
                         .iter()
                         .find(|(p, _)| *p == path)
                         .map_or_else(|| "work".to_string(), |(_, l)| l.clone());

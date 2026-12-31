@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `--work=<lib>` in a `-f` file names the library of the VHDL files after it,
+  as it does on the command line, and the one in effect on the command line
+  reaches the files that a `-f` file names (IEEE 1076-2008 §13.2). It was
+  ignored there and the files went to library `work`.
 * A VHDL condition that reads a bit or a slice of an array element, or of a
   function's result, is no longer always `'U'`: the element is read before the
   condition is tested, again on each turn of a `while` and at each event of a

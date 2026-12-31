@@ -13,7 +13,7 @@ any other source:
     xezim --ena-vhd --work=mylib pkg.vhd --work=work top.vhd   # design libraries
 
 Each file is analysed into the library named by the last `--work=<lib>`
-before it (default `work`). The order of the files does not matter: design
+before it (default `work`), on the command line or in a `-f` file. The order of the files does not matter: design
 units are analysed when something refers to them. `--std=08` (the default)
 or `--std=19` selects the revision. The top is the last entity no other unit
 instantiates. Output, messages and exit status follow GHDL:

@@ -32,6 +32,7 @@ const DESIGN: &str = include_str!("idle_assertions.sv");
 const LATE_CLOCK: &str = include_str!("idle_late_clock.sv");
 const SHARED_GATE: &str = include_str!("idle_shared_gate.sv");
 const GUARD_SLOT: &str = include_str!("idle_guard_slot.sv");
+const PROCEDURAL: &str = include_str!("idle_procedural.sv");
 
 /// Per assertion, the times of its failures; `a..b` is one at every tick
 /// from `a` to `b`.
@@ -260,6 +261,42 @@ fn a_guard_that_moves_with_the_clock_disables_the_attempt() {
             ];
             assert_eq!(counts(&dir), expected, "{env:?}:\n{text}");
             assert_eq!(repeats(&text, "ticks=") > 20, idle != "0", "{text}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// §16.14.6: an assertion in a procedure starts an attempt only when the
+/// procedure reaches it, so its last result is never repeated. The property
+/// of `r_item` is that of the others, and it does repeat.
+#[test]
+fn an_assertion_in_a_procedure_is_not_repeated() {
+    let dir = design_dir("idle_procedural", PROCEDURAL);
+    for env in MODES {
+        for idle in ["1", "check", "0"] {
+            let mut env = env.to_vec();
+            env.push(("XEZIM_SVA_IDLE", idle));
+            let text = run_in(&dir, &env, &[]);
+            let expected = [
+                "r_comb 205",
+                "r_ff 205..225",
+                "r_item 205..225",
+                "r_when 215",
+            ];
+            assert_eq!(rows(&text), expected, "{env:?}:\n{text}");
+            assert!(text.contains("PROCEDURAL_DONE 492"), "{env:?}:\n{text}");
+            let expected = [
+                "top.u.r_item 49 29 14 3 3",
+                "top.u.r_comb 5 2 2 1 0",
+                "top.u.r_ff 49 29 14 3 3",
+                "top.u.r_when 17 10 6 1 0",
+                "top.u.r_once 1 0 1 0 0",
+            ];
+            assert_eq!(counts(&dir), expected, "{env:?}:\n{text}");
+            if idle != "0" {
+                assert!(repeats(&text, "ticks=") > 20, "{env:?}:\n{text}");
+                assert_eq!(repeats(&text, "can_repeat="), 1, "{env:?}:\n{text}");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

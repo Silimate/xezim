@@ -4099,10 +4099,15 @@ impl<'a> BytecodeCompiler<'a> {
         let (hier, _, index, member) = Self::elem_member_parts(lhs)?;
         let (id, key) = self.signal_and_declared_name(hier)?;
         let (dim, ew, f) = self.packed_elem_member_place(id, &key, &member)?;
-        let elem = u32::try_from(Self::label_to_phys(dim, self.const_elem_label(index)?)).ok()?;
-        let low = elem.checked_mul(ew)?.checked_add(f.offset)?;
-        let high = low + f.width - 1;
-        (high < *self.signal_widths.get(id)?).then_some((id, high, low))
+        let elem = Self::label_to_phys(dim, self.const_elem_label(index)?);
+        // An index outside the range selects no bits. One inside it cannot
+        // overflow: all elements together are as wide as the signal.
+        let elem = u32::try_from(elem).ok()?;
+        if u64::from(elem) > dim.0.abs_diff(dim.1) {
+            return None;
+        }
+        let low = elem * ew + f.offset;
+        Some((id, low + f.width - 1, low))
     }
 
     /// The bits that an assignment to `lhs` writes, as `(signal, high, low)`,

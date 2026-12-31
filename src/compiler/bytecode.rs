@@ -2312,12 +2312,15 @@ impl<'a> BytecodeCompiler<'a> {
     /// §7.4.1 physical bit position of a declared label: a descending range
     /// counts up from its low bound, an ascending one mirrors. Selects on
     /// such bases used to go to the AST interpreter for want of this map.
+    /// The difference may wrap for a label at the end of the 64-bit range. It
+    /// is outside the declared range then too: the positions in the range are
+    /// those of its own labels.
     fn label_to_phys(dim: (i64, i64), label: i64) -> i64 {
         let (lo_b, hi_b) = (dim.0.min(dim.1), dim.0.max(dim.1));
         if dim.0 >= dim.1 {
-            label - lo_b
+            label.wrapping_sub(lo_b)
         } else {
-            hi_b - label
+            hi_b.wrapping_sub(label)
         }
     }
 

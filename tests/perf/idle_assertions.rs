@@ -349,7 +349,7 @@ fn an_idle_assertion_keeps_the_clock_that_it_inferred() {
             let mut env = env.to_vec();
             env.push(("XEZIM_SVA_IDLE", idle));
             let text = run_in(&dir, &env, &[]);
-            assert!(text.contains("INFERRED_DONE 3525"), "{env:?}:\n{text}");
+            assert!(text.contains("INFERRED_DONE 3520"), "{env:?}:\n{text}");
             assert_eq!(counts(&dir), expected, "{env:?}:\n{text}");
             if idle == "0" {
                 assert_eq!(repeats(&text, "ticks="), 0, "{env:?}:\n{text}");

@@ -331,6 +331,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A store to a constant part-select of a local or a function's result
+  (`out[92:1] = in[91:0];`) is compiled at any width (§11.5.1). One of more
+  than 64 bits left the whole statement that calls the function to the
+  interpreter. A field that wide whose start is known only at run time is
+  interpreted as before.
 * The receiver of a member access (`peer.v`, `q[i].v`) is looked for among
   the typedefs and static arrays of every class only when some class declares
   one of that name (§8.23). Each class of a design asked every other class

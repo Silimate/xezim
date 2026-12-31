@@ -18,7 +18,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   an item found the item again afterwards, and a `final` block lost the rest
   of the loop and what follows it (§9.2.3). A loop that polls a flag without
   waiting (`while (!flag) poll();`) now keeps the others from running until
-  the stall check trips, as §4.7 allows.
+  the stall check trips, and for good if it also changes something each turn
+  (`while (!flag) begin n++; poll(); end`): the check finds progress then.
+  §4.7 lets a simulator run a process until it waits.
 * `$bits` and the array queries (`$size`, `$left` and so on) of a member of an
   interface port are known at elaboration, and each instance has those of the
   interface connected to it (§20.6.2, §20.7, §25.3). They read 0 there without

@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A function or class method that stores an element of a packed array
+  (`a[i] = v;` with `logic [3:0][7:0] a`), in a module, a package, an instance
+  or an interface, writes that element (§7.4.1, §7.4.6). Once the subroutine
+  was compiled, at its 33rd call at the latest, it wrote one bit of the array
+  instead, and an index outside the range wrote one too. Tasks and code in
+  `always` and `initial` blocks were right.
 * A write to an element past the end of a dynamic array does nothing when the
   array is a class property (`p.d = new[1]; p.d[1] = 3`), a member of a struct
   or a `ref` formal (§7.4.6, §7.5). It made the array longer, and a negative
@@ -288,6 +294,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and an unsigned value with the same digits, shared one entry: with
   `$bits(P)` in the range, the specialization stored to first set the width
   of the other, and stores to its objects were cut off or padded.
+* `$bits(logic)`, `$bits(bit)`, `$bits(reg)` and `$bits` of a real type are the
+  size of the type in every constant (§20.6.2). They were 0 in a `localparam`,
+  an instance's parameter, a generate condition, a package constant and a
+  constant function, so a register with `WIDTH = $bits(logic)` never took its
+  input. (Silimate/xezim-core#89)
 
 **Usability**
 
@@ -474,6 +485,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   the interpreter, and so does a frame of the process around the loop: a
   branch of a fork, or an outer `for` that is interpreted and declares its
   own variable. (Silimate/xezim#685)
+* A parked `wait` on a clocking input (§14.13), or on a queue or dynamic array
+  declared by the waiting subroutine (§7.5, §7.10), is evaluated again when
+  the sample or the collection has been written (§9.4.3), and when another
+  process runs before its turn in a scheduling pass (§4.4.2.2). It was
+  evaluated at every pass, as a wait on a `ref` argument, on an associative
+  array of a subroutine, or through a virtual interface that isn't a property
+  of an object (§25.9) still is. It resumes at the same point of the time step
+  as before. 36 such waits that stay false over 400 time steps took
+  90,186 evaluations and take 735. `XEZIM_COND_GATE=0` evaluates them as often
+  as before.
 * A process without fork children no longer looks for frames that it shares
   with any (§9.3.2, §6.21). Each time a process left a block or a loop, or gave
   up control, the search went over every forked process in the design that has

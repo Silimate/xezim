@@ -387,7 +387,9 @@ thread_local! {}
 // a25a: nor is one whose result is a typedef'd array of two or more dimensions (§13.4.1).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a261;
+// a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
+// a269: a25a and a265 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a269;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -4649,6 +4651,21 @@ pub struct Simulator {
     /// (`WATCH_COND`) so the waiter is only woken when one of those signals
     /// receives a write.
     cond_waiter_sig_gate: HashMap<usize, Box<[usize]>>,
+    /// The gated waiters that keep the place of an ungated one in a time
+    /// step (§4.4, §9.4.3): the operands that gate them, a clocking input or
+    /// a subroutine's own queue, used to leave a wait ungated. After an edge
+    /// pass they are re-checked if a write could have made them true
+    /// (`promote_true_ungated_waiters`), and a re-pass drain re-checks them
+    /// once per time step at most. `true` when a later re-pass drain of the
+    /// step saw such a write, which the next ordinary drain then handles.
+    cond_waiter_polled: HashMap<usize, bool>,
+    /// Set by the gate builders when they accept an operand that makes the
+    /// waiter one of `cond_waiter_polled`.
+    cond_polled_operand: Cell<bool>,
+    /// `XEZIM_COND_GATE`: 0 leaves the waiters of `cond_waiter_polled`
+    /// ungated, 2 evaluates them wherever the gate skips one and stops if it
+    /// is true, 1 (the default) does neither.
+    cond_gate_mode: u8,
     /// Scratch buffer for signal IDs dirtied since the last condition check.
     cond_dirty_scratch: Vec<u32>,
     /// Timestamp of each UNGATED parked waiter's last unconditional re-check
@@ -4678,6 +4695,9 @@ pub struct Simulator {
     /// Parked `wait(cond)` waiters a drain rescheduled to re-evaluate
     /// (`[PROF] condition_waiter_rechecks`).
     cond_waiter_rechecks: u64,
+    /// Evaluations of parked `wait(cond)` conditions after an edge pass
+    /// (`promote_true_ungated_waiters`, `[PROF] condition_waiter_checks`).
+    cond_waiter_checks: u64,
     /// Compiled-to-compiled calls dispatched directly (`vm_try_direct_call_from`),
     /// without the interpreter's binding (`[PROF] vm_direct_calls`).
     vm_direct_calls: u64,

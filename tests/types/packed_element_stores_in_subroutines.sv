@@ -33,6 +33,7 @@ module top;
   bit [31:0] vector;
   typedef logic [7:0] byte_t;
   byte_t [3:0] named, by_task;
+  bit [3:0][7:0] by_args, meth_args;
   logic [3:0][7:0] range, stack[2], high, low, actual;
   logic [1:0][3:0][7:0] rows;
   logic [1:0] i;
@@ -40,8 +41,9 @@ module top;
   bus_if bus ();
   virtual bus_if vif = bus;
   child sub (.*);
-  // By form: 0 two .. 14 child, 15 bus, 16 filled .. 23 by_task.
-  int wrong[24];
+  // By form: 0 two .. 14 child, 15 bus, 16 filled .. 23 by_task, 24 by_args,
+  // 25 meth_args.
+  int wrong[26];
   logic [7:0] m[4], md[2][4], ms[4], mf[4], mp[4], mn[4];
   logic [3:0][7:0] want_range;
 
@@ -87,6 +89,10 @@ module top;
   function automatic void put_none(logic [2:0] n);
     kept[n] = 8'hff;
   endfunction
+  // Index and value are arguments, wider than the element and its index.
+  function automatic void put_args(logic [7:0] n, logic [63:0] x);
+    by_args[n] = x;
+  endfunction
   function automatic void put_named();
     named[i] = v;
   endfunction
@@ -119,6 +125,9 @@ module top;
     endfunction
     function void put_vif();
       h.data[i] = v;
+    endfunction
+    function void put_args(logic [7:0] n, logic [63:0] x);
+      meth_args[n] = x;
     endfunction
     task put_by_task();
       by_task[i] = v;
@@ -194,6 +203,8 @@ module top;
       put_pair();
       put_actual();
       w.put_by_task();
+      put_args(8'(i), {56'hffffff_ffffffff, v});
+      w.put_args(8'(i), {56'hffffff_ffffffff, v});
       put(i, v);
       sub.put();
       if (n[0]) put_bus();
@@ -223,6 +234,8 @@ module top;
       wrong[21] += int'(!same_bytes(high, m) || !same_bytes(low, mn));
       wrong[22] += int'(!same_bytes(actual, m));
       wrong[23] += int'(!same_bytes(by_task, m));
+      wrong[24] += int'(!same_bytes(by_args, m));
+      wrong[25] += int'(!same_bytes(meth_args, m));
     end
     foreach (wrong[k]) if (wrong[k] != 0) $display("form %0d: %0d of 60 wrong", k, wrong[k]);
     $display("last %h %h %h %h", two, up, off, bus.data);

@@ -612,3 +612,4 @@ mod bits_of_member_constant_689;
 mod const_fn_struct_array_690;
 mod package_function_names;
 mod packed_element_stores_in_subroutines;
+mod packed_array_names_in_methods;

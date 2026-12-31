@@ -10,15 +10,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
-* A subroutine that writes a member of an unpacked struct variable
-  (`s.m = v`) or a signal of an instance or interface (`bus.data = v`)
+* A subroutine that copies a value to a member of an unpacked struct variable
+  (`s.m = v`) or to a signal of an instance or interface (`bus.data = v`)
   stores the whole value (§7.2, §11.6.1, §23.6). Compiled code sized the
   right-hand side at 32 bits: it cut a wider value to its low 32 bits and a
-  string to its last four characters, rounded a real to an integer, and in
-  a target narrower than 32 bits kept a carry that `(a + b) >> 1` shifts
-  back in. It affected functions and tasks called from `always` blocks, and
-  functions, class methods and package functions called from `initial`
-  blocks after their first 32 calls.
+  string to its last four characters, and rounded a real to an integer. A
+  right-hand side with an operator, such as `s.m = a + b` or `s.m = f(a + b)`,
+  still computes at 32 bits. It affected functions and tasks called from
+  `always` blocks, and functions, class methods and package functions called
+  from `initial` blocks after their first 32 calls.
 * A VHDL condition that reads a bit or a slice of an array element, or of a
   function's result, is no longer always `'U'`: the element is read before the
   condition is tested, again on each turn of a `while` and at each event of a

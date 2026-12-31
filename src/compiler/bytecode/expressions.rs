@@ -4072,7 +4072,8 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("Expr_AssignExpr");
                     return None;
                 }
-                let width = self.infer_lhs_width(lvalue);
+                let saved_as_int = self.members_as_int.get();
+                let width = self.store_width(lvalue, rvalue);
                 let start = self.insns.len();
                 let start_reg = self.next_reg;
                 let rctx = self.assign_rhs_ctx(lvalue, width);
@@ -4118,6 +4119,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Some(out)
                     }
                 })();
+                self.members_as_int.set(saved_as_int);
                 if let Some(out) = lowered {
                     return Some(out);
                 }

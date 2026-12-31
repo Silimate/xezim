@@ -16,6 +16,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   so a right design failed or a wrong one passed (§16.7, §26.3). Compiled
   booleans read such a constant from the parameter table, so they stay
   compiled.
+* `pkg::NAME` has the sign, the width and the type of that package's constant
+  or label (§11.6.1, §11.8.1, §26.3), in assertions and in procedural code.
+  Interpreted code took them from the bare name, so where the module imports or
+  declares another constant of that name, `p::K < 2` with a signed `p::K` of -1
+  could be false.
 * `$bits` and the array queries (`$size`, `$left` and so on) of a member of an
   interface port are known at elaboration, and each instance has those of the
   interface connected to it (§20.6.2, §20.7, §25.3). They read 0 there without

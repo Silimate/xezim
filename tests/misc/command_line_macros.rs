@@ -18,8 +18,8 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Runs xezim in `dir`; the `X=` lines it printed and its macro warnings.
-fn run(dir: &Path, args: &[&str]) -> (String, Vec<String>) {
+/// Runs xezim in `dir`; whether it succeeded and all it printed.
+fn output(dir: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .current_dir(dir)
         .args(args)
@@ -30,7 +30,14 @@ fn run(dir: &Path, args: &[&str]) -> (String, Vec<String>) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(out.status.success(), "{args:?}:\n{text}");
+    (out.status.success(), text)
+}
+
+/// Runs xezim in `dir`, which must succeed; the `X=` lines it printed and its
+/// macro warnings.
+fn run(dir: &Path, args: &[&str]) -> (String, Vec<String>) {
+    let (ok, text) = output(dir, args);
+    assert!(ok, "{args:?}:\n{text}");
     let pick = |f: fn(&str) -> bool| text.lines().filter(move |l| f(l)).map(str::to_string);
     (
         pick(|l| l.starts_with("X=")).collect::<Vec<_>>().join(" "),
@@ -80,6 +87,47 @@ fn a_source_define_does_not_replace_the_command_line() {
     for args in [&["t.sv"][..], &["t.sv", "-DX=9"], &["t.sv", "-DY=1"]] {
         let args: Vec<&str> = ["--cache-dir=cache"].iter().chain(args).copied().collect();
         assert_eq!(run(&dir, &args), own, "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `+define+X` without a value defines an empty macro, and `` `define X 1 ``
+/// in the source leaves it empty: `` if (`X) `` is a syntax error, with the
+/// warning that explains it printed before.
+#[test]
+fn a_macro_given_without_a_value_stays_empty() {
+    let dir = scratch("valueless");
+    std::fs::write(
+        dir.join("t.sv"),
+        "`define X 1\nmodule top;\n  initial if (`X) $display(\"X=on\");\nendmodule\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("flag.sv"),
+        "`define X 1\nmodule top;\n`ifdef X\n  initial $display(\"X=on\");\n`endif\nendmodule\n",
+    )
+    .unwrap();
+    let warning = "1:1: warning: '`define X 1' has no effect: the command line defines 'X'\n";
+    for option in ["+define+X", "-DX", "+define+X="] {
+        let (ok, text) = output(&dir, &["--no-cache", "t.sv", option]);
+        assert!(!ok, "{option}:\n{text}");
+        let at = |s: &str| {
+            text.find(s)
+                .unwrap_or_else(|| panic!("{option}: no {s:?}:\n{text}"))
+        };
+        let error = at("t.sv:3:17: error: expected expression, found RParen");
+        assert!(at(&format!("t.sv:{warning}")) < error, "{option}:\n{text}");
+        // As a flag it works as before.
+        let flag = run(&dir, &["--no-cache", "flag.sv", option]);
+        let told = format!("flag.sv:{}", warning.trim_end());
+        assert_eq!(flag, ("X=on".to_string(), vec![told]), "{option}");
+    }
+    let on = ("X=on".to_string(), vec![]);
+    for args in [
+        &["--no-cache", "t.sv"][..],
+        &["--no-cache", "t.sv", "+define+X=1"],
+    ] {
+        assert_eq!(run(&dir, args), on, "{args:?}");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

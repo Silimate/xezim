@@ -611,3 +611,4 @@ mod frame_names_hide_signals;
 mod bits_of_member_constant_689;
 mod const_fn_struct_array_690;
 mod package_function_names;
+mod subroutine_member_store_width;

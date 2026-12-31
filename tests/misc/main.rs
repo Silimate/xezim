@@ -41,6 +41,7 @@ mod cli_max_time_units;
 mod cli_version;
 mod max_time_end_time;
 mod command_file_runtime_argv;
+mod command_line_macros;
 mod clocked_loop_case_nest_compiled;
 mod code_coverage;
 mod coverage_rules;

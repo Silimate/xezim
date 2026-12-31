@@ -373,13 +373,10 @@ fn design_cache_key_for(
         hash.text(dir);
     }
     for (name, value) in defines {
+        let body = value.as_deref().unwrap_or_default();
         pp.define(
             name.clone(),
-            preprocessor::MacroDef {
-                name: name.clone(),
-                params: None,
-                body: value.clone().unwrap_or_default(),
-            },
+            preprocessor::MacroDef::from_command_line(name, body),
         );
         hash.text(name);
         hash.text(value.as_deref().unwrap_or(""));
@@ -425,13 +422,10 @@ fn design_cache_key_for(
     let inherited = if macro_carry == xezim_core::LibraryMacroCarry::None {
         let mut cli_pp = preprocessor::Preprocessor::new();
         for (name, value) in defines {
+            let body = value.as_deref().unwrap_or_default();
             cli_pp.define(
                 name.clone(),
-                preprocessor::MacroDef {
-                    name: name.clone(),
-                    params: None,
-                    body: value.clone().unwrap_or_default(),
-                },
+                preprocessor::MacroDef::from_command_line(name, body),
             );
         }
         std::borrow::Cow::Owned(cli_pp.snapshot_defines())
@@ -1248,13 +1242,10 @@ fn reinstall_ooc_constraint_bodies(
         pp.add_include_dir(std::path::PathBuf::from(dir));
     }
     for (name, val) in defines {
+        let body = val.as_deref().unwrap_or_default();
         pp.define(
             name.clone(),
-            preprocessor::MacroDef {
-                name: name.clone(),
-                params: None,
-                body: val.clone().unwrap_or_default(),
-            },
+            preprocessor::MacroDef::from_command_line(name, body),
         );
     }
     for (i, source) in sources.iter().enumerate() {

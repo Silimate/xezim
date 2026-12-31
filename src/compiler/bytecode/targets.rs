@@ -1050,7 +1050,7 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// The identifier a select chain starts from.
-    fn chain_root_ident(e: &Expression) -> Option<&HierarchicalIdentifier> {
+    pub(super) fn chain_root_ident(e: &Expression) -> Option<&HierarchicalIdentifier> {
         let mut cur = e;
         loop {
             match &cur.kind {

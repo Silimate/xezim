@@ -209,7 +209,7 @@ xezim -sv +define+UVM_NO_DPI+DEPTH=4 +incdir+tb+rtl -F files.f -work work \
 |---|---|
 | `<top> …`, `work.<top>` | A bare design-unit name that is not an existing file names a top module, same as `-s <top>`. Several give several tops. `<lib>.<top>` works for `work` and libraries named by an earlier `-work`/`-L`/`-lib` |
 | `-top <top>` | Same as `-s <top>` |
-| `+define+A+B=1`, `+incdir+d1+d2` | Several macros / directories in one flag. A macro given here keeps its value over a `` `define `` in the source (reported when the text differs) until an `` `undef `` |
+| `+define+A+B=1`, `+incdir+d1+d2` | Several macros / directories in one flag. A macro given here keeps its value over a `` `define `` in the source (reported when the text differs) until an `` `undef ``. Without a value the macro is empty and stays empty ([user guide](user-guide.md#running-a-simulation)) |
 | `-define <A>[=<val>]`, `-incdir <dir>` | Same as `-D`, `-I` |
 | `-f <file>`, `-file <file>` | Args file; relative file names resolve as given, else against the args file's directory |
 | `-F <file>` | Same as `-f`, except that `+incdir+` directories inside it resolve against the args file's directory first, so `+incdir+.` names the file's own directory |

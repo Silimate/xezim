@@ -127,7 +127,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
 // §9.4.3, §14.13: Simulator::cond_waiter_polled and ::cond_waiter_checks.
 // §8.25: the widths of properties per specialization are no longer saved.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xbe";
+// §16.5.1: a sampled-value function saves its samples, no longer the values of the slot.
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xc4";
 
 #[derive(Default)]
 struct Session {
@@ -1320,9 +1321,15 @@ impl Simulator {
         self.comb_writer_index = None;
         // §16.5: the clock cells of the restored sites are indexed again.
         self.sva_scan = SvaScan::default();
+        // No restored site has a result to repeat (`sva_repeat`).
+        self.sva_readers = Default::default();
         // §16.5.1: the restored samples are compared with every cell at the
         // next slot (the watch flags are not saved).
         self.sva_preponed_watched = false;
+        // §16.9.3: the restored watches are listed again, and the values kept
+        // for a slot belong to the run this one replaces.
+        self.watch_lists = Default::default();
+        self.slot_samples = Default::default();
         // Caches keyed by an address in the run that wrote the checkpoint.
         self.recv_call_memo.clear();
         // §23.10: the scopes that have parameters come from the restored table.

@@ -10,6 +10,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A VHDL condition that reads a bit or a slice of an array element, or of a
+  function's result, is no longer always `'U'`: the element is read before the
+  condition is tested, again on each turn of a `while` and at each event of a
+  `wait until`, and only when the operand of `and`/`or` or the assertion message
+  that needs it is evaluated (IEEE 1076 §9.2.2, §10.2, §10.3, §10.8–§10.10;
+  xezim-core)
 * A function or class method that stores an element of a packed array
   (`a[i] = v;` with `logic [3:0][7:0] a`), in a module, a package, an instance
   or an interface, writes that element (§7.4.1, §7.4.6). Once the subroutine

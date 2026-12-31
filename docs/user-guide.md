@@ -95,6 +95,21 @@ first or runs out of events; `--max-time <time>` sets another limit and
 `--relax-driver-conflicts` and `--error-exit` (see the
 [command-line reference](command-line.md#commercial-simulators-defaults---compat)).
 
+A macro given with `+define+` or `-D` keeps its value over a `` `define `` in
+the source; one with another text is reported and has no effect. That includes
+a macro given without a value, which is empty:
+
+```systemverilog
+`define FOO 1                       // run with +define+FOO
+module top;
+  initial if (`FOO) $display("on"); // reads `if ()`: a syntax error
+endmodule
+```
+
+The warning `` '`define FOO 1' has no effect: the command line defines 'FOO' ``
+comes before the error. Write `+define+FOO=1`, or leave the option out.
+`` `ifdef FOO `` works either way.
+
 ### Checking and reusing a design
 
 Use the [quick-start counter](../README.md#quick-start) to try each stage.

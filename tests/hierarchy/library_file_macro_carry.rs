@@ -13,6 +13,7 @@ use std::process::Command;
 const LEAF: &str = "module leaf;\n  initial begin\n`ifdef W\n    $display(\"leaf sees W=%0d\", `W);\n`else\n    $display(\"leaf: W undefined\");\n`endif\n  end\nendmodule\n";
 const TOP: &str = "module top;\n  mid u();\n  initial #1 $finish;\nendmodule\n";
 const TOP_LEAF: &str = "module top;\n  leaf l();\n  initial #1 $finish;\nendmodule\n";
+const TOP_SEES: &str = "module top;\n  mid u();\n  initial begin\n`ifdef W\n    #1 $display(\"top sees W=%0d\", `W);\n`else\n    #1 $display(\"top: W undefined\");\n`endif\n    $finish;\n  end\nendmodule\n";
 
 fn write(dir: &Path, name: &str, text: &str) {
     let p = dir.join(name);
@@ -28,7 +29,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// Run xezim in `dir`; the run must succeed. The `leaf`/`top` lines it
-/// printed.
+/// printed, without the warnings on `leaf.v` and `top*.sv`.
 fn xezim(dir: &Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .current_dir(dir)
@@ -43,6 +44,7 @@ fn xezim(dir: &Path, args: &[&str]) -> String {
     assert!(out.status.success(), "{args:?}:\n{text}");
     text.lines()
         .filter(|l| l.starts_with("leaf") || l.starts_with("top"))
+        .filter(|l| !l.contains(": warning: "))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -59,6 +61,11 @@ fn library_file_macros_follow_the_carry_switch() {
     write(&dir, "plain_mid.v", "module mid;\n  leaf l();\nendmodule\n");
     write(&dir, "top.sv", TOP);
     write(&dir, "top_w7.sv", &format!("`define W 7\n{TOP_LEAF}"));
+    write(
+        &dir,
+        "top_undef_w7.sv",
+        &format!("`undef W\n`define W 7\n{TOP_LEAF}"),
+    );
     write(&dir, "top_leaf.sv", TOP_LEAF);
     write(&dir, "lib/defs.vh", "`define W 9\n");
     write(
@@ -68,10 +75,12 @@ fn library_file_macros_follow_the_carry_switch() {
     );
     write(&dir, "lib/leaf.v", LEAF);
     write(&dir, "lib2/leaf.v", LEAF);
+    write(&dir, "top_sees.sv", TOP_SEES);
+    write(&dir, "top_sees_w7.sv", &format!("`define W 7\n{TOP_SEES}"));
     write(
         &dir,
-        "top_sees.sv",
-        "module top;\n  mid u();\n  initial begin\n`ifdef W\n    #1 $display(\"top sees W=%0d\", `W);\n`else\n    #1 $display(\"top: W undefined\");\n`endif\n    $finish;\n  end\nendmodule\n",
+        "top_sees_undef_w7.sv",
+        &format!("`undef W\n`define W 7\n{TOP_SEES}"),
     );
     write(&dir, "lone_mid.v", "`define W 5\nmodule mid;\nendmodule\n");
     const U: &str = "leaf: W undefined";
@@ -98,8 +107,9 @@ fn library_file_macros_follow_the_carry_switch() {
             &["top_w7.sv", "-y", "lib2", "+libext+.v"],
             [U, "leaf sees W=7", "leaf sees W=7"],
         ),
-        // A command-line define reaches every library file, and is the
-        // value a source file's redefinition leaves by default.
+        // A command-line define reaches every library file. A source file's
+        // redefinition doesn't replace it; one after an `undef` does, and
+        // reaches a library file only when it carries.
         (
             &["top_leaf.sv", "-v", "leaf.v", "+define+W=3"],
             ["leaf sees W=3"; 3],
@@ -114,7 +124,20 @@ fn library_file_macros_follow_the_carry_switch() {
         ),
         (
             &["top_w7.sv", "-v", "leaf.v", "+define+W=3"],
+            ["leaf sees W=3"; 3],
+        ),
+        (
+            &["top_undef_w7.sv", "-v", "leaf.v", "+define+W=3"],
             ["leaf sees W=3", "leaf sees W=7", "leaf sees W=7"],
+        ),
+        // What the source file itself sees of the two.
+        (
+            &["top_sees_w7.sv", "-v", "lone_mid.v", "+define+W=3"],
+            ["top sees W=3"; 3],
+        ),
+        (
+            &["top_sees_undef_w7.sv", "-v", "lone_mid.v", "+define+W=3"],
+            ["top sees W=7"; 3],
         ),
         // A library file's macro never reaches a source file, even one
         // named after the `-v`.

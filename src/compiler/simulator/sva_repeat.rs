@@ -24,11 +24,12 @@
 //! A result is kept only if the tick is known to depend on nothing else
 //! (`sva_keep_result`): the attempt was alone, started and ended in the tick,
 //! as a success; every boolean evaluated in it ran as a program
-//! (`pure_code`), which writes nothing and whose reads are on file; every
-//! history it reads holds one value throughout; and the site has no pass
-//! action. An assertion with match items, several clocks, an abort
-//! condition, future samples or end points, and a procedural one, is always
-//! evaluated.
+//! (`pure_code`), which writes nothing and whose reads are on file; the
+//! interpreter checks none of these programs any more, so a wrong one is
+//! found at the same tick as without repeats; every history the tick reads
+//! holds one value throughout; and the site has no pass action. An assertion
+//! with match items, several clocks, an abort condition, future samples or
+//! end points, and a procedural one, is always evaluated.
 //!
 //! `XEZIM_SVA_IDLE=0` evaluates every tick. `XEZIM_SVA_IDLE=check` evaluates
 //! those that would have been repeated too, and ends the run if one differs
@@ -267,7 +268,8 @@ impl Simulator {
     /// Keep the result of the tick of site `i` that has just been evaluated,
     /// if the next tick gives it again as long as nothing the site reads
     /// changes. `alone`: the tick's attempt was the only one and nothing was
-    /// in flight before; `programs`: every boolean evaluated ran as a program.
+    /// in flight before; `programs`: every boolean evaluated ran as a
+    /// program, and the interpreter evaluated none, not to check one either.
     pub(super) fn sva_keep_result(
         &mut self,
         i: usize,
@@ -342,6 +344,9 @@ impl Simulator {
             Err("pass_action")
         } else if form || !node_codes(&node, &mut codes) {
             Err("form")
+        } else if codes.iter().any(|c| c.turned_off()) {
+            // What a program found wrong reads says nothing.
+            Err("audit_off")
         } else {
             let built = codes.iter().filter(|c| c.built()).count();
             if known == Some(built) {

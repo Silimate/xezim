@@ -26,8 +26,8 @@
 //! under the same rules (kind `disable_guard`) and reads the current values,
 //! which the signal table holds when a guard is evaluated. A program writes
 //! nothing, so such a guard is looked at only while the assertion has an
-//! attempt it could cancel, and again only when a variable it reads has
-//! changed.
+//! attempt it could cancel, and once its checks (below) are over only when a
+//! variable it reads has changed.
 //!
 //! A boolean compiles only when it writes nothing and reads only variables
 //! of the design, constants and sampled-value functions (§16.9.3), whose
@@ -292,6 +292,21 @@ impl PureCode {
         built.filter(|_| !self.off.load(Relaxed))
     }
 
+    /// The program, if its checks are over and all agreed. Only such a one
+    /// tells what a result depends on, so that the result can stand while
+    /// that rests: a check finds that a program reads the wrong variable at
+    /// an evaluation after the right one has changed, which would not take
+    /// place. None with `XEZIM_PURE_VERIFY=1`, whose checks are never over.
+    fn checked_program(&self) -> Option<&PureProg> {
+        let over = self.audits.load(Relaxed) == 0 && !pure_verify();
+        self.program().filter(|_| over)
+    }
+
+    /// Whether a check has turned the program off.
+    pub(super) fn turned_off(&self) -> bool {
+        self.off.load(Relaxed)
+    }
+
     /// Whether a program has been built, one that a check has turned off
     /// since included.
     pub(super) fn built(&self) -> bool {
@@ -364,6 +379,8 @@ pub(super) struct PureStats {
     /// the name, the booleans refused for it and their evaluations through
     /// the interpreter. The evaluations add up to `counts[3]`.
     reasons: Vec<(&'static str, u64, u64)>,
+    /// The evaluations through a program that the interpreter checked.
+    checks: u64,
 }
 
 impl Default for PureStats {
@@ -381,14 +398,16 @@ impl Default for PureStats {
             ]
             .map(|why| (why, 0, 0))
             .to_vec(),
+            checks: 0,
         }
     }
 }
 
 impl PureStats {
-    /// How many evaluations the interpreter made.
+    /// How many evaluations the interpreter made, those that check a program
+    /// included.
     pub(super) fn interpreted(&self) -> u64 {
-        self.counts[3]
+        self.counts[3] + self.checks
     }
 
     /// The index of the reason `why` in `reasons`, added at its first use;
@@ -954,7 +973,7 @@ impl Simulator {
             return self.sva_eval_env(e, env).is_true();
         };
         let mut held = v.is_true();
-        if Self::pure_check_due(code) {
+        if self.pure_check_due(kind, code) {
             let want = self.sva_eval_env(inner, env).is_true();
             if want != held {
                 let (site, span) = (self.active_sva_site, inner.span);
@@ -976,8 +995,9 @@ impl Simulator {
     /// current values of its variables. A guard that is quiet by its form is
     /// interpreted. Any other gets a program at its first evaluation, or
     /// stays with the interpreter if that is refused. One with a program is
-    /// quiet from then on (`quiet_disable`), and has its result kept if it
-    /// can be (`PureProg::guard_memo`).
+    /// quiet from then on (`quiet_disable`), and once its checks are over
+    /// (`checked_program`) has its result kept if it can be
+    /// (`PureProg::guard_memo`).
     pub(super) fn sva_guard_holds(&mut self, i: usize, guard: &Expression) -> bool {
         let first = self.sva_sites[i].guard_code.prog.get().is_none();
         if first && self.sva_sites[i].quiet_disable {
@@ -986,11 +1006,12 @@ impl Simulator {
         let kind = PureKind::DisableGuard;
         let code = std::mem::take(&mut self.sva_sites[i].guard_code);
         let v = self.pure_value(kind, &code, |sim| sim.build_pure(kind, guard, None));
+        let mut check = false;
         let holds = match v {
             None => self.eval_expr(guard).is_true(),
             Some(v) => {
                 let holds = v.is_true();
-                let check = Self::pure_check_due(&code);
+                check = self.pure_check_due(kind, &code);
                 let want = if check {
                     self.eval_expr(guard).is_true()
                 } else {
@@ -1010,9 +1031,11 @@ impl Simulator {
             }
         };
         let site = &mut self.sva_sites[i];
-        if first && let Some(Ok(prog)) = code.prog.get() {
+        if first && code.built() {
             site.quiet_disable = true;
-            site.guard_memo = prog.guard_memo();
+        }
+        if check {
+            site.guard_memo = code.checked_program().and_then(PureProg::guard_memo);
         }
         site.guard_code = code;
         holds
@@ -1069,10 +1092,12 @@ impl Simulator {
 
     /// Whether to check the value that `code`'s program just gave against the
     /// interpreter: its first runs, or all with `XEZIM_PURE_VERIFY=1`.
-    fn pure_check_due(code: &PureCode) -> bool {
+    fn pure_check_due(&mut self, kind: PureKind, code: &PureCode) -> bool {
         let audits = code.audits.load(Relaxed);
         code.audits.store(audits.saturating_sub(1), Relaxed);
-        audits > 0 || pure_verify()
+        let due = audits > 0 || pure_verify();
+        self.pure_stats_of(kind).checks += u64::from(due);
+        due
     }
 
     /// A check found another value (`what`) than the program of `code` gave:
@@ -1185,7 +1210,7 @@ impl Simulator {
             let e = self.watch_expr(i, gate);
             return self.eval_expr(&e);
         };
-        if Self::pure_check_due(code) {
+        if self.pure_check_due(kind, code) {
             let e = self.watch_expr(i, gate);
             let want = self.eval_expr(&e);
             // A gate counts by its truth; an operand's sample is kept, so

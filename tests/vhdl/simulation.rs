@@ -450,6 +450,14 @@ fn matching_case() {
     check("matching_case");
 }
 
+/// Conditions that read a bit or a slice of an array element or of a
+/// function's result (§10.2, §10.3, §10.8, §10.9, §10.10): the element is read
+/// when the condition is tested, and only if it is (§9.2.2).
+#[test]
+fn condition_selects() {
+    check("condition_selects");
+}
+
 /// Force and release of signals (§10.5.2.1): the forced value holds from
 /// the next cycle whatever the drivers do, until released.
 #[test]

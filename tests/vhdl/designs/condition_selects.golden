@@ -1,0 +1,25 @@
+condition_selects.vhd:54:5:@1ns:(report note): when '1' select '1'
+condition_selects.vhd:56:27:@1ns:(report note): element bit
+condition_selects.vhd:57:37:@1ns:(report note): element slice
+condition_selects.vhd:58:29:@1ns:(report note): member element
+condition_selects.vhd:59:33:@1ns:(report note): function result
+condition_selects.vhd:60:72:@1ns:(report note): second arm
+condition_selects.vhd:63:22:@1ns:(report note): case bit
+condition_selects.vhd:67:22:@1ns:(report note): case slice
+condition_selects.vhd:73:7:@1ns:(report note): first 0 1
+condition_selects.vhd:73:7:@1ns:(report note): first 1 2
+condition_selects.vhd:73:7:@1ns:(report note): first 2 1
+condition_selects.vhd:73:7:@1ns:(report note): first 3 0
+condition_selects.vhd:73:7:@1ns:(report note): first 4 3
+condition_selects.vhd:73:7:@1ns:(report note): first 5 3
+condition_selects.vhd:76:36:@1ns:(report note): or
+condition_selects.vhd:78:38:@1ns:(report note): nand
+condition_selects.vhd:79:19:@1ns:(report note): if
+condition_selects.vhd:82:5:@1ns:(assertion note): message '1'
+condition_selects.vhd:89:5:@1ns:(report note): while signal 1
+condition_selects.vhd:96:5:@1ns:(report note): while variable 2
+condition_selects.vhd:99:7:@1ns:(report note): turn 1
+condition_selects.vhd:106:5:@6ns:(report note): until 6000000 fs
+condition_selects.vhd:108:5:@9ns:(report note): timeout 9000000 fs
+condition_selects.vhd:111:5:@10ns:(report note): timeout reads 0
+condition_selects.vhd:114:5:@11ns:(report note): event reads 1 11000000 fs

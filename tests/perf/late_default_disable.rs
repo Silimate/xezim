@@ -21,8 +21,12 @@ fn a_late_default_replaces_the_remembered_guard() {
             .filter_map(|l| l.strip_prefix(name)?.strip_suffix(" pass"))
             .collect()
     };
-    assert_eq!(times("a_top "), ["5", "25", "35"], "{text}");
-    assert_eq!(times("a_early "), ["5", "15", "35", "45"], "{text}");
-    assert_eq!(times("a_late "), ["5", "15", "35", "45"], "{text}");
+    // `b_`: the same with compiled guards.
+    for module in ["a", "b"] {
+        let times = |name: &str| times(&format!("{module}_{name} "));
+        assert_eq!(times("top"), ["5", "25", "35"], "{text}");
+        assert_eq!(times("early"), ["5", "15", "35", "45"], "{text}");
+        assert_eq!(times("late"), ["5", "15", "35", "45"], "{text}");
+    }
     assert!(!text.lines().any(|l| l.ends_with(" fail")), "{text}");
 }

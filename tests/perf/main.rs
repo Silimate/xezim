@@ -43,6 +43,7 @@ mod eqc_branch;
 
 mod struct_resolver_compiled;
 
+mod disable_guard_code;
 mod displaced_local_meta_reapply;
 
 mod same_name_live_frames_943;

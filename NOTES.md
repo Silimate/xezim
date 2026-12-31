@@ -10,6 +10,29 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `$bits` and the array queries (`$size`, `$left` and so on) of a member of an
+  interface port are known at elaboration, and each instance has those of the
+  interface connected to it (§20.6.2, §20.7, §25.3). They read 0 there without
+  a message: a port or variable sized by `$bits(bus.id)` was one bit wide, `if
+  ($bits(bus.user) > 32)` left its generate block out and a loop up to
+  `$bits(bus.addr)` made no blocks. The same query at run time was right. A
+  size that is known only at run time, such as that of a queue in the
+  interface, is an error in a constant expression (§11.2.1), and so is a member
+  that xezim cannot size at elaboration yet.
+* `$bits` of a package's constant is its width, by its scope name, in the
+  package itself and in a module that imports it (§20.6.2, §26.3). It read 0
+  unless the top module imported the package too, so `logic [$bits(Default)-1:0]`
+  was one bit wide.
+* A size query in the arguments, the result or the variables of a subroutine
+  (§13.3, §13.4), or in the value of a parameter (`.WIDTH($size(bus))`, §23.10),
+  is answered in the scope that it is written in. Such an argument was one bit
+  wide and such a parameter 0 or the default.
+* A VHDL call, operator or enumeration literal denotes the declaration that the
+  visibility rules give. A subprogram hides one with the same profile further
+  out, the operators of a type count only where they are visible, and a function
+  that needs arguments no longer competes with a literal of its name. Valid
+  designs stopped with "ambiguous call" or "no matching subprogram" (IEEE 1076
+  §4.5.1, §5.2, §9.3.6, §12.3–§12.5; xezim-core).
 * An assertion written before the `default disable iff` of its own block, in
   a module whose default guards a different signal, follows its block's guard
   alone (§16.15). It kept the last result while the signal of the module's

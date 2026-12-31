@@ -726,3 +726,10 @@ fn nested_record_drivers() {
 fn nested_record_activity() {
     check("nested_record_activity");
 }
+
+/// The visibility rules (§12.3, §12.4) give the subprogram, the enumeration
+/// literal or the predefined operator that a name denotes (§12.5).
+#[test]
+fn name_visibility() {
+    check("name_visibility");
+}

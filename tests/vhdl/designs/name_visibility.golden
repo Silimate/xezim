@@ -1,0 +1,10 @@
+name_visibility.vhd:49:5:@1ns:(report note): homograph 34 other profile 2
+name_visibility.vhd:50:5:@1ns:(report note): inner homograph 7
+name_visibility.vhd:52:26:@1ns:(report note): literal ra_or_zero
+name_visibility.vhd:55:5:@1ns:(report note): function 5 4
+name_visibility.vhd:57:5:@1ns:(report note): literal ra
+name_visibility.vhd:60:5:@1ns:(report note): conversion 6
+name_visibility.vhd:62:22:@1ns:(report note): case expression
+name_visibility.vhd:70:5:@2ns:(report note): outer homograph 4
+name_visibility.vhd:89:5:@3ns:(report note): elements 0110 1001
+name_visibility.vhd:92:5:@3ns:(report note): closely related 102

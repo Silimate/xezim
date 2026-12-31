@@ -10,6 +10,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A macro of the command line (`+define+`, `-D`) keeps its value over a
+  `` `define `` in the source, in library files too. One with another text is
+  reported once, with its file, line and both texts. `` `undef `` removes the
+  macro, and a `` `define `` after it counts. The standard rules only on macros
+  the source defines, and simulators differ (§22.5; xezim-core). A macro given
+  without a value stays empty: with `+define+FOO` and `` `define FOO 1 `` in
+  the source, `` if (`FOO) `` worked before and is now a syntax error, after
+  that warning. Write `+define+FOO=1`; `` `ifdef FOO `` is not affected
 * `$bits` and the array queries (`$size`, `$left` and so on) of a member of an
   interface port are known at elaboration, and each instance has those of the
   interface connected to it (§20.6.2, §20.7, §25.3). They read 0 there without

@@ -216,6 +216,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   and an unsigned value with the same digits, shared one entry: with
   `$bits(P)` in the range, the specialization stored to first set the width
   of the other, and stores to its objects were cut off or padded.
+* `$bits(logic)`, `$bits(bit)`, `$bits(reg)` and `$bits` of a real type are the
+  size of the type in every constant (§20.6.2). They were 0 in a `localparam`,
+  an instance's parameter, a generate condition, a package constant and a
+  constant function, so a register with `WIDTH = $bits(logic)` never took its
+  input. (Silimate/xezim-core#89)
 
 **Usability**
 

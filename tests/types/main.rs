@@ -609,5 +609,6 @@ mod packed_field_select_range;
 mod member_chain_width;
 mod frame_names_hide_signals;
 mod bits_of_member_constant_689;
+mod bits_of_builtin_type_constant;
 mod const_fn_struct_array_690;
 mod package_function_names;

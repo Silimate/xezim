@@ -76,8 +76,8 @@ module bridge (bus_if b);
 endmodule
 module mid (bus_if m); bridge u (.b(m)); endmodule
 module both (pair_if p);
-  if ($bits(p.lo.data) + 4 == $bits(p.hi.data)) begin : g initial #1 $display("CHECK %m bad"); end
-  else begin : g initial #1 $display("CHECK %m %0d", $bits(p.hi.data)); end
+  if ($bits(p.lo.data) + 6 == $bits(p.hi.data)) begin : g initial #1 $display("CHECK %m %0d", $bits(p.hi.data)); end
+  else begin : g initial #1 $display("CHECK %m bad"); end
 endmodule
 module top;
   bus_if #(12) one (); bus_if #(20) two [1:0] (); pair_if #(6) pair ();

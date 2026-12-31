@@ -12,7 +12,7 @@
 //! * the history of a sampled-value function that one of them reads
 //!   (`sva_watch_changed`, §16.9.3), by a sample that is not equal to all
 //!   those it holds. A tick at which such a function has taken no sample is
-//!   evaluated (`sva_sample_missing`);
+//!   evaluated, and its result is not kept (`sva_sample_missing`);
 //! * the gate of a `$past` that another use of the same property shares
 //!   (`set_past_gate`): evaluating the assertion gives it its own gate back;
 //! * its guard: a tick at which the `disable iff` condition holds is
@@ -225,8 +225,10 @@ impl Simulator {
     /// Whether a function that site `i` reads has taken no sample in this
     /// slot, though it has the clock that ticks now: the clock moved after
     /// the last edge pass of the slot, which takes the samples (a gated clock
-    /// that only the assertion waits for). The history does not show the
-    /// operand's value then, so the last result may not stand.
+    /// that only the assertion waits for). The function goes by its operand's
+    /// Preponed value then, which the history does not show: the last result
+    /// may not stand, and this tick's may not at the next one, as the operand
+    /// can be back at its old value by the next sample.
     fn sva_sample_missing(&self, i: usize) -> bool {
         let SiteReads::Listed { by_sample, .. } = &self.sva_sites[i].repeat.reads else {
             return false;
@@ -295,6 +297,8 @@ impl Simulator {
             || (site.disable.is_some() && !site.quiet_disable)
             || mode() == Mode::Off
             || !self.sva_list_reads(i)
+            // After the reads are listed, which this looks at.
+            || self.sva_sample_missing(i)
             || !self.sva_histories_rest(i)
         {
             return;

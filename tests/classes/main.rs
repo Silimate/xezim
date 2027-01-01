@@ -934,6 +934,7 @@ mod implicit_return_null;
 
 mod class_type_param_return_null;
 mod property_named_like_class_receiver;
+mod method_named_like_class;
 
 mod rand_sub_object_dist_weight_scope;
 

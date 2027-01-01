@@ -397,7 +397,9 @@ thread_local! {}
 // a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
 // a275: a function lowered from VHDL compiles unless it works on an array sized at run time.
 // a27c: a26c, a270 and a275 together.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a27c;
+// a27d: a constant part-select store to a local compiles at any width (§11.5.1).
+// a27f: a27c and a27d together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a27f;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -1002,7 +1004,9 @@ macro_rules! write_sig {
 // §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
 // XZCMBs42: a function lowered from VHDL compiles unless it works on an array sized at run time.
 // s49: s39, s3d and s42 together.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs49";
+// §11.5.1: a constant part-select store to a local compiles at any width (s4a).
+// s4c: s49 and s4a together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs4c";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

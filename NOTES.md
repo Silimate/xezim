@@ -628,6 +628,12 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A store to a constant part-select of a local or a function's result
+  (`out[92:1] = in[91:0];`) is compiled at any width (§11.5.1). One of more
+  than 64 bits left the whole statement that calls the function to the
+  interpreter, where x and z bits of a recursive call's operands could spread
+  to known bits. A field that wide whose start is known only at run time is
+  interpreted as before.
 * A VHDL process, function or procedure on scalars and vectors of static
   length is compiled like a SystemVerilog function; all of them ran in the
   interpreter. One that works on a record, on another array or on one sized

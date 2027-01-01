@@ -12,12 +12,17 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn check(name: &str) {
+    check_with(name, &[]);
+}
+
+fn check_with(name: &str, args: &[&str]) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vhdl/mixed");
     let sv = dir.join(format!("{}.sv", name));
     let vhd = dir.join(format!("{}.vhd", name));
     let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .arg("--ena-vhd")
         .arg("--no-cache")
+        .args(args)
         .arg(&sv)
         .arg(&vhd)
         .output()
@@ -151,4 +156,49 @@ fn mixed_wide_logic() {
 #[test]
 fn mixed_packed_record_array() {
     check("mixed_packed_record_array");
+}
+
+/// IEEE 1076-2008 §15.4.2, §15.4.3: a VHDL port or generic is found whatever
+/// the case SystemVerilog names it in, an extended identifier only as it is
+/// written. `.Bus_Live(a)` was not a port of an entity that declares
+/// `Bus_Live`, while `.Bus_Live(a & b)` was.
+#[test]
+fn mixed_name_case() {
+    check("mixed_name_case");
+}
+
+/// IEEE 1800-2023 §23.6, §23.8, IEEE 1076-2008 §15.4.2: a hierarchical name
+/// into a VHDL instance is found whatever its case. `u_hub.Bus_Enable` did
+/// not resolve, and read x with `--no-strict`.
+#[test]
+fn mixed_hierarchical_name_case() {
+    check("mixed_hierarchical_name_case");
+}
+
+/// IEEE 1800-2023 §23.8, §23.9: a name of a block, a nested module's instance
+/// or a structure keeps its case also where a VHDL instance around it has the
+/// same name. §23.6: `$root` leads to the top, also when an unused module
+/// instantiates it.
+#[test]
+fn mixed_name_scopes() {
+    check_with("mixed_name_scopes", &["-s", "mixed_name_scopes"]);
+}
+
+/// IEEE 1800-2023 §23.3.2.2: `.Data_Out` connects the port `data_out` to a net
+/// `Data_Out`, which has to exist, as for `.data_out`.
+#[test]
+fn an_implicit_connection_needs_its_net() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vhdl/errors");
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .args(["--ena-vhd", "--no-cache", "-s", "top"])
+        .args(["implicit_port_net.sv", "implicit_port_net.vhd"])
+        .current_dir(&dir)
+        .output()
+        .expect("run xezim");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains("implicit port connection '.Data_Out' has no matching signal"),
+        "{text}"
+    );
+    assert_ne!(out.status.code(), Some(0));
 }

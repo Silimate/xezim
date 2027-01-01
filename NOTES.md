@@ -10,6 +10,27 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A process goes on until it waits or ends. A loop whose body may wait but
+  did not for some hundred turns (32 in a `forever`) went to the back of the
+  event queue, so every process queued for that time ran in the middle of it.
+  A `fork...join_none` child then started before its parent blocked (§9.3.2),
+  a testbench that empties a queue on the edge on which another process moves
+  an item found the item again afterwards, and a `final` block lost the rest
+  of the loop and what follows it (§9.2.3). A loop that polls a flag without
+  waiting (`while (!flag) poll();`) now keeps the others from running until
+  the stall check trips, and for good if it also changes something each turn
+  (`while (!flag) begin n++; poll(); end`): the check finds progress then.
+  §4.7 lets a simulator run a process until it waits.
+* A named connection of a SystemVerilog instance finds the port or generic of a
+  VHDL entity whatever its case (IEEE 1076-2008 §15.4.2), also when a plain
+  name is connected to it: `.Bus_Live(a)` was not a port of an entity that
+  declares `Bus_Live`, while `.Bus_Live(a & b)` was. `.Bus_Live` alone connects
+  the net of that name, which has to exist (IEEE 1800-2023 §23.3.2.2). An
+  extended identifier is found only as it is written (§15.4.3).
+* A hierarchical name into a VHDL instance (`u_hub.Bus_Enable`) finds the
+  signal, constant, port or SystemVerilog instance whatever its case (§23.6;
+  IEEE 1076-2008 §15.4.2). It did not resolve unless it was written in lower
+  case, and read x with `--no-strict`.
 * An assertion that names a package constant or an enumeration label which
   another package in use declares too takes the one its module imports, or the
   one `pkg::NAME` names. Concurrent assertions could take the other package's,

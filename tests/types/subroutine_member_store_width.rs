@@ -137,10 +137,11 @@ module top;
     s.b = (s.h = 8'h80) >> 2; $display("%h %h", s.b, s.h);
     s.b = (s.b = 8'h80) >> 2; $display("%h", s.b);
   endfunction
+  task in_a_loop; j = (s.b = 32'hffff_ffff); l = (s.u = 32'hffff_ffff); endtask
   always @(posedge tick) begin values(); contexts(); end
   initial begin
     #1 tick = 1;
-    #1;
+    #1 repeat (2) in_a_loop(); $display("%0d %0d", j, l);
   end
 endmodule
 "#,
@@ -166,6 +167,7 @@ endmodule
             "9876543210 0000009876543210",
             "20 0080",
             "20",
+            "-1 255",
         ],
     );
 }

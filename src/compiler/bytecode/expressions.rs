@@ -702,6 +702,11 @@ impl<'a> BytecodeCompiler<'a> {
                                                 .is_some_and(|k| k == bare)
                                         })))
                         {
+                            if let Some(value) = self.root_helper_param(hier) {
+                                let dest = self.alloc_reg();
+                                self.emit(Insn::LoadConst(dest, Box::new(value)));
+                                return Some(dest);
+                            }
                             self.bail("free_fn_pkg_variable");
                             return None;
                         }

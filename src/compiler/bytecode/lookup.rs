@@ -396,6 +396,36 @@ impl<'a> BytecodeCompiler<'a> {
         owner && self.signal_name_to_id.get(name).is_some()
     }
 
+    /// §6.20, §23.9: the value of the top module's parameter or localparam that
+    /// `hier` names in the body of one of its own functions, or of another one
+    /// that is inlined there. An instance's parameter needs no such lookup: its
+    /// full name has a placeholder signal (`module_helper_owns`).
+    pub(super) fn root_helper_param(&self, hier: &HierarchicalIdentifier) -> Option<Value> {
+        use crate::ast::types::DataType;
+        let module = self.root_helper_module?;
+        let [seg] = hier.path.as_slice() else {
+            return None;
+        };
+        let name = seg.name.name.as_str();
+        if hier.root.is_some()
+            || !seg.selects.is_empty()
+            || self.inline_pkg_stack.iter().any(Option::is_some)
+            || self.inlining_stack.iter().any(|f| f.contains(['.', ':']))
+            || self.names_closer_variable(hier)
+            || module.deferred_param_exprs.iter().any(|(n, _)| n == name)
+        {
+            return None;
+        }
+        // §6.20.2: one declared as an integer or one vector, whose value has
+        // the declared width and sign.
+        match module.param_decl_types.get(name)? {
+            DataType::IntegerAtom { .. } => {}
+            DataType::IntegerVector { dimensions, .. } if dimensions.len() <= 1 => {}
+            _ => return None,
+        }
+        module.parameters.get(name).cloned()
+    }
+
     /// §23.8: the function-table key of a hierarchical call `u.f(...)` (or
     /// `u.v.f(...)`) made directly in the body of a module-scope helper: a
     /// subroutine of an instance below the helper's. Resolved in the order

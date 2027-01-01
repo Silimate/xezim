@@ -436,6 +436,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A function of the top module that reads an integer or vector parameter of
+  the module is compiled (§6.20, §23.9). Every call of it ran in the
+  interpreter, also from a compiled block; only in an instance below the top
+  did such a function compile. A parameter of a string, real or other type
+  still leaves the function to the interpreter.
 * A VHDL process, function or procedure on scalars and vectors of static
   length is compiled like a SystemVerilog function; all of them ran in the
   interpreter. One that works on a record, on another array or on one sized

@@ -17,5 +17,5 @@ error), so `regen.sh` reports it as failed and leaves the golden alone.
 `array_between_calls.golden`, `plain_functions.golden`,
 `two_failed_checks.golden` and `wide_record_fields.golden` are xezim's output,
 checked by hand against the LRM and not yet with GHDL.
-`array_in_procedure.golden` was calculated outside the simulator and not
-checked with GHDL either.
+`array_in_procedure.golden` and `wide_slices.golden` were calculated outside
+the simulator and not checked with GHDL either.

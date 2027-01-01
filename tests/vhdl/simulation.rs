@@ -781,6 +781,27 @@ fn plain_functions() {
     assert!(!has("runs-compiled", "_total"), "`total` compiled:\n{log}");
 }
 
+/// §8.5, §9.5: functions that assign slices of more than 64 bits to static
+/// vectors compile, and each slice has the value of the same assignment
+/// written element by element.
+#[test]
+fn wide_slices() {
+    for mode in ["XEZIM_COMPILE_METHODS", "XEZIM_TWO_STATE"] {
+        check_with("wide_slices", &[(mode, "0")]);
+    }
+    check("wide_slices");
+    let sites = [("XEZIM_METHOD_TIER", "0"), ("XEZIM_FALLBACK_SITES", "1")];
+    let log = check_with("wide_slices", &sites);
+    for function in ["_slices", "_upward_slice"] {
+        let compiled = log.lines().any(|l| {
+            l.contains("runs-compiled")
+                && l.split_whitespace()
+                    .any(|w| w.starts_with("scope=") && w.ends_with(function))
+        });
+        assert!(compiled, "`{function}` did not compile:\n{log}");
+    }
+}
+
 /// §4.2.1, §9.3.5: a process hands the unconstrained array one function
 /// returns to the next one, on its first call (`.env`). The process has no
 /// such array of its own; compiled, it passed an empty one on and the run

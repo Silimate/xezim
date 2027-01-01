@@ -10,6 +10,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A `foreach` over several dimensions that waits (`foreach (m[i, j]) #1;`) no
+  longer commits the non-blocking updates of that time before the edges of it
+  are seen: after `clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read
+  the new `d` (§4.5). A task that C calls and whose `wait fork` or `wait` is
+  over at once no longer commits them either (§9.6.1, §9.7.4, §35.8).
 * A process goes on until it waits or ends. A loop whose body may wait but
   did not for some hundred turns (32 in a `forever`) went to the back of the
   event queue, so every process queued for that time ran in the middle of it.

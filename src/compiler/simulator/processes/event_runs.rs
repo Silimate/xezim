@@ -65,12 +65,19 @@ impl Simulator {
         &mut self,
         mut done: impl FnMut(&mut Self) -> bool,
     ) {
-        self.requeue_slot_batches();
         let saved_hint = self.name_resolve_hint.borrow().clone();
-        if !self.in_edge_block {
-            self.apply_nba();
-        }
         self.settle_combinatorial();
+        // §9.6.1, §9.7.4: a wait that is over already does not block, so the
+        // rest of this time slot is still the caller's.
+        if self.finished || done(self) {
+            *self.name_resolve_hint.borrow_mut() = saved_hint;
+            return;
+        }
+        self.requeue_slot_batches();
+        if !self.in_edge_block && self.time == 0 {
+            self.apply_nba();
+            self.settle_combinatorial();
+        }
         self.check_edges();
         let _ = self.drain_edge_cascade(self.cascade_limit);
         self.snapshot_edge_signals();
@@ -372,11 +379,18 @@ impl Simulator {
             // §4.4.2.2, §4.9.1: the updates explicit zero delays hold, which
             // run last in the Active region, before `#0` continuations.
             self.drain_late_updates();
+            // §9.7.4: a `wait` these processes made true resumes before the
+            // `#0` continuations, as in `run_one_tick`.
+            if self.time > 0 {
+                self.drain_condition_waiters(true, false);
+            }
             if self.promote_inactive_to_active() && self.event_queue.next_time() == Some(self.time)
             {
                 if self.dirty_any {
                     self.settle_combinatorial();
                 }
+                // Before the `#0` continuations, as in `run_one_tick`.
+                self.check_edges();
                 continue;
             }
             // §38.36.2 cbNBASynch: the Pre-NBA region.
@@ -392,6 +406,25 @@ impl Simulator {
             || !self.pending_nba_instance_triggers.is_empty()
             || self.delayed_nba_due()
             {
+                // §4.5: the edges of the Active region, and the waits (§9.7.4)
+                // and `#0` continuations they free, come before the NBA
+                // region. Time 0 keeps its order, as in `run_one_tick`.
+                if self.time > 0 && (ran_process || fired_clock) {
+                    if self.dirty_any {
+                        self.settle_combinatorial();
+                    }
+                    self.check_edges();
+                    if self.promote_true_ungated_waiters() {
+                        let prev = self.in_edge_cont;
+                        self.in_edge_cont = true;
+                        self.drain_condition_waiters(true, false);
+                        self.in_edge_cont = prev;
+                    }
+                    self.drain_pre_nba_regions();
+                    if self.event_queue.next_time() == Some(self.time) {
+                        continue;
+                    }
+                }
                 self.apply_nba();
             }
             if self.dirty_any {

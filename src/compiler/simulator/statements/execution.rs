@@ -1186,11 +1186,10 @@ impl Simulator {
                         // signal written by a sibling block on that edge —
                         // `d <= dut.if.sig;` recorded the new value, so a
                         // one-cycle pipeline check saw no delay at all.
-                        // Outside an edge block (a plain initial/task `#d`)
-                        // keep flushing: the active region there is just this
-                        // process, and `run_events_until` below re-flushes at
-                        // the proper point either way.
-                        if !self.in_edge_block {
+                        // The edges this process made come first too: the
+                        // cascade below commits the NBAs after them. Time 0
+                        // rescans every edge, so it keeps flushing here.
+                        if !self.in_edge_block && self.time == 0 {
                             self.apply_nba();
                         }
                         self.settle_combinatorial();

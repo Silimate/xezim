@@ -1,0 +1,5 @@
+This golden is worked out by hand, not recorded from another simulator: a
+hierarchical name (IEEE 1800-2023 §23.6, §23.8) into a VHDL instance names the
+port, signal or instance that VHDL's rules find, where case does not
+distinguish basic identifiers (IEEE 1076-2008 §15.4.2) and does distinguish
+extended ones (§15.4.3).

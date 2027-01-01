@@ -14,6 +14,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `@` in the order they began to wait, `lifo` the last one first. With `lifo`
   two processes in a `forever @(posedge clk)` change places on every edge. §4.7
   allows any order, but testbenches rely on a steady one. The default is `fifo`.
+* A cbNBASynch callback runs after the edges of its time are seen and before
+  the non-blocking updates, also when one of several processes of that time
+  waits in a `foreach` over several dimensions or in a task that C calls. It ran
+  after the updates, or at the time of the next event (§4.4.2.4, §38.36.2).
 * While a process waits in a `foreach` over several dimensions, the edge of a
   net with a delay (`assign #5 ck = a;`) is seen before the non-blocking
   updates of that time, and so is an edge made by a process that such a net

@@ -4095,8 +4095,14 @@ impl<'a> BytecodeCompiler<'a> {
                     // §11.4.1: a member with its own width is read back as an
                     // operand of the enclosing expression, which extends it by
                     // its declared sign or by zeros (§11.8.2).
-                    if self.assigned_member(expr).is_some() {
-                        return self.compile_expr(lvalue, ctx_width);
+                    if let Some(id) = self.assigned_member(expr) {
+                        let member = self.alloc_reg();
+                        self.emit(if self.signal_signed[id] {
+                            Insn::LoadSignalSigned(member, as_sig_id(id))
+                        } else {
+                            Insn::LoadSignal(member, as_sig_id(id))
+                        });
+                        return Some(member);
                     }
                     let out = if matches!(
                         &lvalue.kind,

@@ -27,6 +27,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   are seen: after `clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read
   the new `d` (§4.5). A task that C calls and whose `wait fork` or `wait` is
   over at once no longer commits them either (§9.6.1, §9.7.4, §35.8).
+* A subroutine that copies a value to a member of an unpacked struct variable
+  (`s.m = v`) or to a signal of an instance or interface (`bus.data = v`)
+  stores the whole value (§7.2, §11.6.1, §23.6). Compiled code sized the
+  right-hand side at 32 bits: it cut a wider value to its low 32 bits and a
+  string to its last four characters, and rounded a real to an integer. A
+  right-hand side with an operator, such as `s.m = a + b` or `s.m = f(a + b)`,
+  still computes at 32 bits. It affected functions and tasks called from
+  `always` blocks, and functions, class methods and package functions called
+  from `initial` blocks after their first 32 calls.
 * A process goes on until it waits or ends. A loop whose body may wait but
   did not for some hundred turns (32 in a `forever`) went to the back of the
   event queue, so every process queued for that time ran in the middle of it.
@@ -118,6 +127,25 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as
   the audit of compiled assertion code makes, saw two different values.
+* `$past`, `$rose`, `$fell`, `$stable` and `$changed` without a clock argument
+  in an `always` block take the block's own clock before a default clocking:
+  the one edge whose signal the body names nowhere else, in a body without a
+  further wait (§16.9.3, §16.14.6). `@(negedge rst_n or posedge clk)` samples at
+  `clk`; it sampled at `rst_n`. Everywhere else, and in a concurrent assertion or
+  a sequence without a clock, the default clocking is the one of the call's own
+  module, interface or program instance (§14.12), with its own edge. One default
+  clocking served the whole design, also modules without any, so two instances
+  on different clocks shared one of them. A design's only clocking block no
+  longer counts as the default for these calls and assertions when nothing
+  names it so. `##N` still has one default clocking for the design.
+* These calls in a function, an initial block or an `always_comb` keep a
+  history for each instance (§16.9.3). The second instance of a module
+  read the operand and the clock of the first one. So does such a call inside
+  the operand of another (`$past($rose(req))`), in an `always` block too.
+* `$past`, `$rose`, `$fell`, `$stable` and `$changed` have the block's clock
+  also in an immediate assertion's condition, a case item, the condition of a
+  `for`, `while` or `do`, the count of a `repeat` and the initial value of a
+  block's variable (§16.14.6). They gave the value of now there.
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the
@@ -415,6 +443,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A VHDL process, function or procedure on scalars and vectors of static
+  length is compiled like a SystemVerilog function; all of them ran in the
+  interpreter. One that works on a record, on another array or on one sized
+  at run time, or calls one that does, still does (docs/vhdl-guide.md,
+  "Limits").
 * The receiver of a member access (`peer.v`, `q[i].v`) is looked for among
   the typedefs and static arrays of every class only when some class declares
   one of that name (§8.23). Each class of a design asked every other class

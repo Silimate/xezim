@@ -9664,12 +9664,17 @@ fn check_member_access_roots(items: &[ModuleItem], errs: &mut Vec<String>) {
             _ => {}
         }
     }
-    // Subroutine scopes: the names reachable inside each one.
+    // Subroutine scopes: the names reachable inside each one. An out-of-block
+    // method (`task c::m();`, §8.24) is in its class's scope, not in this one.
     let mut subs: HashMap<&str, HashSet<String>> = HashMap::new();
     for it in items {
         let (name, ports, body) = match it {
-            ModuleItem::FunctionDeclaration(f) => (&f.name.name.name, &f.ports, &f.items),
-            ModuleItem::TaskDeclaration(t) => (&t.name.name.name, &t.ports, &t.items),
+            ModuleItem::FunctionDeclaration(f) if f.name.scopes.is_empty() => {
+                (&f.name.name.name, &f.ports, &f.items)
+            }
+            ModuleItem::TaskDeclaration(t) if t.name.scopes.is_empty() => {
+                (&t.name.name.name, &t.ports, &t.items)
+            }
             _ => continue,
         };
         let mut names: HashSet<String> = ports.iter().map(|p| p.name.name.clone()).collect();

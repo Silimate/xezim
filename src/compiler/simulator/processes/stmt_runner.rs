@@ -689,11 +689,13 @@ impl Simulator {
                                     // frame-local walk above cannot read;
                                     // the call ran synchronously and a
                                     // blocking body's event control was
-                                    // dropped.
-                                    None if self
-                                        .class_member_names()
-                                        .tasks
-                                        .contains(last.name.name.as_str()) =>
+                                    // dropped. Before `::` stands a class,
+                                    // not an object (§8.23).
+                                    None if !last.scoped
+                                        && self
+                                            .class_member_names()
+                                            .tasks
+                                            .contains(last.name.name.as_str()) =>
                                     {
                                         let handle = self.eval_live_object_receiver(&recv);
                                         call_recv = handle.map(|hh| (hh, last.name.name.clone()));
@@ -707,6 +709,7 @@ impl Simulator {
                         ExprKind::MemberAccess(bx_member_access1) => {let (recv, member) = (&bx_member_access1.expr, &bx_member_access1.member);
                             match self.eval_handle_expr(recv) {
                                 None if !matches!(&recv.kind, ExprKind::Call(_))
+                                    && !bx_member_access1.scoped
                                     && self
                                         .class_member_names()
                                         .tasks

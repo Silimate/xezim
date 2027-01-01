@@ -10,6 +10,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A call inside a class to a method that is named like a class (`mon();` in
+  class `mon`, inherited from it, or in another class) runs the method (§23.9).
+  It built a new object of that class and dropped it, without a message. The
+  same held for a function or task that shares its name with a class of a
+  package, and for a method named like a covergroup or an interface class. A
+  static call `c::m()` from a task that waits no longer also calls a function
+  or method named `c` (§8.23), and `c::m()` is accepted beside an out-of-block
+  `task c::c();` (§8.24)
 * A macro of the command line (`+define+`, `-D`) keeps its value over a
   `` `define `` in the source, in library files too. One with another text is
   reported once, with its file, line and both texts. `` `undef `` removes the

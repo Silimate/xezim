@@ -19,6 +19,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   still computes at 32 bits. It affected functions and tasks called from
   `always` blocks, and functions, class methods and package functions called
   from `initial` blocks after their first 32 calls.
+* A process goes on until it waits or ends. A loop whose body may wait but
+  did not for some hundred turns (32 in a `forever`) went to the back of the
+  event queue, so every process queued for that time ran in the middle of it.
+  A `fork...join_none` child then started before its parent blocked (§9.3.2),
+  a testbench that empties a queue on the edge on which another process moves
+  an item found the item again afterwards, and a `final` block lost the rest
+  of the loop and what follows it (§9.2.3). A loop that polls a flag without
+  waiting (`while (!flag) poll();`) now keeps the others from running until
+  the stall check trips, and for good if it also changes something each turn
+  (`while (!flag) begin n++; poll(); end`): the check finds progress then.
+  §4.7 lets a simulator run a process until it waits.
 * A named connection of a SystemVerilog instance finds the port or generic of a
   VHDL entity whatever its case (IEEE 1076-2008 §15.4.2), also when a plain
   name is connected to it: `.Bus_Live(a)` was not a port of an entity that

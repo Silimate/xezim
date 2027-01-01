@@ -1,7 +1,7 @@
 //! §16.9.3, §16.7, §23.8: a compiled operand or `$past` gate of a
 //! sampled-value function reads the variable that its names mean in the
-//! assertion's scope, as a compiled boolean does (`sva_leaf_names`, issue
-//! #700): `$past(cb.d)` of a clocking block's input (§14.4), a gate or an
+//! assertion's scope, as a compiled boolean does (`sva_leaf_names`):
+//! `$past(cb.d)` of a clocking block's input (§14.4), a gate or an
 //! operand behind a virtual interface (§25.9), an enum method without
 //! parentheses (§6.19.5) and a class's static property (§8.9) stay with the
 //! interpreter. The module has a variable with the last part's name, which

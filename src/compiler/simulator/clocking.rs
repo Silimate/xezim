@@ -257,6 +257,7 @@ impl Simulator {
             Some(s) => s,
         };
         if s.elements.is_some()
+            || s.struct_pattern.is_some()
             || s.static_key.is_some()
             || s.static_slice.is_some()
             || s.this_handle.is_some()
@@ -988,6 +989,22 @@ impl Simulator {
         }
     }
 
+    pub(super) fn clock_signal_path<'s>(&self, path: &'s str) -> &'s str {
+        if self.signal_name_to_id.contains_key(path) {
+            return path;
+        }
+        let root = self.module.name.as_str();
+        for (pos, _) in path.match_indices(root) {
+            if (pos == 0 || path.as_bytes()[pos - 1] == b'.')
+                && let Some(rest) = path[pos + root.len()..].strip_prefix('.')
+                && self.signal_name_to_id.contains_key(rest)
+            {
+                return rest;
+            }
+        }
+        path
+    }
+
     /// How many clocking blocks sample before one clocked by `clk` can tick.
     fn clocking_clock_depth(&self, clk: &str) -> usize {
         let mut clk = clk;
@@ -1059,7 +1076,9 @@ impl Simulator {
                         .clocking_blocks
                         .get(block)
                         .and_then(|cd| cd.skew_clock.as_ref())
-                        .and_then(|clock| self.signal_name_to_id.get(clock.name.as_str()))
+                        .and_then(|clock| {
+                            self.signal_name_to_id.get(self.clock_signal_path(&clock.name))
+                        })
                         .map(|&sid| (sid, Self::clocking_level(&self.signal_table[sid])));
                     ClockingTick {
                         skew,
@@ -2842,6 +2861,20 @@ impl Simulator {
             out.push_str(sc.trim_start_matches(M_SUBR_MARK));
         }
         out
+    }
+
+    /// §33.7 `%l`: the `library.cell` binding of the module instance
+    /// containing the display. Every definition binds from `work` (the
+    /// one library configurations resolve in), and the cell is the
+    /// definition the containing instance instantiates — not the
+    /// instance's hierarchical name, which is what `%m` prints.
+    pub(super) fn l_path(&self) -> String {
+        let scope = self.active_instance_scope();
+        let cell = self
+            .instance_by_path(&scope)
+            .map(|i| i.def_name.to_string())
+            .unwrap_or_else(|| self.current_module_def().to_string());
+        format!("work.{cell}")
     }
 
     /// §20.12: the STATIC scope of the running statement — `m_path` with the

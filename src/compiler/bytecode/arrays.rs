@@ -29,6 +29,7 @@ impl<'a> BytecodeCompiler<'a> {
             let elem_w = self.arrays.get(&name).map_or(0, |&(_, _, w)| w);
             let elem_signed = self.array_elem_signed(&name, first_id);
             let elem_two_state = self.array_elem_two_state(&name, first_id);
+            let elem_null_default = self.array_elem_null_default(&name);
             return Some(Box::new(ArrayOperand::Dense {
                 name,
                 first_id,
@@ -37,6 +38,7 @@ impl<'a> BytecodeCompiler<'a> {
                 elem_w,
                 elem_signed,
                 elem_two_state,
+                elem_null_default,
             }));
         }
         let lo = self.arrays.get(&name).map_or(0, |&(lo, _, _)| lo);
@@ -124,7 +126,7 @@ impl<'a> BytecodeCompiler<'a> {
         if dims.len() != 1 {
             return false;
         }
-        let (lo, hi): (i64, i64) = match &dims[0] {
+        let (lo, hi, descending): (i64, i64, bool) = match &dims[0] {
             UD::Range { left, right, .. } => {
                 let (Some(l), Some(r)) = (
                     self.eval_const_self(left).map(i64::from),
@@ -132,7 +134,7 @@ impl<'a> BytecodeCompiler<'a> {
                 ) else {
                     return false;
                 };
-                (l.min(r), l.max(r))
+                (l.min(r), l.max(r), l > r)
             }
             UD::Expression { expr: e, .. } => {
                 let Some(n) = self.eval_const_self(e).map(i64::from) else {
@@ -141,7 +143,7 @@ impl<'a> BytecodeCompiler<'a> {
                 if n <= 0 {
                     return false;
                 }
-                (0, n - 1)
+                (0, n - 1, false)
             }
             _ => return false,
         };
@@ -211,6 +213,7 @@ impl<'a> BytecodeCompiler<'a> {
                     Some(LocalKind::Int { signed, .. }) => Some(signed),
                     _ => elem_sign,
                 },
+                descending,
             },
         );
         true
@@ -710,7 +713,7 @@ impl<'a> BytecodeCompiler<'a> {
             .get(raw.as_str())
             .map(|s| (raw.clone(), *s))
             .or_else(|| {
-                self.scope_hint.as_ref().and_then(|sc| {
+                self.scope_of(hier).and_then(|sc| {
                     let q = cat_dot(sc, &raw);
                     arrays_2d.get(q.as_str()).map(|s| (q, *s))
                 })
@@ -878,6 +881,7 @@ impl<'a> BytecodeCompiler<'a> {
         ));
         self.insns[br] = Insn::BranchIfFalse(ok, oob);
         let elem_two_state = self.array_elem_two_state(&key, first_id);
+        let elem_null_default = self.array_elem_null_default(&key);
         Some((
             Box::new(ArrayOperand::Dense {
                 name: key,
@@ -887,6 +891,7 @@ impl<'a> BytecodeCompiler<'a> {
                 elem_w,
                 elem_signed,
                 elem_two_state,
+                elem_null_default,
             }),
             flat,
         ))
@@ -950,6 +955,44 @@ impl<'a> BytecodeCompiler<'a> {
         })
     }
 
+    /// §7.4.6, Table 7-1: whether the elements of the unpacked array
+    /// `name` read `null` at an invalid index — a class handle (also
+    /// through a typedef, and an interface class), a chandle or a virtual
+    /// interface — rather than the `'X` a 4-state integral element reads.
+    /// The dense element load's miss arm keys on this; without it
+    /// `ca[9] == null` for a module-scope `C ca[4]` was `x`, not true.
+    pub(super) fn array_elem_null_default(&self, name: &str) -> bool {
+        use crate::ast::types::{DataType, SimpleType};
+        let Some(types) = self.var_decl_types else {
+            return false;
+        };
+        let dt = types.get(name).or_else(|| {
+            let mut b = name;
+            while let Some(p) = b.rfind('[') {
+                b = &b[..p];
+                if let Some(dt) = types.get(b) {
+                    return Some(dt);
+                }
+            }
+            None
+        });
+        let Some(dt) = dt else {
+            return false;
+        };
+        let scope = name.rsplit_once('.').map(|(scope, _)| scope);
+        match self.resolved_decl_type(dt, scope) {
+            DataType::Simple {
+                kind: SimpleType::Chandle,
+                ..
+            } => true,
+            DataType::Interface { .. } => true,
+            DataType::TypeReference { name, .. } => self
+                .classes
+                .is_some_and(|classes| classes.contains_key(&name.qualified())),
+            _ => false,
+        }
+    }
+
     /// Resolve a fully-indexed 2D/ND unpacked-array element whose indices are
     /// compile-time constants. Elaboration materializes these cells as scalar
     /// signals named `base[i][j]...`, so generated flop arrays can use the
@@ -991,7 +1034,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
 
         if !raw.contains('.') {
-            if let Some(scope) = &self.scope_hint {
+            if let Some(scope) = self.scope_of(hier) {
                 if let Some(&id) = self
                     .signal_name_to_id
                     .get(format!("{}.{}", scope, indexed).as_str())
@@ -1003,7 +1046,7 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some(&id) = self.signal_name_to_id.get(indexed.as_str()) {
             return Some(id);
         }
-        if let Some(scope) = &self.scope_hint {
+        if let Some(scope) = self.scope_of(hier) {
             if let Some(&id) = self
                 .signal_name_to_id
                 .get(format!("{}.{}", scope, indexed).as_str())
@@ -1085,7 +1128,7 @@ impl<'a> BytecodeCompiler<'a> {
         if set.contains(raw.as_str()) {
             return true;
         }
-        if let Some(scope) = &self.scope_hint {
+        if let Some(scope) = self.scope_of(hier) {
             if set.contains(cat_dot(scope, &raw).as_str()) {
                 return true;
             }
@@ -1192,7 +1235,7 @@ impl<'a> BytecodeCompiler<'a> {
         let raw = Self::hier_raw_name(hier);
         let suffix: String = subs.iter().map(|i| format!("[{}]", i)).collect();
         let mut candidates = vec![format!("{}{}", raw, suffix)];
-        if let Some(scope) = &self.scope_hint {
+        if let Some(scope) = self.scope_of(hier) {
             candidates.push(format!("{}.{}{}", scope, raw, suffix));
         }
         if let Some(leaf) = hier.path.last() {
@@ -1236,7 +1279,7 @@ impl<'a> BytecodeCompiler<'a> {
         if self.arrays.contains_key(&raw) {
             return dense(&raw).then_some(raw);
         }
-        if let Some(scope) = &self.scope_hint {
+        if let Some(scope) = self.scope_of(hier) {
             let qualified = cat_dot(scope, &raw);
             if self.arrays.contains_key(&qualified) {
                 return dense(&qualified).then_some(qualified);

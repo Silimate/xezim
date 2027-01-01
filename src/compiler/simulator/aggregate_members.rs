@@ -694,12 +694,17 @@ impl Simulator {
         leaf: &super::elaborate::ElaboratedClass,
         b: String,
     ) -> String {
-        if !(b.contains('#') && b.contains("::")) || leaf.param_order.is_empty() {
+        let is_scoped = b.contains('#') && b.contains("::");
+        let is_vec = b.contains('[') && b.contains(']');
+        if !is_scoped && !is_vec {
+            return b;
+        }
+        if is_scoped && leaf.param_order.is_empty() {
             return b;
         }
         let mut out = b.clone();
         for (name, v) in self.instance_value_params(handle) {
-            if v.has_xz() || v.is_real || !leaf.param_order.contains(&name) {
+            if v.has_xz() || v.is_real || (is_scoped && !leaf.param_order.contains(&name)) {
                 continue;
             }
             let Some(n) = v.to_i64() else {
@@ -710,7 +715,11 @@ impl Simulator {
         if out == b {
             return b;
         }
-        self.fold_scoped_type_text(&out, &[]).unwrap_or(out)
+        if is_scoped {
+            self.fold_scoped_type_text(&out, &[]).unwrap_or(out)
+        } else {
+            self.fold_vector_frag_ranges(&out).unwrap_or(out)
+        }
     }
 
     /// The CONCRETE type name a property's declared type denotes on this
@@ -1046,6 +1055,12 @@ impl Simulator {
                 span,
             });
         }
+        // A flat width loses the stride and direction of each packed dimension.
+        if b.matches('[').count() > 1
+            && let Some(dt @ DataType::IntegerVector { .. }) = self.resolve_type_binding_dt(b)
+        {
+            return Some(dt);
+        }
         let w = self.concrete_type_width(b)?;
         let num = |v: u32| {
             Box::new(Expression::new(
@@ -1087,6 +1102,11 @@ impl Simulator {
     /// type is sized from the binding directly).
     pub(super) fn bound_typedef_dt(&self, b: &str) -> Option<DataType> {
         let b = b.trim();
+        // §6.20.3: a literal multidimensional packed argument supplies
+        // the same layout as a typedef naming that array.
+        if b.matches('[').count() > 1 {
+            return self.bound_type_dt(b);
+        }
         if !self.module.typedef_types.contains_key(b) || self.module.classes.contains_key(b) {
             return None;
         }
@@ -1332,10 +1352,38 @@ impl Simulator {
             ExprKind::MemberAccess(bx_member_access3) => {let (recv, member) = (&bx_member_access3.expr, &bx_member_access3.member);
                 // Ident/This receivers are re-evaluated (side-effect-free) to
                 // find the instance; a CALL receiver is resolved statically
-                // from its declared return type below.
+                // from its declared return type below. A Specialization
+                // receiver (a static class name like `std::weak_reference#(T)`
+                // used for a builtin static method call) is accepted only when
+                // it names a builtin container.
+                let spec_container = || -> Option<&'static str> {
+                    let ExprKind::Specialization(bx_spec) = &recv.kind else {
+                        return None;
+                    };
+                    let tn: String = match &bx_spec.base.kind {
+                        ExprKind::Ident(h) => h
+                            .path
+                            .iter()
+                            .map(|s| s.name.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::"),
+                        ExprKind::MemberAccess(bx_ma) => match &bx_ma.expr.kind {
+                            ExprKind::Ident(h) if h.path.len() == 1 => format!(
+                                "{}::{}",
+                                h.path[0].name.name, bx_ma.member.name
+                            ),
+                            _ => bx_ma.member.name.to_string(),
+                        },
+                        _ => String::new(),
+                    };
+                    self.builtin_container_kind(&tn)
+                };
                 if !matches!(
                     &recv.kind,
                     ExprKind::Ident(_) | ExprKind::This | ExprKind::Call(_)
+                ) && !matches!(
+                    &recv.kind,
+                    ExprKind::Specialization(_) if spec_container().is_some()
                 ) {
                     return None;
                 }
@@ -1394,6 +1442,81 @@ impl Simulator {
                     )
                 {
                     return Some(Self::scoped_type_ref("process::state"));
+                }
+                // §8.30.5: `weak_reference#(T)::get_id` (also through a
+                // typedef alias such as `base_ref::get_id`) is a BUILTIN
+                // returning `longint`. Report that declared return type so
+                // `$typename(...::get_id(...))` renders "longint" rather
+                // than the generic "logic" fallback. Detection mirrors the
+                // dispatch at `class_members.rs` (builtin container kind).
+                if method_name == "get_id"
+                    && let Some(dt) = self.receiver_decl_type(&recv, 0).map(|(d, _)| d)
+                {
+                    let tn = match &dt {
+                        DataType::TypeReference { name, .. } => {
+                            let mut tn = name.name.name.clone();
+                            for s in name.scopes.iter().rev() {
+                                tn = format!("{}::{tn}", s.name.name);
+                            }
+                            tn
+                        }
+                        _ => String::new(),
+                    };
+                    if self.builtin_container_kind(&tn) == Some("weak_reference") {
+                        return Some(DataType::IntegerAtom {
+                            kind: crate::ast::types::IntegerAtomType::LongInt,
+                            signing: Some(crate::ast::types::Signing::Signed),
+                            span: recv.span,
+                        });
+                    }
+                }
+                // §8.30.5: the receiver may be the class/tag name itself
+                // (`std::weak_reference#(T)::get_id(...)`), a typedef alias
+                // of it (`base_ref::get_id(...)`) or a `weak_reference`-typed
+                // variable — none of which `receiver_decl_type` resolves to
+                // the builtin consistently; `receiver_decl_type` is `None`
+                // for a bare typedef/type name with no runtime storage, so
+                // ALSO test the receiver name directly.
+                if method_name == "get_id" {
+                    let recv_tn: String = match &recv.kind {
+                        ExprKind::Ident(h) => h
+                            .path
+                            .iter()
+                            .map(|s| s.name.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::"),
+                        ExprKind::Specialization(bx_spec) => match &bx_spec.base.kind {
+                            ExprKind::Ident(h) => h
+                                .path
+                                .iter()
+                                .map(|s| s.name.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("::"),
+                            ExprKind::MemberAccess(bx_ma) => match &bx_ma.expr.kind {
+                                ExprKind::Ident(h) if h.path.len() == 1 => {
+                                    format!("{}::{}", h.path[0].name.name, bx_ma.member.name)
+                                }
+                                _ => bx_ma.member.name.to_string(),
+                            },
+                            _ => String::new(),
+                        },
+                        ExprKind::MemberAccess(bx_ma) => match &bx_ma.expr.kind {
+                            ExprKind::Ident(h) if h.path.len() == 1 => {
+                                format!("{}::{}", h.path[0].name.name, bx_ma.member.name)
+                            }
+                            _ => bx_ma.member.name.to_string(),
+                        },
+                        _ => String::new(),
+                    };
+                    // `builtin_container_kind` follows typedef chains, so a
+                    // typedef alias (`base_ref`) resolves here too.
+                    if self.builtin_container_kind(&recv_tn) == Some("weak_reference") {
+                        return Some(DataType::IntegerAtom {
+                            kind: crate::ast::types::IntegerAtomType::LongInt,
+                            signing: Some(crate::ast::types::Signing::Signed),
+                            span: recv.span,
+                        });
+                    }
                 }
                 if let ExprKind::Ident(h) = &recv.kind
                     && h.path.len() == 1
@@ -1575,6 +1698,77 @@ impl Simulator {
         }
         let staged = self.pending_ret_struct.clone()?;
         Some(format!("{}.{}", staged, sfx))
+    }
+
+    /// §13.4.1, §7.4.5: `f()[i][j]`, `f()[i].m` of a call that returns an
+    /// array or queue, as the same selects on the store its result was
+    /// handed over in. The call runs once. `None`, with nothing evaluated,
+    /// for any other expression.
+    pub(super) fn held_call_select(&mut self, e: &Expression) -> Option<Expression> {
+        enum Link<'e> {
+            Member(&'e str),
+            Index(&'e Expression),
+        }
+        let mut links = Vec::new();
+        let mut call = e;
+        let func = loop {
+            match &call.kind {
+                ExprKind::MemberAccess(m) => {
+                    links.push(Link::Member(&m.member.name));
+                    call = &m.expr;
+                }
+                ExprKind::Index { expr, index } => {
+                    links.push(Link::Index(index));
+                    call = expr;
+                }
+                ExprKind::Paren(inner) => call = inner,
+                ExprKind::Call(c) => break &c.func,
+                _ => return None,
+            }
+        };
+        links.reverse();
+        let dims = self.call_ret_coll_dims(func)?;
+        if matches!(dims.first()?, crate::ast::types::UnpackedDimension::Associative { .. }) {
+            return None;
+        }
+        // The elements of a fixed array come in one row, left to right.
+        let fixed = self.declared_fixed_dims(&dims).unwrap_or_default();
+        let plain = fixed.is_empty() || matches!(fixed[..], [(0, right)] if right >= 0);
+        let elems = fixed.len().max(1);
+        if (plain && links.len() == 1)
+            || links.len() < elems
+            || links[..elems].iter().any(|l| matches!(l, Link::Member(_)))
+        {
+            return None;
+        }
+        let store = self.ret_collection_operand(call)?.unwrap_or_default();
+        let mut held = Self::bare_ident_expr(store, e.span);
+        let mut row = Some(0);
+        for (link, &(left, right)) in links.iter().zip(&fixed) {
+            let Link::Index(index) = link else {
+                return None;
+            };
+            let value = self.eval_expr(index);
+            let at = value.to_i64().map(|i| if left <= right { i - left } else { left - i });
+            let size = left.abs_diff(right) as i64 + 1;
+            row = row.zip(at.filter(|at| (0..size).contains(at))).map(|(row, at)| row * size + at);
+        }
+        if !fixed.is_empty() {
+            held = Self::index_expr(&held, row.unwrap_or(-1));
+        }
+        for link in &links[fixed.len()..] {
+            held = match link {
+                Link::Member(name) => Self::append_member_expr(&held, name),
+                Link::Index(index) => Expression::new(
+                    ExprKind::Index {
+                        expr: Box::new(held),
+                        index: Box::new((*index).clone()),
+                    },
+                    e.span,
+                ),
+            };
+        }
+        Some(held)
     }
 
     /// Whether `e` reads a member or element of a call result that is an
@@ -1937,6 +2131,61 @@ impl Simulator {
         })
     }
 
+    /// §7.2: whether `e` is an unpacked-struct formal or local of the current
+    /// frame (`r`) or a member of one that is a struct itself (`r.x`), so
+    /// that it cannot be a class handle.
+    fn names_frame_struct(&self, e: &Expression) -> bool {
+        self.frame_struct_type(e).is_some()
+    }
+
+    fn frame_struct_type(&self, e: &Expression) -> Option<&crate::ast::types::StructUnionType> {
+        let dt = match &e.kind {
+            ExprKind::Paren(inner) => return self.frame_struct_type(inner),
+            ExprKind::MemberAccess(ma) => Self::struct_member_type(
+                self.frame_struct_type(&ma.expr)?,
+                &ma.member.name,
+            )?,
+            ExprKind::Ident(h) => {
+                if h.root.is_some() || h.path.iter().any(|s| s.scoped || !s.selects.is_empty()) {
+                    return None;
+                }
+                let (root, members) = h.path.split_first()?;
+                let name = &root.name.name;
+                // The frame marks each struct it holds with the key `<name>.`.
+                let frame = self.local_stack.last()?;
+                if frame.contains_key(name) || !frame.contains_key(&format!("{name}.")) {
+                    return None;
+                }
+                let mut dt = self.module.var_decl_types.get(name)?;
+                for m in members {
+                    let DataType::Struct(su) = self.resolve_dt_ref(dt) else {
+                        return None;
+                    };
+                    dt = Self::struct_member_type(su, &m.name.name)?;
+                }
+                dt
+            }
+            _ => return None,
+        };
+        match self.resolve_dt_ref(dt) {
+            DataType::Struct(su) => Some(su),
+            _ => None,
+        }
+    }
+
+    /// The declared type of member `name` of `su`, unless it is an array.
+    pub(super) fn struct_member_type<'a>(
+        su: &'a crate::ast::types::StructUnionType,
+        name: &str,
+    ) -> Option<&'a DataType> {
+        su.members.iter().find_map(|m| {
+            m.declarators
+                .iter()
+                .any(|d| d.name.name == name && d.dimensions.is_empty())
+                .then_some(&m.data_type)
+        })
+    }
+
     pub(super) fn chain_base_packed_struct(
         &mut self,
         e: &Expression,
@@ -1979,6 +2228,13 @@ impl Simulator {
                 let Some(su) = self.chain_base_packed_struct(expr) else {
                     // §8.4/§7.2.1: a packed-struct property of a class
                     // object (`h.r` in `h.r.hdr.a`, `a[0].r.f`).
+                    // No handle is read where no object exists or the
+                    // receiver is a struct: its value is all its members,
+                    // packed for this alone.
+                    if self.no_class_objects() || self.names_frame_struct(expr) {
+                        return None;
+                    }
+                    self.member_receiver_reads += 1;
                     let h = self.eval_expr(expr).to_u64().unwrap_or(0) as usize;
                     if h == 0 || self.heap.get(h).and_then(|o| o.as_ref()).is_none() {
                         return None;
@@ -2649,6 +2905,80 @@ impl Simulator {
         self.project_class_param_struct(&whole, &su, &subchain, &value_params)
     }
 
+    /// `e` as an owner and the member of it that `e` names.
+    fn owner_and_member(e: &Expression) -> Option<(Expression, String)> {
+        match &e.kind {
+            ExprKind::MemberAccess(m) => Some(((*m.expr).clone(), m.member.name.clone())),
+            ExprKind::Ident(h)
+                if h.path.len() > 1 && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                let (last, owner) = h.path.split_last()?;
+                Some((Self::hier_ident_expr(owner.to_vec(), e.span), last.name.name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The owner, name and element indices, left to right, of `e` when it is
+    /// a fixed array member of an unpacked structure that is a local of the
+    /// current subroutine frame or a class property.
+    pub(super) fn held_struct_array_member(
+        &mut self,
+        e: &Expression,
+    ) -> Option<(Expression, String, Vec<Vec<i64>>)> {
+        let member = match &e.kind {
+            ExprKind::MemberAccess(m) => &m.member.name,
+            ExprKind::Ident(h) if h.path.len() > 1 => &h.path[h.path.len() - 1].name.name,
+            _ => return None,
+        };
+        if !self.struct_array_member_possible(member) {
+            return None;
+        }
+        let (base, member) = Self::owner_and_member(e)?;
+        // The owner is read once for each element.
+        if !Self::cond_expr_is_effect_free(&base, false) {
+            return None;
+        }
+        let su = match self.frame_struct_local(&base) {
+            Some((_, su)) => su,
+            None => self.class_prop_struct_of(&base)?,
+        };
+        let (dt, dims) = Self::struct_member_decl(&su, &member)?;
+        let dims = self.member_dims(&dt, &dims);
+        if dims.is_empty() {
+            return None;
+        }
+        let indices = self.member_elem_indices(&dims)?;
+        Some((base, member, indices))
+    }
+
+    /// §7.2, §7.6: the elements of the fixed array `o.s.f`, a member of a
+    /// structure property, as an assignment pattern: the source of a queue
+    /// or dynamic array, which has no whole-array store to copy.
+    pub(super) fn class_struct_fixed_member(&mut self, e: &Expression) -> Option<Expression> {
+        if self.no_class_objects() {
+            return None;
+        }
+        let (base, member) = Self::owner_and_member(e)?;
+        if !self.struct_array_member_possible(&member)
+            || !Self::cond_expr_is_effect_free(&base, false)
+        {
+            return None;
+        }
+        let su = self.class_prop_struct_of(&base)?;
+        let (dt, dims) = Self::struct_member_decl(&su, &member)?;
+        let dims = self.member_dims(&dt, &dims);
+        if dims.len() != 1 {
+            return None;
+        }
+        let items = self
+            .member_elem_indices(&dims)?
+            .iter()
+            .map(|i| AssignmentPatternItem::Ordered(Self::read_elem_path(&base, &member, i)))
+            .collect();
+        Some(Expression::new(ExprKind::AssignmentPattern(items), e.span))
+    }
+
     /// §18.4: resolve `e` — `<agg_prop>.<member>` on a class object, in either
     /// Append a member segment to an expression: `obj.prop` -> `obj.prop.m`
     /// (pushes a path segment for an `Ident`, wraps in `MemberAccess`
@@ -2898,11 +3228,15 @@ impl Simulator {
             src = i;
         }
         if matches!(src.kind, ExprKind::Call(_)) {
+            self.pending_ret_struct = None;
             let v = self.eval_expr(src);
             for (key, mv) in self.split_packed_struct("X", &su, &v) {
                 if let Some(lv) = Self::leaf_lvalue_of(lvalue, &key[1..]) {
                     self.assign_value(&lv, &mv);
                 }
+            }
+            if self.pending_ret_struct.is_some() {
+                self.copy_ret_struct_colls(&format!("{handle}#{prop}"), &su);
             }
             return Some(());
         }
@@ -3015,14 +3349,71 @@ impl Simulator {
             }
         }
         // A queue or dynamic member is the collection, not one scalar cell.
-        if let Some(kind) = Self::coll_kind_of(dims)
-            && let (Some(dst), Some(src)) = (self.expr_assoc_name(lhs), self.expr_assoc_name(rhs))
-        {
-            if dst != src { self.clear_coll(&dst, kind); self.copy_coll(&dst, &src, kind); }
+        if self.copy_struct_coll_member(lhs, rhs, dims) {
             return;
         }
         let v = self.eval_expr(rhs);
         self.assign_value(lhs, &v);
+    }
+
+    /// `e` with each member step of a dotted name as a `MemberAccess`.
+    fn split_member_steps(e: &Expression) -> Expression {
+        match &e.kind {
+            ExprKind::Ident(h) if h.path.len() > 1 => Self::hier_select_chain(h, e.span),
+            _ => e.clone(),
+        }
+    }
+
+    /// The type of the unpacked struct `e` reads when it is a struct member
+    /// below an object's struct property (`o.s.inner`, `s.inner` in a method).
+    pub(super) fn class_nested_struct_read(
+        &mut self,
+        e: &Expression,
+    ) -> Option<crate::ast::types::StructUnionType> {
+        let leaf = Self::receiver_prop_name(e)?;
+        if self.no_class_objects()
+            || !self.struct_member_name_possible(leaf)
+            || !self.chain_may_name_struct_prop(e)
+            || !Self::cond_expr_is_effect_free(e, false)
+        {
+            return None;
+        }
+        let chain = Self::split_member_steps(e);
+        let su = self.class_nested_struct_type(&chain, 0)?;
+        Self::spreads_member_wise(&su).then_some(su)
+    }
+
+    /// §7.2.1: the storage of the queue, dynamic or associative array that
+    /// the struct member `e` names, in an object or in a variable or local
+    /// (`v.d`), registered on first use.
+    pub(super) fn struct_coll_storage(&mut self, e: &Expression) -> Option<String> {
+        if let Some(name) = self.expr_assoc_name(e) {
+            return Some(name);
+        }
+        let name = self.flat_member_name(e)?;
+        self.ensure_struct_member_coll(&name).then_some(name)
+    }
+
+    /// §7.2.1, §7.6: copy the member `rhs` of dimensions `dims` to `lhs` as a
+    /// whole collection. `false`, copying nothing, for any other member.
+    fn copy_struct_coll_member(
+        &mut self,
+        lhs: &Expression,
+        rhs: &Expression,
+        dims: &[crate::ast::types::UnpackedDimension],
+    ) -> bool {
+        let Some(kind) = Self::coll_kind_of(dims) else {
+            return false;
+        };
+        let (Some(dst), Some(src)) = (self.struct_coll_storage(lhs), self.struct_coll_storage(rhs))
+        else {
+            return false;
+        };
+        if dst != src {
+            self.clear_coll(&dst, kind);
+            self.copy_coll(&dst, &src, kind);
+        }
+        true
     }
 
     /// Mirror of `try_decompose_struct_class_prop_assign` for the READ side:
@@ -3063,6 +3454,12 @@ impl Simulator {
             }
             _ => {}
         }
+        // §7.2: a nested struct of the property (`v = o.s.inner`) is not a
+        // property itself.
+        if let Some(su) = self.class_nested_struct_read(rvalue) {
+            self.assign_struct_memberwise(lvalue, &Self::split_member_steps(rvalue), &su, 0);
+            return Some(());
+        }
         if !Self::receiver_prop_name(rvalue).is_some_and(|p| self.struct_prop_name_possible(p)) {
             return None;
         }
@@ -3097,11 +3494,13 @@ impl Simulator {
                     let lhs_f = Self::append_member_expr(lvalue, mname);
                     let rhs_f = Self::append_member_expr(rvalue, mname);
                     if let (Some(dst), Some(src)) = (
-                        self.expr_assoc_name(&lhs_f),
+                        self.struct_coll_storage(&lhs_f),
                         self.class_struct_coll_name(&rhs_f),
                     ) {
-                        self.clear_coll(&dst, kind);
-                        self.copy_coll(&dst, &src, kind);
+                        if dst != src {
+                            self.clear_coll(&dst, kind);
+                            self.copy_coll(&dst, &src, kind);
+                        }
                         continue;
                     }
                 }
@@ -3825,14 +4224,16 @@ impl Simulator {
             if k + 1 >= pending.len() {
                 break; // nothing may hang below the base
             }
-            let mut bh = h.clone();
-            bh.path.truncate(k + 1);
-            if let Some(seg) = bh.path.last_mut() {
-                seg.selects.clear();
-            }
-            bh.cached_signal_id = crate::ast::cache::SignalCache::new(None);
-            bh.cached_resolved_name = crate::ast::cache::NameCache::new();
-            let base = Expression::new(ExprKind::Ident(Box::new(*bh)), cur.span);
+            let bh = Self::member_prefix_hier(
+                h,
+                k,
+                |idx| match pending.get(idx) {
+                    Some(PendingSel::Member(m)) => Some((*m).to_string()),
+                    _ => None,
+                },
+                cur.span,
+            );
+            let base = Expression::new(ExprKind::Ident(Box::new(bh)), cur.span);
             let Some((handle, prop)) = self.class_prop_receiver(&base) else {
                 continue;
             };
@@ -3848,6 +4249,37 @@ impl Simulator {
         // nothing) and walk.
         let steps = self.pending_select_steps(&pending)?;
         self.class_member_select_split(h, cur.span, &steps)
+    }
+
+    /// Build a hierarchical prefix identifier up to segment `k` (inclusive),
+    /// appending any trailing `MemberAccess` segments that were peeled into
+    /// `pending`/`steps` beyond `h.path.len()`.
+    fn member_prefix_hier(
+        h: &crate::ast::expr::HierarchicalIdentifier,
+        k: usize,
+        member_name_at: impl Fn(usize) -> Option<String>,
+        span: crate::ast::Span,
+    ) -> crate::ast::expr::HierarchicalIdentifier {
+        let mut bh = h.clone();
+        if k < bh.path.len() {
+            bh.path.truncate(k + 1);
+            if let Some(seg) = bh.path.last_mut() {
+                seg.selects.clear();
+            }
+        } else {
+            for idx in bh.path.len()..=k {
+                if let Some(name) = member_name_at(idx) {
+                    bh.path.push(crate::ast::expr::HierPathSegment {
+                        name: crate::ast::Identifier { name, span },
+                        selects: Vec::new(),
+                        scoped: false,
+                    });
+                }
+            }
+        }
+        bh.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+        bh.cached_resolved_name = crate::ast::cache::NameCache::new();
+        bh
     }
 
     /// The root-first `pending` steps with every select evaluated (§11.5.1:
@@ -3906,13 +4338,15 @@ impl Simulator {
             if k + 1 >= steps.len() {
                 break; // nothing may hang below the base
             }
-            let mut bh = h.clone();
-            bh.path.truncate(k + 1);
-            if let Some(seg) = bh.path.last_mut() {
-                seg.selects.clear();
-            }
-            bh.cached_signal_id = crate::ast::cache::SignalCache::new(None);
-            bh.cached_resolved_name = crate::ast::cache::NameCache::new();
+            let bh = Self::member_prefix_hier(
+                h,
+                k,
+                |idx| match steps.get(idx) {
+                    Some(MemberSel::Member(m)) => Some(m.clone()),
+                    _ => None,
+                },
+                span,
+            );
             let base = Expression::new(ExprKind::Ident(Box::new(bh)), span);
             let Some((handle, prop)) = self.class_prop_receiver(&base) else {
                 continue;
@@ -4267,7 +4701,8 @@ impl Simulator {
                     // Leaf: the remaining selects address packed slots / a
                     // bit range of the member's slice.
                     let (o, sw) = self.packed_array_slice(dt, params, w, &rest[i + 1..])?;
-                    let two_state = self.mixed_member_two_state(root, dt);
+                    let two_state = self.class_prop_two_state(handle, prop)
+                        || self.mixed_member_two_state(root, dt);
                     // §7.2.1, §11.5.1: the whole member keeps its declared
                     // signedness; a select of it is unsigned.
                     let signed = i + 1 == rest.len()
@@ -5266,6 +5701,104 @@ impl Simulator {
         }
     }
 
+    /// §7.2.1, §7.4: the storage `<handle>#s.arr` of the fixed array of unpacked
+    /// structs `e` names inside an object's struct (`o.s.arr`, `s.in.arr` in a
+    /// method).
+    fn class_member_struct_array(&mut self, e: &Expression) -> Option<String> {
+        if self.no_class_objects()
+            || !self.chain_may_name_struct_prop(e)
+            || !Self::cond_expr_is_effect_free(e, false)
+        {
+            return None;
+        }
+        let chain = Self::split_member_steps(e);
+        let mut tail = String::new();
+        let mut cur = &chain;
+        while let ExprKind::MemberAccess(m) = &cur.kind {
+            tail.insert_str(0, &m.member.name);
+            tail.insert(0, '.');
+            cur = &m.expr;
+            if !Self::receiver_prop_name(cur).is_some_and(|p| self.struct_prop_name_possible(p)) {
+                continue;
+            }
+            let Some((h, prop)) = self.class_prop_receiver(cur) else {
+                continue;
+            };
+            let Some(su) = self.class_prop_struct(h, &prop) else {
+                continue;
+            };
+            if !Self::spreads_member_wise(&su) || self.whole_class_array_prop(cur, h, &prop) {
+                continue;
+            }
+            let name = format!("{h}#{prop}{tail}");
+            let (dt, dims, used) = self.struct_member_path_decl(&name)?;
+            return (used == 0
+                && self.member_elem_indices(&dims).is_some()
+                && self.unpacked_struct_of(&dt).is_some())
+            .then_some(name);
+        }
+        None
+    }
+
+    /// Whether the scalar members of the struct element `path` are cells of the
+    /// object, as in a fixed array. The elements of a queue, dynamic or
+    /// associative array are kept by name.
+    pub(super) fn elem_kept_in_object(&self, path: &str) -> bool {
+        !path.match_indices('[').any(|(i, _)| {
+            self.has_dynamic_array(&path[..i]) || self.has_assoc_entry(&path[..i])
+        })
+    }
+
+    /// The storage and type of the unpacked struct `e` selects in an array
+    /// that is a member of an object's struct (`o.s.arr[1]`, `o.s.q[0].in`).
+    pub(super) fn class_member_struct_elem(
+        &mut self,
+        e: &Expression,
+    ) -> Option<(String, crate::ast::types::StructUnionType)> {
+        if self.no_class_objects()
+            || !self.chain_may_name_struct_prop(e)
+            || !Self::is_struct_elem_ref(e)
+        {
+            return None;
+        }
+        let path = self.class_struct_element_path(e)?;
+        let (dt, dims, used) = self.struct_member_path_decl(&path)?;
+        if used != dims.len() {
+            return None;
+        }
+        Some((path, self.unpacked_struct_of(&dt)?))
+    }
+
+    /// §8.9: the type of the unpacked struct `e` selects in a static queue,
+    /// dynamic or associative array of a class (`C::q[0]`, `h.q[0]`, `q[0]` in
+    /// a method). It needs no object.
+    pub(super) fn static_collection_struct_elem(
+        &mut self,
+        e: &Expression,
+    ) -> Option<crate::ast::types::StructUnionType> {
+        if self.module.classes.is_empty()
+            || !self.chain_may_name_struct_prop(e)
+            || !Self::cond_expr_is_effect_free(e, false)
+        {
+            return None;
+        }
+        let path = self
+            .class_struct_element_path(e)
+            .or_else(|| self.flat_member_name(e))?;
+        let (base, _) = path.split_once('[')?;
+        if !self.is_static_collection_store(base) {
+            return None;
+        }
+        let whole_element = self.coll_shape_at(&path).map_or_else(
+            || Self::select_count(&path[base.len()..]) == Some(1),
+            |(shape, depth)| shape.dims.len() == depth,
+        );
+        if !whole_element {
+            return None;
+        }
+        self.queue_elem_struct(base).filter(Self::spreads_member_wise)
+    }
+
     /// Resolve the storage of a selected class struct and any nested
     /// members below that element (§7.2.1).
     pub(super) fn class_struct_element_path(&mut self, e: &Expression) -> Option<String> {
@@ -5301,7 +5834,8 @@ impl Simulator {
                             })
                         }
                         _ => None,
-                    })?;
+                    })
+                    .or_else(|| self.class_member_struct_array(&base))?;
                 for index in &indices {
                     let index = if self.is_associative_array(&key)
                         || self.assoc_struct_key_type(&key).is_some()
@@ -5323,7 +5857,7 @@ impl Simulator {
                             self.eval_expr(index)
                         };
                         let label = value.to_index()?;
-                        if key.contains("].")
+                        if key.contains('.')
                             && let Some((_, dims, used)) = self.struct_member_path_decl(&key)
                             && let Some((l, r)) =
                                 dims.get(used).and_then(|d| self.fixed_dim_bounds(d))
@@ -5772,7 +6306,9 @@ impl Simulator {
         let name = name.to_string();
         let known = match kind {
             StructCollKind::Dynamic => self.has_dynamic_array(&name),
-            StructCollKind::Queue => self.has_queue_var(&name),
+            // The return of a call takes its formals' members off
+            // `dynamic_arrays` only (`pop_and_restore_queue_frame`).
+            StructCollKind::Queue => self.has_queue_var(&name) && self.has_dynamic_array(&name),
             StructCollKind::Assoc => self.has_assoc_entry(&name),
             StructCollKind::Fixed | StructCollKind::FixedScalar => return,
         };
@@ -6048,6 +6584,23 @@ impl Simulator {
         prop: &str,
     ) -> Option<(u32, u32, i64, i64)> {
         let inst = self.heap.get(handle)?.as_ref()?;
+        self.class_prop_packed_shape_inner(&inst.class_name, Some(inst), prop)
+    }
+
+    pub(super) fn class_prop_packed_shape_for_class(
+        &self,
+        class_name: &str,
+        prop: &str,
+    ) -> Option<(u32, u32, i64, i64)> {
+        self.class_prop_packed_shape_inner(class_name, None, prop)
+    }
+
+    fn class_prop_packed_shape_inner(
+        &self,
+        class_name: &str,
+        inst: Option<&ClassInstance>,
+        prop: &str,
+    ) -> Option<(u32, u32, i64, i64)> {
         // Class value parameters are instance properties (§8.25), so they can
         // size the range; fall back to module scope for everything else.
         //
@@ -6060,7 +6613,7 @@ impl Simulator {
         // const-evaluating, and is BORROWED outright when the class chain
         // contributes no overrides (the common case).
         let mut param_overrides: Vec<(String, Value)> = Vec::new();
-        let mut cur = Some(inst.class_name.to_string());
+        let mut cur = Some(class_name.to_string());
         let mut seen: HashSet<String> = HashSet::default();
         let mut decl: Option<&crate::ast::types::DataType> = None;
         // The declaring class, whose local typedefs an ALIAS-typed property
@@ -6089,9 +6642,11 @@ impl Simulator {
             {
                 return None;
             }
-            for (pname, _) in &cd.param_defaults {
-                if let Some(v) = inst.get_unslotted_prop(pname) {
-                    param_overrides.push((pname.clone(), v.clone()));
+            if let Some(inst) = inst {
+                for (pname, _) in cd.param_defaults.iter() {
+                    if let Some(v) = inst.get_unslotted_prop(pname) {
+                        param_overrides.push((pname.clone(), v.clone()));
+                    }
                 }
             }
             if let Some(dt) = cd.property_types.get(prop) {
@@ -6194,7 +6749,7 @@ impl Simulator {
             let Some(cd) = self.module.classes.get(cn) else {
                 break;
             };
-            for (name, _) in &cd.param_defaults {
+            for (name, _) in cd.param_defaults.iter() {
                 if !names.contains(name) {
                     names.push(name.clone());
                 }
@@ -6223,6 +6778,41 @@ impl Simulator {
                     .map(|value| (name.clone(), value.clone()))
             })
             .collect()
+    }
+
+    /// §8.25: the TYPE parameters visible on `handle`'s class chain, each
+    /// bound to a value whose width is the concrete type the specialization
+    /// selects — `$bits(TD)` in a range then folds against the binding, the
+    /// same overlay `resolve_prop_packed_width` applies. Bindings that name
+    /// no integral width (string, real, class handle) are skipped.
+    pub(super) fn instance_type_param_widths(&self, handle: usize) -> Vec<(String, u32)> {
+        let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, u32)> = Vec::new();
+        let mut cur: Option<&str> = Some(inst.class_name.as_str());
+        let mut guard = 0usize;
+        while let Some(cn) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(c) = self.module.classes.get(cn) else {
+                break;
+            };
+            for tp in c.type_param_names.iter() {
+                if out.iter().any(|(n, _)| n == tp) {
+                    continue;
+                }
+                if let Some(concrete) = self.obj_type_param(handle, cn, tp)
+                    && let Some(w) = self.concrete_type_width(&concrete)
+                {
+                    out.push((tp.clone(), w));
+                }
+            }
+            cur = c.extends.as_deref();
+        }
+        out
     }
 
     /// Allocation-free equality check against `instance_value_params(handle)`.
@@ -6283,7 +6873,7 @@ impl Simulator {
         let set = self.unpacked_struct_prop_names.get_or_init(|| {
             let mut set: HashSet<String> = HashSet::default();
             for cd in self.module.classes.values() {
-                for (name, dt) in &cd.property_types {
+                for (name, dt) in cd.property_types.iter() {
                     let dt = Self::resolve_type_ref(dt, &self.module.typedef_types);
                     if let DataType::Struct(su) = &dt {
                         if Self::spreads_member_wise(su) {
@@ -6956,6 +7546,9 @@ impl Simulator {
                             .collect(),
                         // Dynamic member: whole-member copy.
                         None => {
+                            if self.copy_struct_coll_member(&lhs_f, &rhs_f, &dims) {
+                                continue;
+                            }
                             let v = self.eval_expr(&rhs_f);
                             self.assign_value(&lhs_f, &v);
                             continue;
@@ -6980,7 +7573,9 @@ impl Simulator {
     /// (`arr[0].inner = '{a: 5, b: 6}`, `q[1].inner = mk(7)`,
     /// `one.inner = '{1, 2}`). Its leaves live in the object, so the source
     /// is evaluated once into leaf values and each leaf is stored through
-    /// its own member path. Returns whether the assignment was done.
+    /// its own member path. A struct variable, element or property
+    /// (`one.inner = p`) is copied member by member (§7.2). Returns whether
+    /// the assignment was done.
     pub(super) fn assign_class_nested_struct_value(
         &mut self,
         lvalue: &Expression,
@@ -7005,8 +7600,16 @@ impl Simulator {
         while let ExprKind::Paren(inner) = &call.kind {
             call = inner;
         }
+        // §11.4.11: a conditional is the arm its predicate selects.
+        let computed = matches!(call.kind, ExprKind::Conditional { .. });
+        let named = matches!(
+            call.kind,
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_) | ExprKind::Index { .. }
+        ) && Self::cond_expr_is_effect_free(call, false);
         let pattern = !matches!(call.kind, ExprKind::Call(_));
         if pattern
+            && !named
+            && !computed
             && !matches!(
                 self.unpacked_pattern(rvalue).kind,
                 ExprKind::AssignmentPattern(_)
@@ -7026,6 +7629,17 @@ impl Simulator {
         let Some(su) = self.class_nested_struct_type(lvalue, 0) else {
             return false;
         };
+        if named {
+            self.assign_struct_memberwise(lvalue, &Self::split_member_steps(call), &su, 0);
+            return true;
+        }
+        // §7.2.1: the leaf values below leave out queue, dynamic and
+        // associative members.
+        if computed || (self.struct_colls_possible() && !self.struct_coll_members(&su).is_empty()) {
+            let held = self.hold_struct_value(call, &su);
+            self.assign_struct_memberwise(lvalue, &held, &su, 0);
+            return true;
+        }
         let layout = self.struct_leaf_layout("X", &su);
         let leaves: Vec<(String, Value)> = if pattern {
             let keys: Vec<(String, u32, bool)> = layout
@@ -7108,7 +7722,13 @@ impl Simulator {
             _ => None,
         }
         .unwrap_or_else(|| self.resolve_locator_storage(&flat[..cut]));
-        if storage == flat[..cut] {
+        // A name another class or a variable has too resolves to the store of
+        // its own class already (`own_clashing_coll`); any other name that is
+        // its own store is no property.
+        if storage == flat[..cut]
+            && Self::class_storage_owner(&storage).is_none()
+            && !storage.contains("::")
+        {
             return None;
         }
         let mut su = self.queue_elem_struct(&storage)?;
@@ -7197,16 +7817,14 @@ impl Simulator {
         out
     }
 
-    /// §13.4.1: the value of `return d[i];` (or `return d[i].inner;`) in a
-    /// function whose return type is an unpacked struct. The element of an
-    /// array formal, a local array or a module array has no container value:
-    /// its members are separate leaves, read here one by one. `None` when the
-    /// return type is not an unpacked struct or `e` is not such a reference.
+    /// §13.4.1: assemble the value of an unpacked struct returned from
+    /// a class property or array element. Its members live in separate
+    /// cells, so reading the container alone loses the scalar fields.
     pub(super) fn ret_struct_elem_value(&mut self, e: &Expression) -> Option<Value> {
         let e = Self::peel_parens(e);
         if !matches!(
             e.kind,
-            ExprKind::Index { .. } | ExprKind::MemberAccess(_)
+            ExprKind::Index { .. } | ExprKind::MemberAccess(_) | ExprKind::Ident(_)
         ) {
             return None;
         }
@@ -7221,6 +7839,22 @@ impl Simulator {
             },
         };
         if !may {
+            return None;
+        }
+        // §7.2, §13.4.1: an object property has per-instance leaves,
+        // not a scalar container. Its collection members are staged separately.
+        if !self.no_class_objects()
+            && Self::receiver_prop_name(e).is_some_and(|p| self.struct_prop_name_possible(p))
+            && Self::cond_expr_is_effect_free(e, false)
+            && let Some((handle, prop)) = self.class_prop_receiver(e)
+            && let Some(su) = self.class_prop_struct(handle, &prop)
+            && Self::spreads_member_wise(&su)
+            && !self.whole_class_array_prop(e, handle, &prop)
+            && self.unpacked_struct_of(&self.return_frame_type()?).is_some()
+        {
+            return self.pack_class_unpacked(handle, &prop, &su);
+        }
+        if matches!(e.kind, ExprKind::Ident(_)) {
             return None;
         }
         if Self::is_struct_elem_ref(e) {
@@ -7305,6 +7939,19 @@ impl Simulator {
         }
         if !matches!(e.kind, ExprKind::Ident(_) | ExprKind::MemberAccess { .. }) {
             return None;
+        }
+        // A whole array or collection is not a single-struct variable: it must
+        // stream element by element through `struct_stream_packed`. Treating a
+        // whole `st_t sa [int]` as one `st_t` would pack its (absent) direct
+        // members as zeros instead of iterating the rows.
+        if let Some(flat) = self.flat_member_name(e) {
+            if self.has_array_entry(&flat)
+                || self.has_assoc_entry(&flat)
+                || self.has_dynamic_array(&flat)
+                || self.has_queue_var(&flat)
+            {
+                return None;
+            }
         }
         if let Some(local) = self.frame_struct_local(e) {
             return Some(local);
@@ -7418,7 +8065,8 @@ impl Simulator {
             .members
             .iter()
             .find(|m| m.declarators.iter().any(|d| d.name.name == field));
-        let two_state = member.is_some_and(|m| self.mixed_member_two_state(&su, &m.data_type));
+        let two_state = self.class_prop_two_state(handle, &prop)
+            || member.is_some_and(|m| self.mixed_member_two_state(&su, &m.data_type));
         let signed = member.is_some_and(|m| {
             super::elaborate::is_type_signed_resolved(&m.data_type, &self.module.typedef_types)
         });
@@ -7639,7 +8287,7 @@ impl Simulator {
                     return false;
                 }
                 let fitted;
-                let val = if val.width < *w {
+                let val = if val.width != *w || val.is_fill {
                     fitted = val.resize_for_assign(*w);
                     &fitted
                 } else {
@@ -8272,10 +8920,25 @@ impl Simulator {
         None
     }
 
+    /// §8.9: whether the store `name` (`q`, `C::q`, `C#spec::q`) is a static
+    /// queue, dynamic or associative array of a class.
+    pub(super) fn is_static_collection_store(&self, name: &str) -> bool {
+        match name.rsplit_once("::") {
+            Some((owner, member)) => {
+                self.member_is_static_coll(owner.split('#').next().unwrap_or(owner), member)
+            }
+            None => self
+                .module
+                .classes
+                .values()
+                .any(|cd| cd.static_collections.iter().any(|(n, ..)| n == name)),
+        }
+    }
+
     /// §6.11.1, §7.2 (#1802): declared `DataType` of a leaf cell inside a
     /// class-held struct collection element (`<h>#q[0].s[1]`, `C::q[2].in.m`,
     /// static queue `sq[0].s[1]`), borrowed from the AST type tables.
-    fn coll_elem_leaf_decl(&self, leaf: &str) -> Option<&DataType> {
+    pub(super) fn coll_elem_leaf_decl(&self, leaf: &str) -> Option<&DataType> {
         if self.module.classes.is_empty() {
             return None;
         }
@@ -8417,17 +9080,13 @@ impl Simulator {
         // method.
         let (base, indices) = Self::split_row_selects(cur);
         let leaf = Self::receiver_prop_name(&base)?;
-        // `constant_arrays` has every name that the scan of all classes can
-        // find, and this runs for every member of an indexed name.
-        if indices.is_empty() || !self.class_member_names().constant_arrays.contains(leaf) {
-            return None;
-        }
-        self.record_class_table_scan();
-        if !self
-            .module
-            .classes
-            .values()
-            .any(|cd| cd.static_fixed_arrays.iter().any(|(n, ..)| n == leaf))
+        if indices.is_empty()
+            || !self.class_member_names().constant_arrays.contains(leaf)
+            || !self
+                .module
+                .classes
+                .values()
+                .any(|cd| cd.static_fixed_arrays.iter().any(|(n, ..)| n == leaf))
         {
             return None;
         }

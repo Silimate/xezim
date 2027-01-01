@@ -1,8 +1,8 @@
 //! §9.3.2, §6.21: a forked child shares the automatic variables of the blocks
 //! it was started in with its parent, in both directions and for as long as
 //! either lives. Bringing the two together costs nothing for a process that has
-//! no children (`fork_frame_sync_visits`). The expected lines agree with a
-//! second simulator.
+//! no children (`fork_frame_sync_visits`).
+
 use std::process::Command;
 
 struct Outcome {

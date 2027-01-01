@@ -985,6 +985,7 @@ impl Simulator {
                 // (§6.21): each entry — e.g. each loop iteration — is a fresh
                 // variable, so pop them on exit.
                 let seq_auto_len = self.auto_loop_vars.len();
+                let typedef_undo_mark = self.local_typedef_undo.len();
                 // §21.2.1.7: a NAMED block adds its name to the `%m` hierarchy.
                 let m_pushed = if let Some(n) = name {
                     self.m_scope_stack.push(n.name.clone());
@@ -1027,6 +1028,9 @@ impl Simulator {
                     self.pop_loop_frame();
                 }
                 self.auto_loop_vars.truncate(seq_auto_len);
+                if self.local_typedef_undo.len() > typedef_undo_mark {
+                    self.restore_local_typedefs(typedef_undo_mark);
+                }
                 // A `disable` naming THIS block ends here; execution resumes
                 // after it (§9.6.2).
                 let disabled_this_block = if let (Some(target), Some(n)) =
@@ -1202,7 +1206,11 @@ impl Simulator {
                         // clock toggles, delayed updates) whose fire time
                         // falls inside this delay window so concurrent
                         // blocks advance while we're sleeping in a task.
+                        self.park_struct_members(true);
+                        let frames = std::mem::take(&mut self.queue_frame_saves);
                         self.run_events_until(target);
+                        self.queue_frame_saves = frames;
+                        self.unpark_struct_members();
                         if self.time < target {
                             self.set_sim_time(target);
                             publish_sim_time(target);
@@ -1255,34 +1263,54 @@ impl Simulator {
                     // the waiter on a wake marker and run the scheduler until
                     // the event fires; the body then runs below (#204).
                     TimingControl::Event(e) if self.dpi_export_depth > 0 => {
-                        let (id, wpid, wake) = self.sync_wait_target();
-                        let mut key = None;
-                        if let Some(fname) = self.event_control_field_name(e) {
-                            key = self.resolve_this_event_field(&fname);
-                        }
-                        if key.is_none() {
-                            if let Some(expr) = Self::event_control_single_expr(e) {
-                                key = self.expr_handle_event_field(&expr);
-                                if key.is_none() {
-                                    key = self.expr_instance_event_field_general(&expr);
-                                }
+                        if let Some(receiver) = self.null_event_receiver(e) {
+                            let cond = Self::object_wait_cond(receiver);
+                            self.run_nested_until(|sim| sim.wait_condition_true(&cond));
+                            if self.finished {
+                                return;
                             }
                         }
-                        if let Some(key) = key {
-                            self.instance_event_waiters.push(InstanceEventWaiter {
-                                key: InstanceEventKeys::One(key),
-                                pid: wpid,
-                                continuation: wake,
-                            });
+                        let plan = self.event_list_plan(e);
+                        let (id, wpid, wake) = self.sync_wait_target();
+                        if let Some(plan) = plan {
+                            self.park_event_list(wpid, plan, e, stmt.span, wake);
                         } else {
-                            let sens = self.event_to_sens(e);
-                            let is_clk_ev = self.is_clocking_event(e);
-                            let w = self.make_event_waiter_kind(wpid, sens, wake, is_clk_ev);
-                            self.park_event_waiter(w);
+                            let mut key = None;
+                            if let Some(fname) = self.event_control_field_name(e) {
+                                key = self.resolve_this_event_field(&fname);
+                            }
+                            if key.is_none() {
+                                if let Some(expr) = Self::event_control_single_expr(e) {
+                                    key = self.expr_handle_event_field(&expr);
+                                    if key.is_none() {
+                                        key = self.expr_instance_event_field_general(&expr);
+                                    }
+                                }
+                            }
+                            if let Some(key) = key {
+                                self.instance_event_waiters.push(InstanceEventWaiter {
+                                    key: InstanceEventKeys::One(key),
+                                    pid: wpid,
+                                    continuation: wake,
+                                    guard: None,
+                                });
+                            } else {
+                                let sens = self.event_to_sens(e);
+                                let is_clk_ev = self.is_clocking_event(e);
+                                let w = self.make_event_waiter_kind(wpid, sens, wake, is_clk_ev);
+                                self.park_event_waiter(w);
+                            }
                         }
                         self.sync_wait(id);
                     }
                     TimingControl::Event(e) => {
+                        if let Some(plan) = self.event_list_plan(e) {
+                            let pid = self.current_pid;
+                            let cont = vec![*stmt.clone()].into();
+                            self.park_event_list(pid, plan, e, stmt.span, cont);
+                            self.break_flag = true;
+                            return;
+                        }
                         // Class-field named event parked from the synchronous
                         // executor (a `fork ... join_none` body executing
                         // inline, e.g. a heartbeat start function): route to the
@@ -1296,6 +1324,7 @@ impl Simulator {
                                     key: InstanceEventKeys::One(key),
                                     pid,
                                     continuation: cont.into(),
+                                    guard: None,
                                 });
                                 self.break_flag = true;
                                 return;
@@ -1317,10 +1346,28 @@ impl Simulator {
                                     key: InstanceEventKeys::One(key),
                                     pid,
                                     continuation: cont.into(),
+                                    guard: None,
                                 });
                                 self.break_flag = true;
                                 return;
                             }
+                        }
+                        // §15.5: a class event through a null handle.
+                        if let Some(receiver) = self.null_event_receiver(e) {
+                            let pid = self.current_pid;
+                            let cond = Self::object_wait_cond(receiver);
+                            let again = Statement::new(
+                                StatementKind::TimingControl {
+                                    control: TimingControl::Event(e.clone()),
+                                    stmt: stmt.clone(),
+                                },
+                                stmt.span,
+                            );
+                            let null = Statement::new(StatementKind::Null, stmt.span);
+                            let wait = Self::vc_wait_stmt(cond.clone(), &null, stmt.span);
+                            self.park_condition_waiter(pid, vec![wait, again].into(), &cond);
+                            self.break_flag = true;
+                            return;
                         }
                         // `@(vif)` — see `vif_value_change_cond`.
                         if let Some(cond) = self.vif_value_change_cond(e) {
@@ -1418,6 +1465,38 @@ impl Simulator {
                     // Recognize the collection before falling back to a
                     // scalar Value (which would turn an empty queue into {0}).
                     let e = Self::unparen(e);
+                    // §13.4.1, §11.4.14.3: unpack a stream into the fixed
+                    // return array in declaration order, just like f = stream.
+                    if matches!(e.kind, ExprKind::StreamOp(_))
+                        && let Some(ReturnPatternType::Func(dt)) = self.fn_ret_frames.last()
+                        && self.named_type_unpacked_dims(dt).is_some_and(|dims| {
+                            use crate::ast::types::UnpackedDimension as Dim;
+                            !dims.is_empty() && dims.iter().all(|d| {
+                                matches!(d, Dim::Range { .. } | Dim::Expression { .. })
+                            })
+                        })
+                        && let Some(name) = self.func_call_stack.last()
+                    {
+                        let result = Self::bare_ident_expr(name.clone(), e.span);
+                        self.exec_stmt_blocking_assign(stmt, &result, e);
+                        self.return_flag = true;
+                        return;
+                    }
+                    // §13.4.1: returning the function's own unpacked result
+                    // uses the same member storage as falling off the end.
+                    // The scalar slot still holds its initial value.
+                    if let ExprKind::Ident(h) = &e.kind
+                        && h.path.len() == 1 && h.path[0].selects.is_empty()
+                        && self.func_call_stack.last() == Some(&h.path[0].name.name)
+                        && let Some(ReturnPatternType::Func(dt)) = self.fn_ret_frames.last()
+                        && self.unpacked_struct_of(dt).is_some()
+                        && self.fn_ret_coll_dims(dt).is_none()
+                        && self.typedef_fixed_nd_dims(dt).is_none()
+                    {
+                        self.break_flag = true;
+                        self.return_flag = true;
+                        return;
+                    }
                     // §11.4.11/§13.4.1: `return c ? a : b` of unpacked structs
                     // returns the selected operand, dynamic members included.
                     let e = if xezim_core::vhdl::enabled() && Self::is_conditional(e) {
@@ -1573,6 +1652,9 @@ impl Simulator {
                     // literal's elements into the reserved ret name and hand
                     // it through `pending_ret_collection` exactly as the
                     // Ident-return path does.
+                    if self.pending_ret_collection.is_none() {
+                        self.return_fixed_array_pattern(e);
+                    }
                     if self.pending_ret_collection.is_none()
                         && self
                             .fn_ret_collection_stack
@@ -1671,7 +1753,10 @@ impl Simulator {
                         // packed container value.
                         Value::zero(32)
                     } else {
-                        match self.struct_elem_type(e) {
+                        match self
+                            .struct_elem_type(e)
+                            .or_else(|| self.class_nested_struct_read(e))
+                        {
                             Some(su) => self.pack_struct_elem_ref(e, &su),
                             None => match self.frame_struct_local(e) {
                                 Some((name, su)) => self
@@ -1722,7 +1807,10 @@ impl Simulator {
                                 | ExprKind::MemberAccess(_)
                                 | ExprKind::Index { .. }
                         )
-                        && self.root_may_hold_struct(e)
+                        && (self.root_may_hold_struct(e)
+                            || (!self.no_class_objects()
+                                && self.chain_may_name_struct_prop(e)
+                                && Self::cond_expr_is_effect_free(e, false)))
                     {
                         self.stage_ret_struct_colls(e);
                     }
@@ -1730,8 +1818,10 @@ impl Simulator {
                     // §25.9: return the interface's handle token as well as
                     // its binding, so a memoized `getter().member` receiver
                     // can resolve the instance without repeating the call.
-                    let vif_free = !self.vif_rhs_possible(e);
-                    if let Some(bound) = (!vif_free).then(|| self.resolve_vif_rhs_name(e)).flatten()
+                    // The value of a member (`return bus.data;`) is no interface.
+                    let vif_free = self.returns_packed_value() || !self.vif_rhs_possible(e);
+                    if let Some(bound) =
+                        (!vif_free).then(|| self.resolve_vif_rhs_name_strict(e)).flatten()
                     {
                         if self.is_interface_instance(&bound) {
                             self.return_value =
@@ -2231,6 +2321,26 @@ impl Simulator {
                     let mut clocked: Option<(Vec<EventExpr>, Expression)> = None;
                     if !matches!(resolved_expr.kind, ExprKind::SvaClocked(_)) {
                         clocked = self.sva_lift_embedded_clock(&resolved_expr);
+                        // §16.16.1: with no explicit, inferred or default
+                        // leading clock, a multiclocked property attempts
+                        // on its unique semantic leading clock
+                        // (`(@(c) a) ##1 (@(d) b)`, `strong(...)`, an
+                        // implication whose antecedent leads with `c`).
+                        if clocked.is_none()
+                            && self
+                                .sva_assertion_clock(
+                                    a.inferred_clock.as_deref(),
+                                    a.span,
+                                    self.running_instance_scope(),
+                                )
+                                .is_none()
+                        {
+                            clocked = self.sva_semantic_leading_clock(&resolved_expr);
+                        }
+                        if clocked.is_none() {
+                            clocked = self.sva_leading_embedded_clock(&resolved_expr)
+                                .map(|events| (events, resolved_expr.clone()));
+                        }
                     }
                     if clocked.is_none() {
                         clocked = match &resolved_expr.kind {
@@ -2714,7 +2824,14 @@ impl Simulator {
                 // member layout. Enum members become named constants.
                 // §8.5: in a class method, by the class's own constants too.
                 let spec = self.class_type_env(&td.data_type);
-                let (w, data_type) = {
+                let (w, data_type) = if let DataType::TypeReference {
+                    name, dimensions, ..
+                } = &td.data_type
+                    && !name.has_scope()
+                    && let Some(concrete) = self.resolve_type_param_binding(&name.name.name)
+                {
+                    self.resolve_bound_typedef_type(&concrete, dimensions)
+                } else {
                     let params = self.spec_param_env(&spec);
                     let w = super::elaborate::resolve_type_width_env(
                         &td.data_type,
@@ -2744,6 +2861,15 @@ impl Simulator {
                         self.module.typedef_types.clone(),
                     )
                 });
+                let prev_w = self.module.typedefs.get(&td.name.name).copied();
+                let prev_dt = self.module.typedef_types.get(&td.name.name).cloned();
+                if prev_w.is_some() || prev_dt.is_some() {
+                    self.local_typedef_undo.push((
+                        td.name.name.clone(),
+                        prev_w,
+                        prev_dt,
+                    ));
+                }
                 self.module.typedefs.insert(td.name.name.clone(), w);
                 self.module
                     .typedef_types
@@ -2902,6 +3028,77 @@ impl Simulator {
                     "[xezim][warning] wait_order reached the non-suspending execution path and was skipped (IEEE 1800-2017 §15.5.3)"
                 );
             }
+        }
+    }
+
+    /// §11.4.14: decompose an NBA to a streaming-pattern LHS
+    /// (`{<<slice {a,b,c}} <= v`) into one `(target, value)` leaf per target
+    /// so each slice is scheduled as its own deferred NBA. Mirrors the bit
+    /// distribution the blocking path performs in `exec_stmt_blocking_assign_body`
+    /// but returns leaf pairs instead of writing immediately.
+    /// Returns `None` when a target shape is not decomposable here.
+    fn stream_nba_leaves(
+        &mut self,
+        packed_lvalue: &Expression,
+        rvalue: &Expression,
+    ) -> Option<Vec<(crate::ast::expr::Expression, Value)>> {
+        let ExprKind::StreamOp(bx) = &packed_lvalue.kind else {
+            return None;
+        };
+        let (left_to_right, slice_size, exprs) =
+            (&bx.left_to_right, &bx.slice_size, &bx.exprs);
+        if exprs.is_empty() {
+            return None;
+        }
+        // The streamed bits, with per-slice reversal applied for `<<` (the
+        // operator is its own inverse), exactly as the blocking path does.
+        let rhs_val = self.eval_expr(rvalue);
+        let total = rhs_val.width as usize;
+        let ordered = if !*left_to_right {
+            rhs_val
+        } else {
+            let slice = self.stream_slice_size_bits(slice_size.as_deref());
+            // An unpack `<<` distributes the same slice permutation as the
+            // packing direction (`reverse_slices`), even across a short final
+            // partial chunk. (A naive "round-trip" design using
+            // `inverse_slices` diverges from the reference simulators.)
+            if slice > 0 {
+                rhs_val.reverse_slices(slice)
+            } else {
+                rhs_val
+            }
+        };
+        let mut leaves: Vec<(crate::ast::expr::Expression, Value)> = Vec::new();
+        let mut msb = total; // bit position just above the MSB
+        for (i, e) in exprs.iter().enumerate() {
+            let is_last = i == exprs.len() - 1;
+            // Unpacked-struct / dynamic-collection targets are not
+            // decomposable into flat single-slice leaves here; refuse so the
+            // caller falls back (struct NBAs go through their own routines).
+            if self.stream_struct_operand(e).is_some()
+                || (!is_last && self.dyn_stream_operand(e).is_some())
+            {
+                return None;
+            }
+            let w = self.stream_target_width_bits(e) as usize;
+            if w == 0 {
+                return None;
+            }
+            let hi = msb.saturating_sub(1);
+            let lo = msb.saturating_sub(w);
+            let slice_v = if hi >= lo {
+                ordered.range_select(hi, lo)
+            } else {
+                Value::zero(w as u32)
+            };
+            leaves.push((e.clone(), slice_v));
+            let _ = is_last;
+            msb = lo;
+        }
+        if leaves.is_empty() {
+            None
+        } else {
+            Some(leaves)
         }
     }
 
@@ -3101,6 +3298,7 @@ impl Simulator {
                     slow: Some(Box::new(NbaSlow {
                         specialization: self.current_spec.clone(),
                         elements: None,
+                        struct_pattern: None,
                         lhs: Some(self.freeze_lvalue_indices(&target)),
                         static_key: None,
                         static_slice: None,
@@ -3129,6 +3327,33 @@ impl Simulator {
                     self.exec_nba_leaf_direct(folded.as_ref().unwrap_or(target), value, d);
                 }
             }
+            return;
+        }
+        // §7.2.1, §10.4.2: a struct with queue, dynamic or associative
+        // members is read whole now and stored whole in the NBA region.
+        if intra_cycles.is_none()
+            && (self.struct_colls_possible() || !self.module.classes.is_empty())
+            && let Some(captured) = self.capture_nba_struct(lvalue, rvalue)
+        {
+            let d = intra_d.unwrap_or_else(|| delay.map_or(0, |e| self.eval_delay_ticks(e)));
+            let entry = NbaEntry {
+                value: Value::zero(1),
+                resolved_id: None,
+                slow: Some(Box::new(NbaSlow {
+                    specialization: self.current_spec.clone(),
+                    elements: None,
+                    struct_pattern: Some(Box::new(captured)),
+                    lhs: Some(self.freeze_lvalue_indices(lvalue)),
+                    static_key: None,
+                    static_slice: None,
+                    this_handle: self.this_stack.last().copied().flatten(),
+                    class_context: self.class_context_stack.last().cloned().flatten(),
+                    root_frame: self.nba_root_frame(lvalue),
+                    local_rename: self.nba_local_rename_for_lvalue(lvalue),
+                    virtual_iface: None,
+                })),
+            };
+            self.enqueue_context_nba(entry, d);
             return;
         }
         // §10.10 / §10.4.2: capture all array operands now; replace
@@ -3164,6 +3389,7 @@ impl Simulator {
                     slow: Some(Box::new(NbaSlow {
                         specialization: self.current_spec.clone(),
                         elements: Some(elements),
+                        struct_pattern: None,
                         lhs: Some(frozen),
                         static_key: None,
                         static_slice: None,
@@ -3258,6 +3484,27 @@ impl Simulator {
                 self.exec_nba_leaf_direct(&leaf_lvalue, v, d);
             }
             return;
+        }
+        // §11.4.14: an NBA whose LHS is a streaming pattern (`{>>{a,b,c}}
+        // <= v`, `{<<byte{result}} <= v`) distributes the streamed bits MSB-
+        // first over its targets, exactly as the blocking path does, but
+        // each target receives its slice as its OWN deferred update. The
+        // generic target write below cannot unpack a StreamOp lvalue, so it
+        // would silently drop the whole assignment; decompose it instead.
+        if matches!(&lvalue.kind, ExprKind::StreamOp(_)) {
+            let d = match intra_d {
+                Some(d) => d,
+                None => delay
+                    .as_ref()
+                    .map(|de| self.eval_delay_ticks(de))
+                    .unwrap_or(0),
+            };
+            if let Some(leaves) = self.stream_nba_leaves(packed_lvalue, rvalue) {
+                for (leaf_lvalue, v) in leaves {
+                    self.exec_nba_leaf_direct(&leaf_lvalue, v, d);
+                }
+                return;
+            }
         }
         // §10.4.2, §7.6: a subarray or slice of a multidimensional
         // array (a design variable's, a class property's) that the
@@ -3527,6 +3774,9 @@ impl Simulator {
             && self.lvalue_member_is_string(lvalue)
         {
             w = val.width;
+        } else if self.nba_member_text_kept(packed_lvalue, w, &val) {
+            // §6.16: the member's present text does not bound the new one.
+            w = val.width;
         }
         let d = intra_d.unwrap_or(0);
         if let Some(key) = self.nba_static_key_for_lvalue(lvalue) {
@@ -3537,6 +3787,7 @@ impl Simulator {
                     slow: Some(Box::new(NbaSlow {
                         specialization: self.current_spec.clone(),
                         elements: None,
+                        struct_pattern: None,
                         lhs: None,
                         static_key: Some(key),
                         static_slice: None,
@@ -3594,6 +3845,7 @@ impl Simulator {
                     slow: Some(Box::new(NbaSlow {
                         specialization: self.current_spec.clone(),
                         elements: None,
+                        struct_pattern: None,
                         lhs: Some(frozen),
                         static_key,
                         static_slice: None,
@@ -3632,6 +3884,7 @@ impl Simulator {
                     slow: Some(Box::new(NbaSlow {
                         specialization: self.current_spec.clone(),
                         elements: None,
+                        struct_pattern: None,
                         lhs: Some(frozen),
                         static_key,
                         static_slice: None,
@@ -3775,5 +4028,213 @@ impl Simulator {
             ), atype);
         }
         selected.or(tail)
+    }
+
+    /// Restore `module.typedefs` / `module.typedef_types` entries modified by
+    /// block-local `typedef` statements back to `mark`.
+    pub(in crate::compiler::simulator) fn restore_local_typedefs(&mut self, mark: usize) {
+        while self.local_typedef_undo.len() > mark {
+            let (name, prev_w, prev_dt) = self.local_typedef_undo.pop().unwrap();
+            match prev_w {
+                Some(w) => {
+                    self.module.typedefs.insert(name.clone(), w);
+                }
+                None => {
+                    self.module.typedefs.remove(&name);
+                }
+            }
+            match prev_dt {
+                Some(dt) => {
+                    self.module.typedef_types.insert(name, dt);
+                }
+                None => {
+                    self.module.typedef_types.remove(&name);
+                }
+            }
+        }
+        self.type_tables_gen += 1;
+        self.typedef_layouts_by_width = None;
+    }
+
+    /// Resolve a class type-parameter binding `concrete` (plus any extra
+    /// packed `dimensions` on the `typedef T t;` declarator) to `(width, DataType)`.
+    fn resolve_bound_typedef_type(
+        &self,
+        concrete: &str,
+        dimensions: &[crate::ast::types::PackedDimension],
+    ) -> (u32, DataType) {
+        use crate::ast::Span;
+        use crate::ast::expr::{NumberBase, NumberLiteral};
+        use crate::ast::types::{IntegerAtomType, IntegerVectorType, PackedDimension, RealType, Signing, SimpleType};
+        let s = concrete.trim();
+        let dim_mult = || -> u32 {
+            let mut m: u64 = 1;
+            for d in dimensions {
+                if let PackedDimension::Range { left, right, .. } = d
+                    && let (Some(l), Some(r)) = (
+                        super::elaborate::const_eval_i64_with_params(left, None),
+                        super::elaborate::const_eval_i64_with_params(right, None),
+                    )
+                {
+                    m = m.saturating_mul(l.abs_diff(r) + 1);
+                }
+            }
+            u32::try_from(m).unwrap_or(1)
+        };
+        let (base_w, base_dt) = match s {
+            "real" | "realtime" => (
+                64,
+                DataType::Real {
+                    kind: RealType::Real,
+                    span: Span::dummy(),
+                },
+            ),
+            "shortreal" => (
+                32,
+                DataType::Real {
+                    kind: RealType::ShortReal,
+                    span: Span::dummy(),
+                },
+            ),
+            "string" => (
+                0,
+                DataType::Simple {
+                    kind: SimpleType::String,
+                    span: Span::dummy(),
+                },
+            ),
+            _ if atom_type_keyword_width(s).is_some() => {
+                let w = atom_type_keyword_width(s).unwrap_or(32);
+                let mut parts = s.split_whitespace();
+                let kw = parts.next().unwrap_or("");
+                let signing = match parts.next() {
+                    Some("signed") => Some(Signing::Signed),
+                    Some("unsigned") => Some(Signing::Unsigned),
+                    _ => None,
+                };
+                let kind = match kw {
+                    "byte" => IntegerAtomType::Byte,
+                    "shortint" => IntegerAtomType::ShortInt,
+                    "int" => IntegerAtomType::Int,
+                    "longint" => IntegerAtomType::LongInt,
+                    "integer" => IntegerAtomType::Integer,
+                    "time" => IntegerAtomType::Time,
+                    _ => IntegerAtomType::Int,
+                };
+                (
+                    w,
+                    DataType::IntegerAtom {
+                        kind,
+                        signing,
+                        span: Span::dummy(),
+                    },
+                )
+            }
+            _ => {
+                let vec_dt = ["bit", "logic", "reg"].into_iter().find_map(|kw| {
+                    let rest = s.strip_prefix(kw)?;
+                    if rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        return None;
+                    }
+                    let kind = match kw {
+                        "bit" => IntegerVectorType::Bit,
+                        "logic" => IntegerVectorType::Logic,
+                        _ => IntegerVectorType::Reg,
+                    };
+                    let rest = rest.trim_start();
+                    let (signing, mut rest) = if let Some(r) = rest.strip_prefix("signed") {
+                        (Some(Signing::Signed), r.trim_start())
+                    } else if let Some(r) = rest.strip_prefix("unsigned") {
+                        (Some(Signing::Unsigned), r.trim_start())
+                    } else {
+                        (None, rest)
+                    };
+                    let mut vec_dims = Vec::new();
+                    let mut total: u64 = 1;
+                    while let Some(body) = rest.strip_prefix('[') {
+                        let close = body.find(']')?;
+                        let (l, r) = body[..close].split_once(':')?;
+                        let lv: i64 = l.trim().parse().ok()?;
+                        let rv: i64 = r.trim().parse().ok()?;
+                        total = total.saturating_mul(lv.abs_diff(rv) + 1);
+                        let num = |v: i64| {
+                            Box::new(Expression::new(
+                                ExprKind::Number(Box::new(NumberLiteral::Integer {
+                                    size: None,
+                                    base: NumberBase::Decimal,
+                                    value: v.unsigned_abs().to_string(),
+                                    signed: v < 0,
+                                    cached_val: Default::default(),
+                                })),
+                                Span::dummy(),
+                            ))
+                        };
+                        vec_dims.push(PackedDimension::Range {
+                            left: num(lv),
+                            right: num(rv),
+                            span: Span::dummy(),
+                        });
+                        rest = body[close + 1..].trim_start();
+                    }
+                    if !rest.is_empty() {
+                        return None;
+                    }
+                    let w = u32::try_from(total).unwrap_or(1);
+                    Some((
+                        w,
+                        DataType::IntegerVector {
+                            kind,
+                            signing,
+                            dimensions: vec_dims,
+                            span: Span::dummy(),
+                        },
+                    ))
+                });
+                if let Some((w, dt)) = vec_dt {
+                    (w, dt)
+                } else if let Some(dt) = self.module.typedef_types.get(s) {
+                    let w = self
+                        .module
+                        .typedefs
+                        .get(s)
+                        .copied()
+                        .or_else(|| self.concrete_type_width(s))
+                        .unwrap_or(32);
+                    (w, dt.clone())
+                } else {
+                    let w = self.concrete_type_width(s).unwrap_or(32);
+                    (
+                        w,
+                        DataType::TypeReference {
+                            name: Box::new(crate::ast::types::TypeName {
+                                scopes: Vec::new(),
+                                name: crate::ast::Identifier {
+                                    name: s.to_string(),
+                                    span: Span::dummy(),
+                                },
+                                span: Span::dummy(),
+                                bound: Default::default(),
+                            }),
+                            dimensions: Vec::new(),
+                            type_args: Vec::new(),
+                            span: Span::dummy(),
+                        },
+                    )
+                }
+            }
+        };
+        if dimensions.is_empty() {
+            (base_w, base_dt)
+        } else {
+            let mut dt = base_dt;
+            match &mut dt {
+                DataType::IntegerVector { dimensions: d, .. }
+                | DataType::TypeReference { dimensions: d, .. } => {
+                    d.splice(0..0, dimensions.iter().cloned());
+                }
+                _ => {}
+            }
+            (base_w.saturating_mul(dim_mult()), dt)
+        }
     }
 }

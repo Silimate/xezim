@@ -160,7 +160,11 @@ impl Simulator {
         }
         self.sanitize_class_hierarchy();
         // Answers memoized before the hierarchy was final do not hold.
-        self.has_method_cache.borrow_mut().clear();
+        self.class_has_method_memo.borrow_mut().clear();
+        self.is_static_method_memo.borrow_mut().clear();
+        self.nonvirtual_target_cache.borrow_mut().clear();
+        self.method_def_cache.borrow_mut().clear();
+        self.class_is_a_cache.borrow_mut().clear();
         self.init_two_state_struct_members();
         self.init_static_struct_holders();
         self.has_static_class_arrays =
@@ -175,7 +179,11 @@ impl Simulator {
         let mut two_state_mirrors: Vec<String> = Vec::new();
         let mut element_mirrors: Vec<(String, u32)> = Vec::new();
         for (cb_name, cd) in self.module.clocking_blocks.iter() {
-            let clk = cd.clock_signal.as_ref().map(|i| i.name.clone());
+            // §14.3/§23.6: normalize a rooted clock without treating
+            // a clockvar or packed member as a bare signal of the same name.
+            let clk = cd.clock_signal.as_ref().map(|i| {
+                self.clock_signal_path(&i.name).to_string()
+            });
             let edge = match cd.clock_edge {
                 Some(crate::ast::stmt::Edge::Negedge) => EdgeKind::Negedge,
                 Some(crate::ast::stmt::Edge::Edge) => EdgeKind::LsbEdge,
@@ -338,6 +346,13 @@ impl Simulator {
                 // `repeat (N) @(__xz_default_clocking)` resolves through the
                 // same clocking_meta lookup as a named `@(cb)`.
                 if cd.is_default {
+                    if let Some((scope, _)) = cb_name.rsplit_once('.') {
+                        for suffix in ["__xz_default_clocking", "__xz_default_clocking0"] {
+                            let key = format!("{scope}.{suffix}");
+                            self.clocking_meta.insert(key.clone(), (clk.clone(), sigs.clone()));
+                            self.clocking_edge.insert(key, edge);
+                        }
+                    }
                     self.clocking_meta.insert(
                         "__xz_default_clocking".to_string(),
                         (clk.clone(), sigs.clone()),
@@ -701,7 +716,7 @@ impl Simulator {
             .values()
             .fold(std::collections::HashMap::new(), |mut acc, cd| {
                 let mut seen: Vec<&str> = Vec::new();
-                for (nm, _, _) in &cd.static_collections {
+                for (nm, _, _) in cd.static_collections.iter() {
                     if !seen.contains(&nm.as_str()) {
                         acc.entry(nm.clone()).or_default().push(cd.name.clone());
                         seen.push(nm.as_str());
@@ -709,6 +724,22 @@ impl Simulator {
                 }
                 acc
             });
+        // §8.9, §8.10: an object's own collection of the same name, in a class
+        // that does not declare the static one: its methods name theirs.
+        let object_colls: HashSet<&str> = self
+            .module
+            .classes
+            .values()
+            .flat_map(|cd| {
+                cd.assoc_properties
+                    .keys()
+                    .chain(cd.queue_properties.keys())
+                    .chain(cd.array_properties.keys())
+                    .chain(cd.array_nd_properties.keys())
+                    .filter(|nm| !cd.static_properties.contains(*nm))
+            })
+            .map(String::as_str)
+            .collect();
         for (nm, classes) in &name_counts {
             // A single class may be materialised under several keys in
             // `module.classes` (parameterized specializations that collapse
@@ -719,7 +750,7 @@ impl Simulator {
             uniq.sort();
             uniq.dedup();
             // A variable declared outside every class owns the bare name.
-            if uniq.len() >= 2 || outer_names.contains(nm) {
+            if uniq.len() >= 2 || outer_names.contains(nm) || object_colls.contains(nm.as_str()) {
                 colliding_names.insert(nm.to_string());
             }
         }
@@ -746,7 +777,7 @@ impl Simulator {
         self.colliding_static_colls_ready = true;
         let mut static_cols = Vec::new();
         for cd in self.module.classes.values() {
-            for (name, is_assoc, width) in &cd.static_collections {
+            for (name, is_assoc, width) in cd.static_collections.iter() {
                 let is_str = cd
                     .static_assoc_key_types
                     .get(name)
@@ -1328,12 +1359,13 @@ impl Simulator {
             ))
         }));
         // §8.9, §8.13: so does `class E extends P #(12)`, whose objects never
-        // construct a `P #(12)` that would size its static arrays. An argument
-        // that may name a parameter of a module with several instances waits
-        // for `new`, which knows the instance (§23.9).
+        // construct a `P #(12)` that would set up its static arrays,
+        // collections and objects. An argument that may name a parameter of
+        // a module with several instances waits for `new`, which knows the
+        // instance (§23.9).
         let per_instance = self.any_multi_modclass();
         referenced_specs.extend(self.module.classes.iter().filter_map(|(name, cd)| {
-            self.inherited_array_spec(name).filter(|(_, sig)| {
+            self.inherited_setup_spec(name).filter(|(_, sig)| {
                 !(per_instance && cd.declaring_module.is_some())
                     || !sig.contains(|c: char| c.is_ascii_alphabetic() || c == '_')
             })

@@ -945,6 +945,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Parse: read `casex/casez (e) inside` as `case (e) inside` (1 enables)",
     ),
     (
+        "XEZIM_RELAX_CLASS_HANDLE_CAST",
+        "Run: accept casting a class handle to an integral/chandle type (§6.22.5, §6.24.3; extension; 1 enables)",
+    ),
+    (
         "XEZIM_RELAX_CROSS_HIER_ITEM",
         "Parse: accept a hierarchical cross item with an implicit coverpoint (1 enables)",
     ),
@@ -991,6 +995,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     (
         "XEZIM_RELAX_UNTYPED_OUTPUT_PORT",
         "Lint: take an output port declared with no data type, which a procedural block assigns, as a variable, with a warning (§23.2.2.3, §6.5; 1 enables)",
+    ),
+    (
+        "XEZIM_RELAX_TAGGED_MEMBER",
+        "Run: downgrade the tagged-union member read/write tag-mismatch runtime error to a warning (§7.3.2, §11.9; 1 enables)",
     ),
     (
         "XEZIM_RELAX_USE_BEFORE_DECL",

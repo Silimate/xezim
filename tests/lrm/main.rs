@@ -48,6 +48,7 @@ mod ch31_timing_checks;
 mod ch32_sdf;
 mod ch34_protected_envelopes;
 mod ch35_dpi;
+mod semantic_leading_clock;
 mod ch36_vpi;
 mod constraint_real_bounds;
 mod harness;
@@ -61,3 +62,6 @@ mod compiled_local_part_select_incdec;
 mod review_declarations_and_assignments;
 
 mod sva_signed_operands;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;

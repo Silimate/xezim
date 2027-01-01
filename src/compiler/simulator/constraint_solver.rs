@@ -5,6 +5,158 @@ use super::*;
 use crate::{log_eprintln as eprintln, log_println as println};
 
 impl Simulator {
+    fn plain_scalar_item(item: &ConstraintItem) -> bool {
+        match item {
+            ConstraintItem::Expr(_) | ConstraintItem::Inside { is_dist: false, .. } => true,
+            ConstraintItem::Implication { constraint, .. } => Self::plain_scalar_item(constraint),
+            _ => false,
+        }
+    }
+
+    // Probe boundary values when blind draws miss sparse bit or arithmetic
+    // relations. Every assignment is checked against all original constraints.
+    fn try_scalar_tuples(
+        &mut self,
+        handle: usize,
+        class: &str,
+        constraints: &[ClassConstraint],
+        props: &[(String, u32)],
+        sparse: bool,
+    ) -> bool {
+        fn literals(sim: &mut Simulator, e: &Expression, out: &mut Vec<u64>) {
+            match &e.kind {
+                ExprKind::Number(_) => {
+                    if let Some(v) = sim.eval_expr(e).to_u64() {
+                        out.push(v);
+                    }
+                }
+                ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => literals(sim, x, out),
+                ExprKind::Binary { left, right, .. } => {
+                    literals(sim, left, out);
+                    literals(sim, right, out);
+                }
+                _ => {}
+            }
+        }
+        let mut domain = Vec::new();
+        if sparse {
+            let width = props.iter().map(|p| p.1).max().unwrap();
+            let mask = u64::MAX >> (64 - width);
+            let mut constants = Vec::new();
+            for c in constraints {
+                for it in &c.items {
+                    if let ConstraintItem::Expr(e) = it {
+                        literals(self, e, &mut constants);
+                    }
+                }
+            }
+            // Give actual bounds and inverse operations priority over
+            // generic bit patterns when the tuple budget is limited.
+            let mut bounds = Vec::new();
+            for item in constraints.iter().flat_map(|c| &c.items) {
+                if let ConstraintItem::Expr(e) = item
+                    && let ExprKind::Inside(inside) = &e.kind
+                {
+                    for r in &inside.ranges {
+                        if let ExprKind::Range(lo, hi) = &r.kind {
+                            literals(self, lo, &mut bounds);
+                            literals(self, hi, &mut bounds);
+                        } else {
+                            literals(self, r, &mut bounds);
+                        }
+                    }
+                }
+                if let ConstraintItem::Inside { range, .. } = item {
+                    for r in range {
+                        match r {
+                            ConstraintRange::Value(x) => literals(self, x, &mut bounds),
+                            ConstraintRange::Range { lo, hi } => {
+                                literals(self, lo, &mut bounds);
+                                literals(self, hi, &mut bounds);
+                            }
+                        }
+                    }
+                }
+            }
+            domain.extend(0..8);
+            domain.push(mask);
+            domain.extend(constants.iter().copied());
+            domain.extend(bounds.iter().copied());
+            domain.extend(constants.iter().map(|n| n.isqrt()));
+            for &v in constants.iter().take(8) {
+                for &d in constants.iter().take(8).filter(|&&d| d > 0) {
+                    if d < width as u64 {
+                        domain.push(((v >> d) | (v << (width as u64 - d))) & mask);
+                    }
+                }
+            }
+            // Invert integer division for divisors at range boundaries.
+            for &d in bounds.iter().take(8) {
+                for &q in constants.iter().take(8) {
+                    for &r in constants.iter().take(8) {
+                        if d > r && let Some(a) = q.checked_mul(d).and_then(|p| p.checked_add(r)) {
+                            domain.push(a);
+                        }
+                    }
+                }
+            }
+            for &v in constants.iter().take(16) {
+                domain.extend([
+                    v,
+                    v.wrapping_sub(1),
+                    v.wrapping_add(1),
+                    v.isqrt(),
+                    !v & mask,
+                ]);
+                for &d in constants.iter().take(16).filter(|&&d| d > 0) {
+                    domain.push(v / d);
+                }
+            }
+            for k in 0..if props.len() == 1 { width } else { 5 } {
+                domain.push(1u64 << k);
+                domain.push((1u64 << k) - 1);
+            }
+            let mut seen = HashSet::default();
+            domain.retain(|v| seen.insert(*v));
+            use rand::seq::SliceRandom;
+            // Keep a two-variable Cartesian product below the default
+            // trial budget, leaving room for the ordinary search.
+            domain.truncate(if props.len() == 1 { 128 } else { 30 });
+            domain.shuffle(self.cur_rng());
+        }
+        let saved = self.heap[handle].as_ref().unwrap().snapshot_props();
+        let count = if sparse {
+            domain.len().pow(props.len() as u32)
+        } else {
+            32
+        };
+        for i in 0..count {
+            if interrupt_requested() || !self.take_randomize_budget(handle, class, constraints, &[])
+            {
+                break;
+            }
+            for (j, (name, w)) in props.iter().enumerate() {
+                let bits = if sparse {
+                    domain[if j == 0 {
+                        i % domain.len()
+                    } else {
+                        i / domain.len()
+                    }]
+                } else {
+                    rand::Rng::r#gen::<u64>(self.cur_rng())
+                };
+                self.heap[handle]
+                    .as_mut()
+                    .unwrap()
+                    .write_prop(name, Value::from_u64(bits, *w));
+            }
+            if self.rand_items_accept(handle, constraints, &[], &mut false) {
+                return true;
+            }
+        }
+        self.heap[handle].as_mut().unwrap().restore_props(&saved);
+        false
+    }
     /// §18.5.14.1–2: remove lower-priority preferences before any solver
     /// or domain narrowing sees them. Walk inline, derived and then base
     /// blocks, in reverse declaration order within each level. Preserve
@@ -1154,6 +1306,7 @@ impl Simulator {
                         // §18.5.3: `default :/ w` items as explicit ranges.
                         self.expand_dist_defaults(handle, &mut con.items);
                         self.scope_constraint_items(handle, &cname, &mut con.items);
+                        self.normalize_super_constraint_items(&class_name, &mut con.items);
                         // §18.5.9: an item that reads a rand variable of an
                         // enclosing object of this call through a handle
                         // back to it (`item.addr`) constrains that object's
@@ -1195,6 +1348,16 @@ impl Simulator {
         // §18.7 — inline `randomize() with { … }` constraints join the class's
         // constraint set for THIS call (and are solved last, so they win the
         // fixpoint's final word on any variable they pin).
+        // §8.15/§18.7: `super.member` in the inline block is the object's
+        // inherited member (see `normalize_super_constraint_items`); the
+        // passes below also walk `inline` on its own, so normalize the
+        // slice they see as well as the copy pushed here.
+        let inline_owned: Option<Vec<ConstraintItem>> = (!inline.is_empty()).then(|| {
+            let mut items = inline.to_vec();
+            self.normalize_super_constraint_items(&class_name, &mut items);
+            items
+        });
+        let inline: &[ConstraintItem] = inline_owned.as_deref().unwrap_or(inline);
         if !inline.is_empty() {
             constraints.push(ClassConstraint {
                 is_static: false,
@@ -1728,6 +1891,23 @@ impl Simulator {
         // The joint solver proved that the set has no solution.
         let mut csp_unsat = false;
         let has_soft = Self::rand_has_soft(&constraints);
+        let scalar_search = csp_ok && !rand_props.is_empty() && !constraints.is_empty()
+            && rand_colls.is_empty() && rand_obj_props.is_empty()
+            && unpacked_agg_props.is_empty() && packed_agg_props.is_empty()
+            && enum_prop_types.is_empty() && signed_rand_props.is_empty()
+            && rand_props.iter().all(|(_, w)| (1..=64).contains(w))
+            && constraints.iter().flat_map(|c| &c.items).all(Self::plain_scalar_item)
+            && !rand_props.iter().any(|(n, _)| self.prop_maybe_shadowed(n));
+        // §18.5.10: full-domain draws conditioned on acceptance give each
+        // legal tuple equal weight. Leave sparse domains to the joint solver.
+        if scalar_search && rand_props.len() > 1
+            && rand_props.iter().map(|(_, w)| *w as u64).sum::<u64>() <= 16
+            && self.try_scalar_tuples(handle, &class_name, &constraints, &rand_props, false)
+        {
+            return self.finish_randomize_success(
+                handle, nested_under, deferred_entry_len, has_post, has_rand_children,
+            );
+        }
         if csp_ok
             && rand_obj_props.is_empty()
             && !rand_colls.iter().any(|c| c.kind == CollKind::Dyn)
@@ -1833,12 +2013,17 @@ impl Simulator {
         // whole type and repair those a constraint rejects, and draw those of
         // a dynamic array without a cycle. So the joint solve comes first
         // when either can happen: it repeats no value of an element's cycle.
-        let randc_arrays_first = randc_joint
-            && rand_colls.iter().any(|c| {
-                Self::randc_coll(c, &randc_set)
-                    && (c.kind != CollKind::Fixed || !constraints.is_empty())
-            });
-        if randc_arrays_first
+        // §18.4.2: a constrained small scalar must cycle over the
+        // satisfying domain, including holes left by exclusions.
+        let randc_joint_first = randc_joint
+            && ((!constraints.is_empty()
+                && rand_colls.is_empty()
+                && rand_props.iter().all(|(_, w)| *w <= 16))
+                || rand_colls.iter().any(|c| {
+                    Self::randc_coll(c, &randc_set)
+                        && (c.kind != CollKind::Fixed || !constraints.is_empty())
+                }));
+        if randc_joint_first
             && !self.randomize_budget_exhausted
             && !interrupt_requested()
             && self.randc_joint_solve(
@@ -1880,6 +2065,13 @@ impl Simulator {
             }
             if let Some(saved) = prior_props.take() {
                 self.restore_instance_props(handle, saved);
+            }
+            if trial == 32 && scalar_search && rand_props.len() <= 2
+                && self.try_scalar_tuples(handle, &class_name, &constraints, &rand_props, true)
+            {
+                return self.finish_randomize_success(
+                    handle, nested_under, deferred_entry_len, has_post, has_rand_children,
+                );
             }
             if trial > 0 && trial < REDEAL_TRIALS {
                 for (k, ds) in self.dist_decks.iter_mut().filter(|(k, _)| k.0 == handle) {
@@ -3459,7 +3651,7 @@ impl Simulator {
         // it is otherwise one the joint solver models, is solved there with
         // each randc variable held to its cycle's unused values.
         if randc_joint
-            && !randc_arrays_first
+            && !randc_joint_first
             && !self.randomize_budget_exhausted
             && !interrupt_requested()
             && self.randc_joint_solve(
@@ -3703,6 +3895,57 @@ impl Simulator {
         constraints.iter().any(|con| con.items.iter().any(contains))
     }
 
+    /// §18.5.13 (Fig. 18-3): evaluate a constraint guard, returning
+    /// `None` for ERROR. A subexpression that errors (a read through a
+    /// null handle) makes the guard ERROR unless a definite operand
+    /// overrides it — FALSE && ERROR is FALSE and TRUE || ERROR is TRUE,
+    /// while FALSE || ERROR, TRUE && ERROR and !ERROR are ERROR.
+    pub(super) fn eval_constraint_guard(&mut self, condition: &Expression) -> Option<bool> {
+        // Three-valued over the boolean structure: an errored leaf is
+        // ERROR whatever value the failed read produced (a null-handle
+        // read yields 0, so `FALSE || ERROR` would otherwise look like a
+        // definite FALSE), and `&&`/`||`/`!` combine per Fig. 18-3.
+        match &condition.kind {
+            ExprKind::Paren(inner) => self.eval_constraint_guard(inner),
+            ExprKind::Unary {
+                op: UnaryOp::LogNot,
+                operand,
+            } => self.eval_constraint_guard(operand).map(|v| !v),
+            ExprKind::Binary {
+                op: BinaryOp::LogAnd,
+                left,
+                right,
+            } => match (
+                self.eval_constraint_guard(left),
+                self.eval_constraint_guard(right),
+            ) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            ExprKind::Binary {
+                op: BinaryOp::LogOr,
+                left,
+                right,
+            } => match (
+                self.eval_constraint_guard(left),
+                self.eval_constraint_guard(right),
+            ) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            _ => {
+                let errors_before = self.null_deref_errors;
+                let value = self.eval_expr(condition);
+                if self.null_deref_errors != errors_before {
+                    return None;
+                }
+                Some(value.is_true())
+            }
+        }
+    }
+
     pub(super) fn rand_item_accept(
         &mut self,
         handle: usize,
@@ -3727,7 +3970,11 @@ impl Simulator {
                 else_item,
                 ..
             } => {
-                return if self.eval_expr(condition).is_true() {
+                // §18.5.13: an ERROR guard fails the constraint.
+                let Some(guard) = self.eval_constraint_guard(condition) else {
+                    return false;
+                };
+                return if guard {
                     self.rand_item_accept(handle, then_item, rand_colls, fe_failed)
                 } else {
                     else_item.as_ref().is_none_or(|item| {
@@ -3740,8 +3987,33 @@ impl Simulator {
                 constraint,
                 ..
             } => {
-                return !self.eval_expr(condition).is_true()
+                // §18.5.13: an ERROR guard fails the constraint; it does
+                // not make the implication vacuously true.
+                let Some(guard) = self.eval_constraint_guard(condition) else {
+                    return false;
+                };
+                return !guard
                     || self.rand_item_accept(handle, constraint, rand_colls, fe_failed);
+            }
+            // `cond -> consequent` inside a constraint block is one
+            // LogImplies expression, not an Implication item; its guard
+            // follows the same §18.5.13 ERROR rule.
+            ConstraintItem::Expr(e)
+                if matches!(
+                    &Self::unparen(e).kind,
+                    ExprKind::Binary {
+                        op: BinaryOp::LogImplies,
+                        ..
+                    }
+                ) =>
+            {
+                let ExprKind::Binary { left, .. } = &Self::unparen(e).kind else {
+                    unreachable!()
+                };
+                let Some(guard) = self.eval_constraint_guard(left) else {
+                    return false;
+                };
+                return !guard || self.check_constraint_item(handle, item);
             }
             _ => {}
         }
@@ -4438,7 +4710,7 @@ impl Simulator {
         use crate::ast::types::UnpackedDimension as UD;
         let mut m: HashMap<String, Value> = HashMap::default();
         for c in chain {
-            for (pn, _) in &c.param_defaults {
+            for (pn, _) in c.param_defaults.iter() {
                 if let Some(v) = instance.get_unslotted_prop(pn) {
                     m.entry(pn.clone()).or_insert_with(|| v.clone());
                 }
@@ -4484,7 +4756,7 @@ impl Simulator {
         let mut overrides: HashMap<String, Value> = HashMap::default();
         let mut bound: HashSet<&str> = HashSet::default();
         for c in chain {
-            for (pn, _) in &c.param_defaults {
+            for (pn, _) in c.param_defaults.iter() {
                 if let Some(v) = instance.get_unslotted_prop(pn)
                     && bound.insert(pn.as_str())
                 {
@@ -4627,9 +4899,138 @@ impl Simulator {
                     }
                 }
             }
+            for (prop, (shape, _)) in cdef.array_nd_properties.iter() {
+                if !Self::coll_decl_live(&cdef.name, prop, &hidden) {
+                    continue;
+                }
+                let storage_prop = if hidden.contains(prop.as_str()) {
+                    format!("{}::{}", cdef.name, prop)
+                } else {
+                    prop.clone()
+                };
+                let Some(concrete) = self.class_prop_type_name(handle, &storage_prop) else {
+                    continue;
+                };
+                let concrete = concrete.trim().to_string();
+                let mut new_w = self.concrete_type_width(&concrete).filter(|&w| w > 0);
+                let mut new_fill: Option<Value> = None;
+                let mut new_dt: Option<DataType> = None;
+                let mut new_signed: Option<bool> = None;
+                match concrete.as_str() {
+                    "real" | "realtime" => {
+                        new_w = Some(64);
+                        new_fill = Some(Value::from_f64(0.0));
+                        new_dt = Some(DataType::Real {
+                            kind: crate::ast::types::RealType::Real,
+                            span: crate::ast::Span::dummy(),
+                        });
+                        new_signed = Some(false);
+                    }
+                    "shortreal" => {
+                        new_w = Some(32);
+                        new_fill = Some(Value::from_f64(0.0));
+                        new_dt = Some(DataType::Real {
+                            kind: crate::ast::types::RealType::ShortReal,
+                            span: crate::ast::Span::dummy(),
+                        });
+                        new_signed = Some(false);
+                    }
+                    "string" => {
+                        new_fill = Some(Value::from_string(""));
+                        new_dt = Some(DataType::Simple {
+                            kind: crate::ast::types::SimpleType::String,
+                            span: crate::ast::Span::dummy(),
+                        });
+                    }
+                    _ => {
+                        if let Some(w) = new_w
+                            && let Some(starts_x) = self.concrete_type_starts_x(&concrete)
+                        {
+                            new_fill = Some(if starts_x {
+                                Value::new(w)
+                            } else {
+                                Value::zero(w)
+                            });
+                        }
+                    }
+                }
+                let is_fixed_scalar = self
+                    .heap
+                    .get(handle)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|inst| inst.extra_fixed_scalar(prop))
+                    .is_some();
+                if is_fixed_scalar {
+                    if let Some(inst) = self.heap.get_mut(handle).and_then(|o| o.as_deref_mut())
+                        && let Some(ec) = inst.extra_fixed_scalar_mut(prop)
+                    {
+                        if let Some(w) = new_w {
+                            ec.elem_width = w;
+                        }
+                        if let Some(fill) = new_fill {
+                            ec.fixed_fill = Some(fill);
+                        }
+                        if let Some(dt) = new_dt {
+                            ec.elem_dt = Some(dt);
+                        }
+                        if let Some(s) = new_signed {
+                            ec.is_signed = s;
+                        }
+                    }
+                } else {
+                    let scoped = format!("{}#{}", handle, storage_prop);
+                    let eff_shape = if let Some((a0, a1, _)) = self.array_2d_opt(&scoped) {
+                        vec![a0, a1]
+                    } else if let Some((s, _)) = self.array_nd_opt(&scoped) {
+                        s.to_vec()
+                    } else {
+                        shape.clone()
+                    };
+                    if let Some(w) = new_w {
+                        if eff_shape.len() == 2 {
+                            if let Some((a, b, _)) = self.array_2d_opt(&scoped) {
+                                class_metadata!(self.module.arrays_2d, insert(scoped.clone(), (a, b, w)));
+                            }
+                        } else if let Some((s, _)) = self.array_nd_opt(&scoped) {
+                            let s = s.to_vec();
+                            class_metadata!(self.module.arrays_nd, insert(scoped.clone(), (s, w)));
+                        }
+                    }
+                    if new_fill.is_some() || new_w.is_some() {
+                        let total: i64 = eff_shape.iter().map(|&(lo, hi)| (hi - lo + 1).max(0)).product();
+                        if total > 0 && total <= 65536 {
+                            let mut idx: Vec<i64> = eff_shape.iter().map(|d| d.0).collect();
+                            'fill: loop {
+                                let mut name = scoped.clone();
+                                for v in &idx {
+                                    name = format!("{}[{}]", name, v);
+                                }
+                                if let Some(w) = new_w {
+                                    self.widths.insert(name.clone(), w);
+                                }
+                                if let Some(fill) = &new_fill {
+                                    self.sig_insert(name, fill.clone());
+                                }
+                                let mut k = eff_shape.len();
+                                loop {
+                                    if k == 0 {
+                                        break 'fill;
+                                    }
+                                    k -= 1;
+                                    idx[k] += 1;
+                                    if idx[k] <= eff_shape[k].1 {
+                                        break;
+                                    }
+                                    idx[k] = eff_shape[k].0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // §8.25: the default specialization and an explicit binding can
             // have equal widths but different state domains (int/integer).
-            for (prop, sig) in &cdef.properties {
+            for (prop, sig) in cdef.properties.iter() {
                 let agg = Self::agg_names_type_param(cdef, prop);
                 if !(agg
                     || sig
@@ -4694,7 +5095,7 @@ impl Simulator {
                     self.seed_class_struct_cells(handle, prop, &su);
                 }
             }
-            for (prop, &(lo, hi, _)) in &cdef.array_properties {
+            for (prop, &(lo, hi, _)) in cdef.array_properties.iter() {
                 if !Self::coll_decl_live(&cdef.name, prop, &hidden) {
                     continue;
                 }
@@ -4735,7 +5136,7 @@ impl Simulator {
                     }
                 }
             }
-            for (prop, (shape, _)) in &cdef.array_nd_properties {
+            for (prop, (shape, _)) in cdef.array_nd_properties.iter() {
                 if !Self::coll_decl_live(&cdef.name, prop, &hidden) {
                     continue;
                 }
@@ -4806,7 +5207,7 @@ impl Simulator {
                     }
                 }
             }
-            for (prop, &(width, _)) in &cdef.queue_properties {
+            for (prop, &(width, _)) in cdef.queue_properties.iter() {
                 if !Self::coll_decl_live(&cdef.name, prop, &hidden) {
                     continue;
                 }
@@ -4938,7 +5339,7 @@ impl Simulator {
         // Value parameters in declaration order: the signature's argument,
         // else the default evaluated against the parameters before it.
         let mut params: HashMap<String, Value> = HashMap::default();
-        for (pname, pdefault) in &cd.param_defaults {
+        for (pname, pdefault) in cd.param_defaults.iter() {
             let v = match arg_of(pname).and_then(|a| self.spec_number_i64(&a)) {
                 Some(n) => Some(n),
                 None => pdefault

@@ -526,3 +526,72 @@ endmodule
     assert_eq!(restored, saved, "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn pending_struct_nbas_preserve_distinct_four_state_entries() {
+    let d = dir("pending_struct");
+    let f = d.join("tb.sv");
+    std::fs::write(
+        &f,
+        r#"module top;
+  typedef struct {logic [3:0] tag; logic [3:0] q[$];} st;
+  st src,a,b;
+  initial begin
+    src.tag=4'b1xz0; src.q='{4'd1,4'd3,4'd5};
+    a<=#5 src;
+    src.tag=4'd7; src.q[1]=4'bz01x; src.q.push_back(4'd9);
+    b<=#7 src;
+    src.q.delete(); src.tag=0;
+    #2 $display("R pending");
+    #4;
+    if (a.tag!==4'b1xz0 || a.q.size()!=3 || a.q[0]!==1 ||
+        a.q[1]!==3 || a.q[2]!==5 || b.q.size()!=0)
+      $fatal(1,"first snapshot");
+    #2;
+    if (b.tag!==7 || b.q.size()!=4 || b.q[0]!==1 ||
+        b.q[1]!==4'bz01x || b.q[2]!==5 || b.q[3]!==9)
+      $fatal(1,"second snapshot");
+    $display("R snapshots PASS");
+  end
+endmodule"#,
+    )
+    .unwrap();
+    let ck = d.join("pending.ckpt");
+    let spec = format!("2,{}", ck.display());
+    let (full, err) = run(&f, &[], &[]);
+    assert_eq!(full, ["R pending", "R snapshots PASS"], "{err}");
+    let (saved, err) = run(&f, &["--save-at", &spec], &[]);
+    assert!(err.contains("saved"), "{err}");
+    assert_eq!(saved, full, "{err}");
+    let (restored, err) = run(&f, &["--restore", ck.to_str().unwrap()], &[]);
+    assert!(err.contains("restored"), "{err}");
+    assert_eq!(restored, full[1..], "{err}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn restored_sample_history_3247() {
+    let d = dir("sample_history");
+    let f = d.join("top.sv");
+    std::fs::write(&f, r#"
+`timescale 1ns/1ns
+module top;
+  logic clk = 0;
+  int n = 0;
+  always #5 clk = ~clk;
+  always @(negedge clk) n <= n + 1;
+  past1: assert property (@(posedge clk) $past(n) == n - 1) else  $display("R %0t past1", $time);
+  past3: assert property (@(posedge clk) $past(n, 3) == n - 3) else  $display("R %0t past3", $time);
+  chang: assert property (@(posedge clk) $changed(n)) else  $display("R %0t changed", $time);
+  initial #200 begin $display("R done"); $finish; end
+endmodule
+"#).unwrap();
+    let ck = d.join("history.ck");
+    let spec = format!("150ns,{}", ck.display());
+    let (saved, err) = run(&f, &["--save-at", &spec], &[]);
+    assert_eq!(saved.last().map(String::as_str), Some("R done"), "{err}");
+    let (restored, err) = run(&f, &["--restore", ck.to_str().unwrap()], &[]);
+    assert!(err.contains("restored"), "{err}");
+    assert_eq!(restored, ["R done"]);
+    std::fs::remove_dir_all(d).unwrap();
+}

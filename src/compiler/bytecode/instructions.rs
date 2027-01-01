@@ -177,6 +177,8 @@ pub enum FmtSeg {
         plus: bool,
         precision: Option<u32>,
     },
+    /// §21.2.1.7: %m consumes no value and reads the executing scope.
+    Scope,
 }
 
 /// Payload of `Insn::FormatWrite`.
@@ -985,6 +987,167 @@ pub enum Insn {
     DynamicBits(RegId, Arc<Expression>),
     InsideEq(RegId, RegId, RegId),
     BitQuery(RegId, RegId, bool), // dest, source, isunknown (otherwise countones)
+    /// §7.6, §7.10: copy a local sequence into an instance queue.
+    CopyLocalQueue(Box<NamePair>), // destination property, source local
+    /// §20.3: method read in the declaring scope's time unit.
+    ScopedTime(RegId, TimeReadKind, i32),
+    /// §15.5: bare instance event, resolved while this is live.
+    TriggerMember(Box<Name>, bool),
+    /// §10.10: a separate local destination and class-handle queue operands.
+    ConcatMemberQueues(Box<(Name, Vec<Name>)>),
+    /// §6.21, §7.4, §7.5, §13.5: an operation on an automatic unpacked array
+    /// of a compiled function activation (a local, or an array formal the
+    /// runtime copies in at entry and back out at return). The elements
+    /// live in the activation's own frame-array slot, not in the
+    /// interpreter's by-name storage. Main executor only: every other
+    /// executor and lowering treats it as unsupported. Kept last for the
+    /// same reason as the instructions above.
+    FrameArray(Box<FrameArrayOp>),
+}
+
+/// One unpacked dimension of a frame array: fixed (`[lo:hi]`, `[n]`) with
+/// `len` elements addressed from `lo`, or dynamic (`[]`) when `len` is 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FrameArrayDim {
+    pub lo: i64,
+    pub len: u32,
+}
+
+impl FrameArrayDim {
+    pub fn is_dynamic(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// The declared shape of a frame array: one or two unpacked dimensions,
+/// and the value an element takes by default (§7.4.6, §7.5.1).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FrameArrayShape {
+    /// Slot in the activation's frame arrays.
+    pub slot: u16,
+    pub outer: FrameArrayDim,
+    pub inner: Option<FrameArrayDim>,
+    pub default: Value,
+    /// The declared name, for diagnostics.
+    pub name: Box<str>,
+}
+
+/// Payload of `Insn::FrameArray`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum FrameArrayOp {
+    /// Give the slot its declared initial value: fixed dimensions filled
+    /// with defaults, dynamic ones empty.
+    Init(FrameArrayShape),
+    /// `dest = a[i]` or `dest = a[i][j]` (full depth only).
+    Load {
+        dest: RegId,
+        i: RegId,
+        j: Option<RegId>,
+        shape: FrameArrayShape,
+    },
+    /// `a[i] = value` or `a[i][j] = value`; the value is already fitted to
+    /// the element type.
+    Store {
+        i: RegId,
+        j: Option<RegId>,
+        value: RegId,
+        shape: FrameArrayShape,
+    },
+    /// `a = new[size]`, or `a[row] = new[size]` for a dynamic inner
+    /// dimension (§7.5.1).
+    New {
+        size: RegId,
+        row: Option<RegId>,
+        shape: FrameArrayShape,
+    },
+    /// `dest = a.size()` or `dest = a[row].size()` (§7.5.2).
+    Size {
+        dest: RegId,
+        row: Option<RegId>,
+        shape: FrameArrayShape,
+    },
+}
+
+impl FrameArrayOp {
+    pub fn shape(&self) -> &FrameArrayShape {
+        match self {
+            FrameArrayOp::Init(s) => s,
+            FrameArrayOp::Load { shape, .. }
+            | FrameArrayOp::Store { shape, .. }
+            | FrameArrayOp::New { shape, .. }
+            | FrameArrayOp::Size { shape, .. } => shape,
+        }
+    }
+
+    /// The register this operation defines, if any.
+    pub fn dest(&self) -> Option<RegId> {
+        match self {
+            FrameArrayOp::Load { dest, .. } | FrameArrayOp::Size { dest, .. } => Some(*dest),
+            _ => None,
+        }
+    }
+
+    /// Every register this operation reads.
+    pub fn read_regs(&self, f: &mut impl FnMut(RegId)) {
+        match self {
+            FrameArrayOp::Init(_) => {}
+            FrameArrayOp::Load { i, j, .. } => {
+                f(*i);
+                if let Some(j) = j {
+                    f(*j);
+                }
+            }
+            FrameArrayOp::Store { i, j, value, .. } => {
+                f(*i);
+                if let Some(j) = j {
+                    f(*j);
+                }
+                f(*value);
+            }
+            FrameArrayOp::New { size, row, .. } => {
+                f(*size);
+                if let Some(r) = row {
+                    f(*r);
+                }
+            }
+            FrameArrayOp::Size { row, .. } => {
+                if let Some(r) = row {
+                    f(*r);
+                }
+            }
+        }
+    }
+
+    /// Every register this operation reads, mutably (register renaming).
+    pub fn read_regs_mut(&mut self, f: &mut impl FnMut(&mut RegId)) {
+        match self {
+            FrameArrayOp::Init(_) => {}
+            FrameArrayOp::Load { i, j, .. } => {
+                f(i);
+                if let Some(j) = j {
+                    f(j);
+                }
+            }
+            FrameArrayOp::Store { i, j, value, .. } => {
+                f(i);
+                if let Some(j) = j {
+                    f(j);
+                }
+                f(value);
+            }
+            FrameArrayOp::New { size, row, .. } => {
+                f(size);
+                if let Some(r) = row {
+                    f(r);
+                }
+            }
+            FrameArrayOp::Size { row, .. } => {
+                if let Some(r) = row {
+                    f(r);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1006,6 +1169,8 @@ pub enum VifAccess {
     Store(RegId, Option<(u32, u32)>),
     Signal,
     Packed(u32, u32),
+    PackedElem(RegId, u32, (i64, i64)),
+    Clocking(String),
     Memory(RegId),
     Function,
 }
@@ -1574,7 +1739,17 @@ impl ConstructObjectData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StaticReceiver {
+    Plain,
+    MemberTypedef(Box<str>),
+    Specialized(Box<str>),
+    /// Specialization text and caller properties passed as live lvalues.
+    SpecializedMembers(Box<str>, Box<[Name]>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallStaticScopedData {
+    pub receiver: StaticReceiver,
     pub dest: RegId,
     pub target: Box<NamePair>,
     pub arg_start: RegId,
@@ -1584,6 +1759,7 @@ impl CallStaticScopedData {
     #[inline]
     pub fn boxed(dest: RegId, target: Box<NamePair>, arg_start: RegId, n_args: u32) -> Box<Self> {
         Box::new(Self {
+            receiver: StaticReceiver::Plain,
             dest,
             target,
             arg_start,
@@ -2227,6 +2403,10 @@ pub enum ArrayOperand {
         elem_signed: bool,
         #[serde(default)]
         elem_two_state: bool,
+        /// §7.4.6, Table 7-1: the element type reads `null` at an invalid
+        /// index (a class handle or chandle), not `'X`.
+        #[serde(default)]
+        elem_null_default: bool,
     },
     Named(String),
 }
@@ -2242,6 +2422,21 @@ impl ArrayOperand {
     pub fn elem_two_state(&self) -> bool {
         match self {
             Self::Dense { elem_two_state, .. } => *elem_two_state,
+            Self::Named(_) => false,
+        }
+    }
+
+    /// §7.4.6, Table 7-1: whether an invalid-index element read is the
+    /// all-zero value — a 2-state element's `'0` or a handle element's
+    /// `null` — rather than `'X`.
+    #[inline(always)]
+    pub fn elem_miss_is_zero(&self) -> bool {
+        match self {
+            Self::Dense {
+                elem_two_state,
+                elem_null_default,
+                ..
+            } => *elem_two_state || *elem_null_default,
             Self::Named(_) => false,
         }
     }
@@ -2632,7 +2827,7 @@ impl Insn {
             // The collection-return hand-off reads a contiguous arg range
             // (no rebasing needed beyond the range itself — the base is an
             // absolute slot like CallFreeFunction's).
-            RetCollection(_, _) => {}
+            RetCollection(_, _) | CopyLocalQueue(_) => {}
             RangeSelectW(d) => {
                 d.dest += rb;
                 d.base += rb;
@@ -2714,11 +2909,15 @@ impl Insn {
             | QualViolation(..)
             | QualCheck(..)
             | EvalExprFallback(..)
+            | ScopedTime(..)
+            | ConcatMemberQueues(..)
+            | TriggerMember(..)
             | TimeRead(..)
             | RealMath(..)
             | NbaAssignDelayedReg(..)
             | LoadVifSignal(..)
-            | FormatWrite(..) => return false,
+            | FormatWrite(..)
+            | FrameArray(..) => return false,
         }
         true
     }
@@ -2810,6 +3009,7 @@ pub fn insn_opcode_name(i: &Insn) -> &'static str {
         Insn::ForeachKeys(..) => "FeKeys",
         Insn::ForeachNext(..) => "FeNext",
         Insn::RetCollection(..) => "RetColl",
+        Insn::CopyLocalQueue(..) => "CopyQueue",
         Insn::AssignPendingColl(..) => "AssignPC",
         Insn::QueuePop(..) => "QueuePop",
         Insn::StoreDynElem(..) => "StoreDynElem",
@@ -2859,6 +3059,9 @@ pub fn insn_opcode_name(i: &Insn) -> &'static str {
         Insn::StmtFallback(..) => "Fallback",
         Insn::InitLocalColl(..) => "InitColl",
         Insn::EvalExprFallback(..) => "EvalExpr",
+        Insn::ScopedTime(..) => "ScopedTime",
+        Insn::ConcatMemberQueues(..) => "ConcatMemberQueues",
+        Insn::TriggerMember(..) => "TriggerMember",
         Insn::TimeRead(..) => "TimeRead",
         Insn::RealMath(..) => "RealMath",
         Insn::NbaAssignDelayedReg(..) => "NbaDlyReg",
@@ -2872,5 +3075,6 @@ pub fn insn_opcode_name(i: &Insn) -> &'static str {
         Insn::BitQuery(..) => "BitQuery",
         Insn::LoadVifSignal(..) => "LoadVifSignal",
         Insn::FormatWrite(..) => "FormatWrite",
+        Insn::FrameArray(..) => "FrameArray",
     }
 }

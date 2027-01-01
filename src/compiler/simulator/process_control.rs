@@ -271,6 +271,21 @@ impl Simulator {
         if self.suspended_pids.contains(&pid) || self.killed_pids.contains(&pid) {
             return; // already suspended or killed — no effect
         }
+        // An event list with class events (§9.4.2) has a waiter for each kind
+        // of term.
+        if let Some(continuation) = self.instance_event_waiters.linked_continuation(pid) {
+            self.end_linked_wait(pid);
+            self.suspended_pids.insert(pid);
+            self.suspended_proc_info.insert(
+                pid,
+                SuspendedProc {
+                    continuation,
+                    original_delay_expiry: None,
+                    event_waiter: None,
+                },
+            );
+            return;
+        }
         // Try to extract the process from wherever it's parked.
         // 1) Delay (event_queue)
         if let Some((expiry, stmts)) = self.event_queue.remove_pid(pid) {
@@ -280,6 +295,7 @@ impl Simulator {
                 SuspendedProc {
                     continuation: stmts,
                     original_delay_expiry: Some(expiry),
+                    event_waiter: None,
                 },
             );
             return;
@@ -290,8 +306,9 @@ impl Simulator {
             self.suspended_proc_info.insert(
                 pid,
                 SuspendedProc {
-                    continuation: waiter.continuation,
+                    continuation: waiter.continuation.clone(),
                     original_delay_expiry: None,
+                    event_waiter: Some(Box::new(waiter)),
                 },
             );
             return;
@@ -307,6 +324,7 @@ impl Simulator {
                 SuspendedProc {
                     continuation: stmts,
                     original_delay_expiry: None,
+                    event_waiter: None,
                 },
             );
             return;
@@ -325,6 +343,7 @@ impl Simulator {
                 SuspendedProc {
                     continuation: stmts,
                     original_delay_expiry: None,
+                    event_waiter: None,
                 },
             );
             return;
@@ -338,6 +357,7 @@ impl Simulator {
                 SuspendedProc {
                     continuation: stmts,
                     original_delay_expiry: Some(self.time), // #0 — expired immediately
+                    event_waiter: None,
                 },
             );
             return;
@@ -350,6 +370,7 @@ impl Simulator {
                 SuspendedProc {
                     continuation: waiter.cont,
                     original_delay_expiry: None,
+                    event_waiter: None,
                 },
             );
             return;
@@ -361,6 +382,7 @@ impl Simulator {
                 SuspendedProc {
                     continuation: waiter.cont,
                     original_delay_expiry: None,
+                    event_waiter: None,
                 },
             );
             return;
@@ -405,6 +427,7 @@ impl Simulator {
                 SuspendedProc {
                     continuation: pc.resume_at(next_idx),
                     original_delay_expiry: None,
+                    event_waiter: None,
                 },
             );
         }
@@ -413,8 +436,37 @@ impl Simulator {
 
     /// §9.7 `resume()`: restart a previously suspended process.
     pub(super) fn proc_resume(&mut self, pid: usize) {
-        if let Some(info) = self.suspended_proc_info.remove(&pid) {
+        if let Some(mut info) = self.suspended_proc_info.remove(&pid) {
             self.suspended_pids.remove(&pid);
+            // §9.7: a process suspended while waiting on an event control
+            // is resensitized to that control on resume; it does not run
+            // past the wait. Refresh every baseline to the value at resume
+            // so an edge/trigger during suspension is lost, then re-park.
+            if let Some(mut waiter) = info.event_waiter.take() {
+                waiter.parked_time = self.time;
+                for (i, sid) in waiter.resolved_sensitivities.iter().enumerate() {
+                    let bits = self.term_raw_bits(sid.signal_id);
+                    if i < waiter.captured_prev.len() {
+                        waiter.captured_prev[i] = bits;
+                    }
+                    if i < waiter.arm_bits.len() {
+                        waiter.arm_bits[i] = bits;
+                    }
+                    if i < waiter.captured_prev_wide.len() {
+                        waiter.captured_prev_wide[i] = self.term_wide_value(sid.signal_id);
+                    }
+                }
+                // §9.4.2: resume in the waiting process's scope. An index
+                // may now select another cell, and an operand transition
+                // alone need not change the expression's value.
+                if let Some(ctx) = &waiter.value_ctx {
+                    let saved = self.name_resolve_hint.replace(ctx.scope.clone());
+                    self.rebase_value_terms(&mut waiter);
+                    self.name_resolve_hint.replace(saved);
+                }
+                self.park_event_waiter(*waiter);
+                return;
+            }
             // LRM §9.7: if suspended while WAITING on a delay, resensitize.
             // If the original delay has transpired, continue immediately.
             let schedule_time = match info.original_delay_expiry {
@@ -624,6 +676,7 @@ impl Simulator {
             .chain(ctx.block_scope_saves.iter().map(|save| &save.dyn_shadowed))
             .flatten()
             .map(|(_, key)| key)
+            .chain(ctx.queue_frame_saves.iter().flatten().filter_map(|(_, s)| s.owner.as_ref()))
             .filter(|key| {
                 key.starts_with('@') && !inherited.is_some_and(|keys| keys.contains(*key))
             })

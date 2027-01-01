@@ -3,8 +3,8 @@
 //! name of several parts drops the first ones it does not find, so where the
 //! module has a variable `d` of its own, `cb.d` of a clocking block (§14.4),
 //! `S::d` of a class (§8.9), `vif.d` of a virtual interface (§25.9) and an
-//! enum method without parentheses (`st.next`, §6.19.5) came out as `d`
-//! (issue #700). The interpreter evaluates such a boolean. In each design
+//! enum method without parentheses (`st.next`, §6.19.5) came out as `d`.
+//! The interpreter evaluates such a boolean. In each design
 //! the variable is quiet for the first ticks, which are the ones that are
 //! checked against the interpreter, and differs from what the name means
 //! after them. The names that are the path of a variable stay compiled.
@@ -13,7 +13,7 @@ use super::sva_leaf_code::{
     MODES, assert_evals_add_up, assert_no_divergence, counter, design_dir, refused, run_in, t_lines,
 };
 
-/// The example of issue #700: the samples of a block of the module and of
+/// The samples of a block of the module and of
 /// one in an interface instance.
 const TWO_BLOCKS: &str = r#"
 interface bus_if (input logic ck2);
@@ -336,7 +336,8 @@ fn names_that_are_no_path_go_to_the_interpreter() {
     want.extend(rows((0..4).map(|k| format!("u{k}")), 395, 0));
     let left = [
         ("clocking_variable", 22),
-        ("other_name", 6),
+        ("not_a_variable", 4),
+        ("other_name", 2),
         ("rooted_name", 2),
         ("select_range", 2),
         ("shape", 2),

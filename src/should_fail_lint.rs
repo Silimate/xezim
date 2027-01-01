@@ -14,8 +14,8 @@
 use xezim_core::SourceDefinition;
 use xezim_core::Value;
 use xezim_core::ast::decl::{
-    ClassDeclaration, ClassItem, ClassMethodKind, ClassQualifier, ModuleItem, ParameterDeclaration,
-    ParameterKind, TypedefDeclaration,
+    ClassDeclaration, ClassItem, ClassMethodKind, ClassQualifier, MethodSpecifier, ModuleItem,
+    ParameterDeclaration, ParameterKind, TypedefDeclaration,
 };
 use xezim_core::ast::module::ModuleDeclaration;
 use xezim_core::ast::expr::{
@@ -145,7 +145,7 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 check_proc_net_assign(&m.name.name, &m.ports, &m.items, elab, &mut errs, &mut warns);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_this_in_module(&m.name.name, &m.items, &mut errs);
-                check_unpacked_pattern_counts(&m.items, &mut errs);
+                check_unpacked_pattern_counts(&m.items, elab, &mut errs);
                 check_stream_widths(&m.items, scope, &mut errs);
                 check_wildcard_cmp(&m.items, elab, &mut errs);
                 check_continuous_assign_ops(&m.items, &mut errs);
@@ -202,7 +202,7 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 check_contextless_tagged(&m.items, &mut errs);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_this_in_module(&m.name.name, &m.items, &mut errs);
-                check_unpacked_pattern_counts(&m.items, &mut errs);
+                check_unpacked_pattern_counts(&m.items, elab, &mut errs);
                 if unit.elaborated {
                     check_instantiations(&m.items, &port_map, &mut errs);
                     check_implicit_ports(
@@ -255,7 +255,7 @@ pub fn lint_design(defs: &[&SourceDefinition], elab: &ElaboratedModule) -> LintR
                 check_program_items(&m.items, &mut errs);
                 check_monitor_automatic(&m.items, &mut errs);
                 check_this_in_module(&m.name.name, &m.items, &mut errs);
-                check_unpacked_pattern_counts(&m.items, &mut errs);
+                check_unpacked_pattern_counts(&m.items, elab, &mut errs);
                 if unit.elaborated {
                     check_instantiations(&m.items, &port_map, &mut errs);
                     check_implicit_ports(
@@ -357,6 +357,35 @@ fn check_unit<'a>(
         check_struct_pattern_coverage(unit_typedefs, u.items, elab, errs);
     }
     check_array_pattern_index_keys(u.items, elab, errs);
+    // §6.19: a const variable has a run-time initializer, unlike a
+    // parameter or an earlier enumeration constant. Check declarations
+    // in this unit only, before folding can erase the distinction.
+    let const_vars: HashSet<_> = u.items.iter().filter_map(|item| match item {
+        ModuleItem::DataDeclaration(d) if d.const_kw => Some(&d.declarators),
+        _ => None,
+    }).flatten().map(|v| v.name.name.as_str()).collect();
+    if !const_vars.is_empty() {
+        for item in u.items {
+            let ty = match item {
+                ModuleItem::DataDeclaration(d) => &d.data_type,
+                ModuleItem::TypedefDeclaration(t) => &t.data_type,
+                ModuleItem::NetDeclaration(n) => &n.data_type,
+                _ => continue,
+            };
+            let DataType::Enum(en) = ty else { continue };
+            for member in &en.members {
+                let Some(expr) = &member.init else { continue };
+                let mut names = Vec::new();
+                collect_idents(expr, &mut names);
+                if let Some(name) = names.iter().find(|n| const_vars.contains(n.as_str())) {
+                    errs.push(format!(
+                        "enum member '{}' initializer reads const variable '{name}' (IEEE 1800-2023 §6.19)",
+                        member.name.name
+                    ));
+                }
+            }
+        }
+    }
     for item in u.items {
         if let ModuleItem::DataDeclaration(d) = item {
             for v in &d.declarators {
@@ -404,7 +433,8 @@ fn check_unit<'a>(
     check_udp_instance_delays(udp_names, u.items, errs);
     check_member_access_roots(u.items, errs);
     check_event_arguments(u.items, elab, errs);
-    check_subroutine_range_idents(u.items, is_top, pkg_names, elab, errs);
+    check_subroutine_range_idents(&classes, u.items, is_top, pkg_names, elab, errs);
+    check_module_method_specifiers(u.items, errs);
     check_param_override_idents(u.items, is_top, pkg_names, elab, errs);
     check_cont_assign_rhs_names(u.ports, u.items, is_top, pkg_names, elab, errs);
     check_nonansi_ports_declared(u.name, u.ports, u.items, errs);
@@ -429,8 +459,9 @@ fn check_items_in_scopes<'a>(
     let scoped = &views.scoped;
     let views = if scope.top { &[][..] } else { views.of(name) };
     if views.is_empty() {
+        let decl_dirs = packed_decl_dirs(items, scope);
         for it in items {
-            check_module_item(it, scope, local_types, classes, true, errs);
+            check_module_item(it, scope, local_types, classes, &decl_dirs, true, errs);
         }
         return;
     }
@@ -438,8 +469,9 @@ fn check_items_in_scopes<'a>(
     let mut found = Vec::new();
     for view in views {
         let scope = ConstScope::instance(scope.elab, view, scoped);
+        let decl_dirs = packed_decl_dirs(items, scope);
         for it in items {
-            check_module_item(it, scope, local_types, classes, true, &mut found);
+            check_module_item(it, scope, local_types, classes, &decl_dirs, true, &mut found);
         }
         for e in found.drain(..) {
             if seen.insert(e.clone()) {
@@ -459,6 +491,7 @@ fn check_module_item<'a>(
     scope: ConstScope,
     local_types: &std::collections::HashSet<String>,
     classes: &HashMap<&'a str, &'a ClassDeclaration>,
+    decl_dirs: &std::collections::HashMap<String, Option<bool>>,
     live: bool,
     errs: &mut Vec<String>,
 ) {
@@ -501,20 +534,32 @@ fn check_module_item<'a>(
         }
         ModuleItem::AlwaysConstruct(a) => {
             if live {
-                for_each_stmt_expr(&a.stmt, &mut |e| check_zero_slice(e, scope, errs));
+                for_each_stmt_expr(&a.stmt, &mut |e| {
+                    check_zero_slice(e, scope, errs);
+                    check_reversed_part_select(e, scope, decl_dirs, errs);
+                });
             }
             check_always_has_timing_control(a, scope.elab, errs);
         }
         ModuleItem::InitialConstruct(i) => {
             if live {
-                for_each_stmt_expr(&i.stmt, &mut |e| check_zero_slice(e, scope, errs));
+                for_each_stmt_expr(&i.stmt, &mut |e| {
+                    check_zero_slice(e, scope, errs);
+                    check_reversed_part_select(e, scope, decl_dirs, errs);
+                });
             }
         }
         ModuleItem::ContinuousAssign(ca) => {
             if live {
                 for (l, r) in &ca.assignments {
-                    for_each_expr(l, &mut |e| check_zero_slice(e, scope, errs));
-                    for_each_expr(r, &mut |e| check_zero_slice(e, scope, errs));
+                    for_each_expr(l, &mut |e| {
+                        check_zero_slice(e, scope, errs);
+                        check_reversed_part_select(e, scope, decl_dirs, errs);
+                    });
+                    for_each_expr(r, &mut |e| {
+                        check_zero_slice(e, scope, errs);
+                        check_reversed_part_select(e, scope, decl_dirs, errs);
+                    });
                 }
             }
         }
@@ -525,7 +570,7 @@ fn check_module_item<'a>(
         // the library resolver's).
         ModuleItem::GenerateRegion(gr) => {
             for it in &gr.items {
-                check_module_item(it, scope, local_types, classes, live, errs);
+                check_module_item(it, scope, local_types, classes, decl_dirs, live, errs);
             }
         }
         ModuleItem::GenerateIf(gi) => {
@@ -547,19 +592,19 @@ fn check_module_item<'a>(
                 };
                 taken |= this_live;
                 for it in items {
-                    check_module_item(it, scope, local_types, classes, this_live, errs);
+                    check_module_item(it, scope, local_types, classes, decl_dirs, this_live, errs);
                 }
             }
         }
         ModuleItem::GenerateFor(gf) => {
             for it in &gf.items {
-                check_module_item(it, scope, local_types, classes, live, errs);
+                check_module_item(it, scope, local_types, classes, decl_dirs, live, errs);
             }
         }
         ModuleItem::GenerateCase(gc) => {
             for arm in &gc.arms {
                 for it in &arm.items {
-                    check_module_item(it, scope, local_types, classes, false, errs);
+                    check_module_item(it, scope, local_types, classes, decl_dirs, false, errs);
                 }
             }
         }
@@ -1504,6 +1549,18 @@ impl<'a> ConstScope<'a> {
         }
     }
 
+    /// §11.5.1, §11.6: range bounds are self-determined. The plain
+    /// integer folder verifies visibility but can lose signed literal
+    /// widths and carries that wrap inside a narrow expression.
+    fn range_label(&self, e: &Expression) -> Option<i64> {
+        self.value(e)?;
+        let v = xezim_core::elaborate::eval_const_expr_val_env(e, &self.params());
+        if v.is_real || v.has_xz() || v.width > 64 {
+            return None;
+        }
+        v.to_i64()
+    }
+
     /// The width of `dt`, 0 when it is not known here.
     fn type_width(&self, dt: &DataType) -> u32 {
         let bound_known = |e: &Expression| match self.inst {
@@ -1623,6 +1680,162 @@ fn width_is_confident(e: &Expression, scope: ConstScope) -> bool {
                 || params.contains_key(&format!("{b}::{}", member.name))
         }
         _ => false,
+    }
+}
+
+
+/// §11.5.1: the direction of the outermost packed dimension of each
+/// plainly declared variable/net/port of a definition: `Some(true)` for a
+/// descending range (`logic [7:0] v`), `Some(false)` for ascending
+/// (`logic [0:7] v`), `None` when the direction is not known here or a
+/// part-select of the name is not a bit part-select (an unpacked array,
+/// whose `[lo:hi]` is an array slice). A name declared with conflicting
+/// directions (generate copies) is `None`.
+fn packed_decl_dirs(
+    items: &[ModuleItem],
+    scope: ConstScope,
+) -> std::collections::HashMap<String, Option<bool>> {
+    fn dir_of(dt: &DataType, scope: ConstScope, depth: u32) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        // §7.4: a typedef may supply the unpacked dimension even
+        // when the variable declarator has none. Its slice selects
+        // elements, not bits of the packed element type.
+        if let DataType::TypeReference { name, .. } = dt
+            && typedef_dim_count(scope.elab, &name.name.name) != 0
+        {
+            return None;
+        }
+        let dims = packed_dims_of(dt);
+        if let Some(PackedDimension::Range { left, right, .. }) = dims.first() {
+            return match (scope.range_label(left), scope.range_label(right)) {
+                (Some(l), Some(r)) if l != r => Some(l > r),
+                _ => None,
+            };
+        }
+        match dt {
+            DataType::IntegerAtom { .. } => Some(true),
+            DataType::TypeReference { name, .. } => scope
+                .elab
+                .typedef_types
+                .get(&name.name.name)
+                .and_then(|td| dir_of(td, scope, depth + 1)),
+            _ => None,
+        }
+    }
+    fn add(
+        out: &mut std::collections::HashMap<String, Option<bool>>,
+        name: &str,
+        dir: Option<bool>,
+    ) {
+        match out.get(name) {
+            None => {
+                out.insert(name.to_string(), dir);
+            }
+            Some(prev) if *prev != dir => {
+                out.insert(name.to_string(), None);
+            }
+            _ => {}
+        }
+    }
+    fn walk(
+        items: &[ModuleItem],
+        scope: ConstScope,
+        out: &mut std::collections::HashMap<String, Option<bool>>,
+    ) {
+        for it in items {
+            match it {
+                ModuleItem::DataDeclaration(d) => {
+                    let dir = dir_of(&d.data_type, scope, 0);
+                    for decl in &d.declarators {
+                        add(
+                            out,
+                            &decl.name.name,
+                            if decl.dimensions.is_empty() { dir } else { None },
+                        );
+                    }
+                }
+                ModuleItem::NetDeclaration(d) => {
+                    let dir = dir_of(&d.data_type, scope, 0);
+                    for decl in &d.declarators {
+                        add(
+                            out,
+                            &decl.name.name,
+                            if decl.dimensions.is_empty() { dir } else { None },
+                        );
+                    }
+                }
+                ModuleItem::PortDeclaration(d) => {
+                    let dir = dir_of(&d.data_type, scope, 0);
+                    for decl in &d.declarators {
+                        add(
+                            out,
+                            &decl.name.name,
+                            if decl.dimensions.is_empty() { dir } else { None },
+                        );
+                    }
+                }
+                ModuleItem::GenerateRegion(g) => walk(&g.items, scope, out),
+                ModuleItem::GenerateIf(g) => {
+                    for (_, branch) in &g.branches {
+                        walk(branch, scope, out);
+                    }
+                }
+                ModuleItem::GenerateFor(g) => walk(&g.items, scope, out),
+                ModuleItem::GenerateCase(g) => {
+                    for arm in &g.arms {
+                        walk(&arm.items, scope, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    walk(items, scope, &mut out);
+    out
+}
+
+/// §11.5.1: in a non-indexed part-select `v[msb:lsb]` the first bound
+/// shall address a more significant bit than the second, so on a
+/// descending vector the first bound is the larger label and on an
+/// ascending vector the smaller. `v[3:5]` on `logic [7:0] v` is illegal
+/// (and was accepted, reading bits 5..3); on `logic [0:7] v` it is the
+/// legal spelling. Equal bounds (`v[3:3]`) are left alone.
+fn check_reversed_part_select(
+    e: &Expression,
+    scope: ConstScope,
+    decl_dirs: &std::collections::HashMap<String, Option<bool>>,
+    errs: &mut Vec<String>,
+) {
+    let ExprKind::RangeSelect(rs) = &e.kind else {
+        return;
+    };
+    if !matches!(rs.kind, RangeKind::Constant) {
+        return;
+    }
+    let ExprKind::Ident(h) = &rs.expr.kind else {
+        return;
+    };
+    if h.path.len() != 1 || !h.path[0].selects.is_empty() {
+        return;
+    }
+    let name = &h.path[0].name.name;
+    let Some(Some(descending)) = decl_dirs.get(name) else {
+        return;
+    };
+    if !width_is_confident(&rs.left, scope) || !width_is_confident(&rs.right, scope) {
+        return;
+    }
+    let (Some(l), Some(r)) = (scope.range_label(&rs.left), scope.range_label(&rs.right)) else {
+        return;
+    };
+    if (*descending && l < r) || (!*descending && l > r) {
+        errs.push(format!(
+            "part-select '{name}[{l}:{r}]' has its bounds in the wrong order for the \
+             declared range of '{name}' (LRM 1800-2017 §11.5.1)"
+        ));
     }
 }
 
@@ -2290,6 +2503,15 @@ fn check_enum_values(et: &EnumType, scope: ConstScope, errs: &mut Vec<String>) {
 /// §8.20: a `pure virtual` method (or any method qualified `pure`) is legal
 /// only inside a *virtual* (abstract) class or an interface class. A concrete
 /// class declaring one is an error.
+fn push_class_span_err(
+    elab: &ElaboratedModule,
+    span: xezim_core::ast::Span,
+    errs: &mut Vec<String>,
+    msg: String,
+) {
+    errs.push(xezim_core::elaborate::span_error(elab, span, &msg));
+}
+
 fn check_class(
     c: &ClassDeclaration,
     classes: &HashMap<&str, &ClassDeclaration>,
@@ -2312,11 +2534,16 @@ fn check_class(
                 let pure = m.qualifiers.contains(&ClassQualifier::Pure)
                     || matches!(m.kind, ClassMethodKind::PureVirtual(_));
                 if pure {
-                    errs.push(format!(
-                        "class '{}': a pure virtual method is illegal in a non-virtual, \
-                         non-interface class (LRM 1800-2017 §8.20)",
-                        c.name.name
-                    ));
+                    push_class_span_err(
+                        elab,
+                        m.span,
+                        errs,
+                        format!(
+                            "class '{}': a pure virtual method is illegal in a non-virtual, \
+                             non-interface class (LRM 1800-2017 §8.20)",
+                            c.name.name
+                        ),
+                    );
                     break;
                 }
             }
@@ -2333,11 +2560,16 @@ fn check_class(
             && ((ext.scopes.is_empty() && !classes.contains_key("process"))
                 || (ext.scopes.len() == 1 && ext.scopes[0].name == "std"));
         if is_std_proc {
-            errs.push(format!(
-                "class '{}': it is illegal to extend the built-in 'process' class \
-                 (IEEE 1800-2023 §9.7)",
-                c.name.name
-            ));
+            push_class_span_err(
+                elab,
+                ext.span,
+                errs,
+                format!(
+                    "class '{}': it is illegal to extend the built-in 'process' class \
+                     (IEEE 1800-2023 §9.7)",
+                    c.name.name
+                ),
+            );
         }
     }
     // §8.10: a static method cannot access non-static members by bare name.
@@ -2394,84 +2626,196 @@ fn check_class(
         // class methods.
         match item {
             ClassItem::Property(p) => {
-                check_dup_qualifiers(&c.name.name, &p.qualifiers, errs);
+                check_dup_qualifiers(&c.name.name, &p.qualifiers, elab, p.span, errs);
                 let has_local = p.qualifiers.contains(&ClassQualifier::Local);
                 let has_prot = p.qualifiers.contains(&ClassQualifier::Protected);
                 if has_local && has_prot {
-                    errs.push(format!(
-                        "class '{}': property cannot be both 'local' and 'protected' \
-                         (IEEE 1800-2023 §8.3, §8.18)",
-                        c.name.name
-                    ));
+                    push_class_span_err(
+                        elab,
+                        p.span,
+                        errs,
+                        format!(
+                            "class '{}': property cannot be both 'local' and 'protected' \
+                             (IEEE 1800-2023 §8.3, §8.18)",
+                            c.name.name
+                        ),
+                    );
                 }
                 if p.qualifiers.contains(&ClassQualifier::Rand)
                     && p.qualifiers.contains(&ClassQualifier::Randc)
                 {
-                    errs.push(format!(
-                        "class '{}': property cannot be both 'rand' and 'randc' \
-                         (IEEE 1800-2023 §8.3, §18.4)",
-                        c.name.name
-                    ));
+                    push_class_span_err(
+                        elab,
+                        p.span,
+                        errs,
+                        format!(
+                            "class '{}': property cannot be both 'rand' and 'randc' \
+                             (IEEE 1800-2023 §8.3, §18.4)",
+                            c.name.name
+                        ),
+                    );
                 }
                 if p.qualifiers.contains(&ClassQualifier::Pure)
                     || p.qualifiers.contains(&ClassQualifier::Extern)
                 {
-                    errs.push(format!(
-                        "class '{}': property cannot have 'pure' or 'extern' qualifier \
-                         (IEEE 1800-2023 §8.3)",
-                        c.name.name
-                    ));
+                    push_class_span_err(
+                        elab,
+                        p.span,
+                        errs,
+                        format!(
+                            "class '{}': property cannot have 'pure' or 'extern' qualifier \
+                             (IEEE 1800-2023 §8.3)",
+                            c.name.name
+                        ),
+                    );
+                }
+                if let DataType::IntegerVector { dimensions, .. }
+                | DataType::TypeReference { dimensions, .. } = &p.data_type
+                {
+                    let mut uses_super = false;
+                    for d in dimensions {
+                        if let xezim_core::ast::types::PackedDimension::Range { left, right, .. } =
+                            d
+                        {
+                            for_each_expr(left, &mut |x| uses_super |= expr_is_super(x));
+                            for_each_expr(right, &mut |x| uses_super |= expr_is_super(x));
+                        }
+                    }
+                    if uses_super {
+                        push_class_span_err(
+                            elab,
+                            p.span,
+                            errs,
+                            format!(
+                                "class '{}': 'super' cannot be used in a property's packed dimension \
+                                 (IEEE 1800-2023 §8.5, §8.15)",
+                                c.name.name
+                            ),
+                        );
+                    }
                 }
             }
             ClassItem::Method(m) => {
-                check_dup_qualifiers(&c.name.name, &m.qualifiers, errs);
+                check_dup_qualifiers(&c.name.name, &m.qualifiers, elab, m.span, errs);
                 let has_local = m.qualifiers.contains(&ClassQualifier::Local);
                 let has_prot = m.qualifiers.contains(&ClassQualifier::Protected);
                 if has_local && has_prot {
-                    errs.push(format!(
-                        "class '{}': method cannot be both 'local' and 'protected' \
-                         (IEEE 1800-2023 §8.3, §8.18)",
-                        c.name.name
-                    ));
+                    push_class_span_err(
+                        elab,
+                        m.span,
+                        errs,
+                        format!(
+                            "class '{}': method cannot be both 'local' and 'protected' \
+                             (IEEE 1800-2023 §8.3, §8.18)",
+                            c.name.name
+                        ),
+                    );
                 }
                 if m.qualifiers.contains(&ClassQualifier::Static)
                     && m.qualifiers.contains(&ClassQualifier::Virtual)
                 {
-                    errs.push(format!(
-                        "class '{}': method cannot be both 'static' and 'virtual' \
-                         (IEEE 1800-2023 §8.3, §8.10)",
-                        c.name.name
-                    ));
+                    push_class_span_err(
+                        elab,
+                        m.span,
+                        errs,
+                        format!(
+                            "class '{}': method cannot be both 'static' and 'virtual' \
+                             (IEEE 1800-2023 §8.3, §8.10)",
+                            c.name.name
+                        ),
+                    );
                 }
                 if m.qualifiers.contains(&ClassQualifier::Rand)
                     || m.qualifiers.contains(&ClassQualifier::Randc)
                 {
-                    errs.push(format!(
-                        "class '{}': method cannot have 'rand' or 'randc' qualifier \
-                         (IEEE 1800-2023 §8.3)",
-                        c.name.name
-                    ));
+                    push_class_span_err(
+                        elab,
+                        m.span,
+                        errs,
+                        format!(
+                            "class '{}': method cannot have 'rand' or 'randc' qualifier \
+                             (IEEE 1800-2023 §8.3)",
+                            c.name.name
+                        ),
+                    );
                 }
-                let (mname, specifier) = match &m.kind {
+                let (mname, specifier, lifetime) = match &m.kind {
                     ClassMethodKind::Function(f)
                     | ClassMethodKind::PureVirtual(f)
-                    | ClassMethodKind::Extern(f) => (f.name.name.name.as_str(), f.specifier),
-                    ClassMethodKind::Task(t) => (t.name.name.name.as_str(), t.specifier),
+                    | ClassMethodKind::Extern(f) => {
+                        (f.name.name.name.as_str(), f.specifier, f.lifetime)
+                    }
+                    ClassMethodKind::Task(t) => (t.name.name.name.as_str(), t.specifier, t.lifetime),
                 };
+                if matches!(m.kind, ClassMethodKind::Function(_))
+                    && matches!(lifetime, Some(xezim_core::ast::types::Lifetime::Static))
+                {
+                    push_class_span_err(
+                        elab,
+                        m.span,
+                        errs,
+                        format!(
+                            "class '{}': method '{}' cannot have 'static' lifetime \
+                             (IEEE 1800-2023 §8.6)",
+                            c.name.name, mname
+                        ),
+                    );
+                }
                 let is_virt = m.qualifiers.contains(&ClassQualifier::Virtual);
                 if let Some(spec) = specifier {
-                    if spec.is_initial() && !is_virt {
-                        errs.push(format!(
-                            "class '{}': ':initial' specifier on method '{}' requires \
-                             'virtual' (IEEE 1800-2023 §8.20.5)",
-                            c.name.name, mname
-                        ));
-                    } else if (spec.is_extends() || spec.is_final()) && !is_virt && !has_base {
-                        errs.push(format!(
-                            "class '{}': method specifier on non-virtual method '{}' \
-                             requires a base class or 'virtual' (IEEE 1800-2023 §8.20.5)",
-                            c.name.name, mname
-                        ));
+                    // §8.20 / §8.20.5: `:final` never requires `virtual` nor
+                    // a base — a root class may declare a non-virtual :final
+                    // method. `:initial` never requires `virtual` either (it
+                    // defines a method for the first time). Only `:extends`
+                    // requires either, since it must override an ancestor's
+                    // virtual method (checked in class_checks.rs).
+                    if spec.is_extends() && !is_virt && !has_base {
+                        push_class_span_err(
+                            elab,
+                            m.span,
+                            errs,
+                            format!(
+                                "class '{}': ':extends' on method '{}' requires a base class \
+                                 or 'virtual' (IEEE 1800-2023 §8.20.5)",
+                                c.name.name, mname
+                            ),
+                        );
+                    }
+                    // §8.20: `pure virtual function :final` is illegal — a
+                    // final method cannot later be overridden, so declaring it
+                    // pure virtual is contradictory.
+                    let pure = m.qualifiers.contains(&ClassQualifier::Pure)
+                        || matches!(m.kind, ClassMethodKind::PureVirtual(_));
+                    if spec.is_final() && pure {
+                        push_class_span_err(
+                            elab,
+                            m.span,
+                            errs,
+                            format!(
+                                "class '{}': 'pure virtual function :final' is illegal; a final \
+                                 method cannot be pure virtual (IEEE 1800-2023 §8.20)",
+                                c.name.name
+                            ),
+                        );
+                    }
+                    if c.is_interface {
+                        let label = match spec {
+                            MethodSpecifier::Final => ":final",
+                            MethodSpecifier::Extends => ":extends",
+                            MethodSpecifier::Initial => ":initial",
+                            MethodSpecifier::FinalExtends => ":final :extends",
+                            MethodSpecifier::FinalInitial => ":final :initial",
+                        };
+                        push_class_span_err(
+                            elab,
+                            m.span,
+                            errs,
+                            format!(
+                                "class '{}': method override specifier '{}' on an interface \
+                                 class method is illegal (IEEE 1800-2023 §8.26.2)",
+                                c.name.name, label
+                            ),
+                        );
                     }
                 }
             }
@@ -2523,6 +2867,31 @@ fn check_class(
                             c.name.name
                         ));
                     }
+                }
+                let mut bad_super_super = false;
+                for st in items {
+                    for_each_stmt_expr(st, &mut |e| {
+                        for_each_expr(e, &mut |x| {
+                            if let ExprKind::MemberAccess(ma) = &x.kind
+                                && ma.member.name == "super"
+                                && expr_is_super(&ma.expr)
+                            {
+                                bad_super_super = true;
+                            } else if let ExprKind::Ident(h) = &x.kind
+                                && h.path.len() >= 2
+                                && h.path[0].name.name == "super"
+                                && h.path[1].name.name == "super"
+                            {
+                                bad_super_super = true;
+                            }
+                        });
+                    });
+                }
+                if bad_super_super {
+                    errs.push(format!(
+                        "class '{}': 'super.super' is illegal (IEEE 1800-2023 §8.15)",
+                        c.name.name
+                    ));
                 }
                 if !is_ctor {
                     let mut bad_super_new = false;
@@ -2650,6 +3019,18 @@ fn check_class(
             // value (`return expr;`) is illegal and rejected by the reference
             // simulator.
             if is_new {
+                if m.qualifiers.contains(&ClassQualifier::Static) {
+                    errs.push(format!(
+                        "class '{}': constructor 'new' cannot be 'static' (IEEE 1800-2023 §8.7)",
+                        c.name.name
+                    ));
+                }
+                if m.qualifiers.contains(&ClassQualifier::Virtual) {
+                    errs.push(format!(
+                        "class '{}': constructor 'new' cannot be 'virtual' (IEEE 1800-2023 §8.7)",
+                        c.name.name
+                    ));
+                }
                 match &m.kind {
                     ClassMethodKind::Task(_) => errs.push(format!(
                         "class '{}': a constructor cannot be a task (LRM 1800-2017 §8.7)",
@@ -2664,16 +3045,32 @@ fn check_class(
                             ));
                         }
                         let mut returns_val = false;
+                        let mut has_timing = false;
                         for st in &f.items {
                             for_each_stmt(st, &mut |s| {
                                 if matches!(s.kind, StatementKind::Return(Some(_))) {
                                     returns_val = true;
+                                }
+                                if matches!(
+                                    s.kind,
+                                    StatementKind::TimingControl { .. }
+                                        | StatementKind::Wait { .. }
+                                        | StatementKind::WaitFork { .. }
+                                ) {
+                                    has_timing = true;
                                 }
                             });
                         }
                         if returns_val {
                             errs.push(format!(
                                 "class '{}': a constructor cannot return a value \
+                                 (IEEE 1800-2023 §8.7)",
+                                c.name.name
+                            ));
+                        }
+                        if has_timing {
+                            errs.push(format!(
+                                "class '{}': a constructor cannot contain timing controls \
                                  (IEEE 1800-2023 §8.7)",
                                 c.name.name
                             ));
@@ -2709,7 +3106,13 @@ fn check_class(
 }
 
 /// Flag duplicate member qualifiers on a class property or method (§8.3).
-fn check_dup_qualifiers(cls: &str, quals: &[ClassQualifier], errs: &mut Vec<String>) {
+fn check_dup_qualifiers(
+    cls: &str,
+    quals: &[ClassQualifier],
+    elab: &ElaboratedModule,
+    span: xezim_core::ast::Span,
+    errs: &mut Vec<String>,
+) {
     for i in 0..quals.len() {
         if quals[..i].contains(&quals[i]) {
             let label = match quals[i] {
@@ -2723,9 +3126,12 @@ fn check_dup_qualifiers(cls: &str, quals: &[ClassQualifier], errs: &mut Vec<Stri
                 ClassQualifier::Extern => "extern",
                 ClassQualifier::Const => "const",
             };
-            errs.push(format!(
-                "class '{cls}': duplicate '{label}' qualifier (IEEE 1800-2023 §8.3)"
-            ));
+            push_class_span_err(
+                elab,
+                span,
+                errs,
+                format!("class '{cls}': duplicate '{label}' qualifier (IEEE 1800-2023 §8.3)"),
+            );
         }
     }
 }
@@ -3941,11 +4347,26 @@ fn check_disable_of_repeated_label(scopes: &DisableScopes, errs: &mut Vec<String
 // §24.3 — constructs illegal inside a program block.
 // ---------------------------------------------------------------------------
 
+/// Is this the body of the process that the parser adds for a clocking event
+/// which is not one edge of a signal (`CLOCKING_EVENT_PREFIX`)?
+pub(crate) fn counts_clocking_events(body: &Statement) -> bool {
+    let StatementKind::TimingControl { stmt, .. } = &body.kind else {
+        return false;
+    };
+    matches!(&stmt.kind, StatementKind::NonblockingAssign { lvalue, .. }
+    if matches!(&lvalue.kind, ExprKind::Ident(h) if h.path.last().is_some_and(|s| {
+        let name = s.name.name.rsplit('.').next().unwrap_or_default();
+        name.starts_with(crate::ast::decl::CLOCKING_EVENT_PREFIX)
+    })))
+}
+
 /// §24.3: a program block may not contain always procedures or module/gate
 /// instantiations.
 fn check_program_items(items: &[ModuleItem], errs: &mut Vec<String>) {
     for it in items {
         match it {
+            // The parser's own process for a clocking event (§14.3).
+            ModuleItem::AlwaysConstruct(ac) if counts_clocking_events(&ac.stmt) => {}
             ModuleItem::AlwaysConstruct(_) => errs.push(
                 "an always procedure is not allowed in a program block (LRM 1800-2017 §24.3)"
                     .to_string(),
@@ -4128,18 +4549,17 @@ fn check_new_array_target(dt: &DataType, decl: &VarDeclarator, errs: &mut Vec<St
 use std::collections::{HashMap, HashSet};
 use xezim_core::ast::module::PortList;
 
-/// Set of declared port names for a module/interface/program, or None when the
-/// port list is empty/unknown (so no connection is ever flagged against it).
-fn port_names(pl: &PortList) -> Option<HashSet<String>> {
-    match pl {
-        PortList::Ansi(ports) => Some(ports.iter().map(|p| p.name.name.clone()).collect()),
-        PortList::NonAnsi(names) => Some(names.iter().map(|n| n.name.clone()).collect()),
-        PortList::Empty => None,
-    }
+/// Keep every declared port for named connection checks. Only an input
+/// default can supply a missing wildcard match (§23.2.2.4, §23.3.2.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WildcardBinding {
+    Required,
+    InputDefault,
 }
 
-/// Build name -> declared-port-name-set for every module/interface/program.
-fn build_port_map(defs: &[&SourceDefinition]) -> HashMap<String, HashSet<String>> {
+type PortMap<'a> = HashMap<&'a str, HashMap<&'a str, WildcardBinding>>;
+
+fn build_port_map<'a>(defs: &[&'a SourceDefinition]) -> PortMap<'a> {
     let mut m = HashMap::new();
     for def in defs {
         let (name, pl) = match def {
@@ -4148,9 +4568,28 @@ fn build_port_map(defs: &[&SourceDefinition]) -> HashMap<String, HashSet<String>
             SourceDefinition::Program(pd) => (&pd.name.name, &pd.ports),
             _ => continue,
         };
-        if let Some(set) = port_names(pl) {
-            m.insert(name.clone(), set);
-        }
+        let bindings = match pl {
+            PortList::Ansi(ports) => ports
+                .iter()
+                .map(|p| {
+                    // An output variable initializer never supplies a connection.
+                    let binding = if matches!(p.direction, Some(PortDirection::Input) | None)
+                        && p.default.is_some()
+                    {
+                        WildcardBinding::InputDefault
+                    } else {
+                        WildcardBinding::Required
+                    };
+                    (p.name.name.as_str(), binding)
+                })
+                .collect(),
+            PortList::NonAnsi(names) => names
+                .iter()
+                .map(|n| (n.name.as_str(), WildcardBinding::Required))
+                .collect(),
+            PortList::Empty => continue,
+        };
+        m.insert(name.as_str(), bindings);
     }
     m
 }
@@ -4229,7 +4668,7 @@ fn elaborated_definitions(
 /// Core checks connections on selected generate instances during elaboration.
 fn check_instantiations(
     items: &[ModuleItem],
-    port_map: &HashMap<String, HashSet<String>>,
+    port_map: &PortMap<'_>,
     errs: &mut Vec<String>,
 ) {
     for it in items {
@@ -4241,13 +4680,13 @@ fn check_instantiations(
             }
             _ => continue,
         };
-        let Some(ports) = port_map.get(&inst.module_name.name) else {
+        let Some(ports) = port_map.get(inst.module_name.name.as_str()) else {
             continue; // unknown target (primitive, library cell, ...) — skip
         };
         for instance in &inst.instances {
             for conn in &instance.connections {
                 if let Some(name) = conn.named_port() {
-                    if !ports.contains(&name.name) {
+                    if !ports.contains_key(name.name.as_str()) {
                         errs.push(format!(
                             "port '{}' is not a port of module '{}' (LRM 1800-2017 §23.3.2)",
                             name.name, inst.module_name.name
@@ -4384,14 +4823,13 @@ fn collect_implicit_net_names(e: &Expression, out: &mut HashSet<String>) {
     }
 }
 
-/// §23.3.2.2/§23.3.2.4: an implicit `.name` connection and a `.*` wildcard
-/// connection each require a same-named signal to exist in the instantiating
-/// scope. Flags a `.name` / `.*` port with no matching signal.
+/// §23.3.2.3 requires a matching signal for `.name` even with an input
+/// default. §23.3.2.4 allows `.*` to use the default when no signal matches.
 fn check_implicit_ports(
     ports: &PortList,
     items: &[ModuleItem],
     allow_implicit_nets: bool,
-    port_map: &HashMap<String, HashSet<String>>,
+    port_map: &PortMap<'_>,
     errs: &mut Vec<String>,
 ) {
     let has_implicit_or_wildcard = items.iter().any(|it| {
@@ -4447,22 +4885,24 @@ fn check_implicit_ports(
                         if !scope.contains(net) {
                             errs.push(format!(
                                 "implicit port connection '.{net}' has no matching signal in the \
-                                 enclosing scope (LRM 1800-2017 §23.3.2.2)"
+                                 enclosing scope (IEEE 1800-2023 §23.3.2.3)"
                             ));
                         }
                     }
                     xezim_core::ast::decl::PortConnection::Wildcard => {
-                        if let Some(tports) = port_map.get(&inst.module_name.name) {
+                        if let Some(tports) = port_map.get(inst.module_name.name.as_str()) {
                             // §23.3.2.4: `.*` connects only ports that have a
                             // name; a non-ANSI null port or unnamed port
                             // expression (the parser's placeholder) is not
                             // connected and so cannot be missing.
-                            let mut missing: Vec<&String> = tports
+                            let mut missing: Vec<&str> = tports
                                 .iter()
-                                .filter(|p| {
-                                    !scope.contains(*p)
-                                        && !explicit.contains(*p)
-                                        && !xezim_core::elaborate::is_unnamed_port_placeholder(p)
+                                .filter_map(|(&p, &binding)| {
+                                    (binding == WildcardBinding::Required
+                                        && !scope.contains(p)
+                                        && !explicit.contains(p)
+                                        && !xezim_core::elaborate::is_unnamed_port_placeholder(p))
+                                    .then_some(p)
                                 })
                                 .collect();
                             missing.sort();
@@ -4711,10 +5151,36 @@ fn check_param_value_refs(
     }
 }
 
+/// §8.20.5: a method override specifier (`:final`, `:extends`, `:initial`)
+/// may only modify a method inside a class. A module-level `function`/`task`
+/// carrying one is illegal.
+fn check_module_method_specifiers(items: &[ModuleItem], errs: &mut Vec<String>) {
+    for it in items {
+        let (name, spec) = match it {
+            ModuleItem::FunctionDeclaration(f) => (&f.name.name.name, f.specifier),
+            ModuleItem::TaskDeclaration(t) => (&t.name.name.name, t.specifier),
+            _ => continue,
+        };
+        if let Some(spec) = spec {
+            let label = match spec {
+                MethodSpecifier::Final => "final",
+                MethodSpecifier::Extends => "extends",
+                MethodSpecifier::Initial => "initial",
+                MethodSpecifier::FinalExtends => "final :extends",
+                MethodSpecifier::FinalInitial => "final :initial",
+            };
+            errs.push(format!(
+                "'{name}': method override specifier ':{label}' is only legal on a class method (IEEE 1800-2023 §8.20.5)"
+            ));
+        }
+    }
+}
+
 /// §13.3/§13.4: in the top module, an identifier in a function's return range
 /// or in a subroutine port range must be declared (`function [w-1:0] copy;`
 /// with no `w` anywhere).
 fn check_subroutine_range_idents(
+    classes: &HashMap<&str, &ClassDeclaration>,
     items: &[ModuleItem],
     is_top: bool,
     pkg_names: &HashSet<String>,
@@ -4724,7 +5190,15 @@ fn check_subroutine_range_idents(
     if !is_top {
         return;
     }
-    let check = |sub: &str, dts: Vec<&DataType>, body: &[Statement], errs: &mut Vec<String>| {
+    // Set of class-scope names, for an out-of-block method `C::f`: the
+    // owning class's parameters, typedefs and other members are in scope
+    // for its argument/return ranges (IEEE 1800-2023 §8.24).
+    let mut scope_names: HashSet<String> = HashSet::new();
+    let check = |sub: &str,
+                 dts: Vec<&DataType>,
+                 body: &[Statement],
+                 scope_names: &HashSet<String>,
+                 errs: &mut Vec<String>| {
         let mut locals = HashSet::new();
         for st in body {
             if let StatementKind::VarDecl { declarators, .. }
@@ -4738,7 +5212,10 @@ fn check_subroutine_range_idents(
             dim_idents(dt, &mut ids);
         }
         for id in ids {
-            if !locals.contains(id.as_str()) && !pkg_names.contains(&id) && !top_declares(&id, elab)
+            if !locals.contains(id.as_str())
+                && !scope_names.contains(&id)
+                && !pkg_names.contains(&id)
+                && !top_declares(&id, elab)
             {
                 errs.push(format!(
                     "'{sub}': range refers to undeclared identifier '{id}' (LRM 1800-2017 §13.4)"
@@ -4752,11 +5229,21 @@ fn check_subroutine_range_idents(
                 let dts = std::iter::once(&f.return_type)
                     .chain(f.ports.iter().map(|p| &p.data_type))
                     .collect();
-                check(&f.name.name.name, dts, &f.items, errs);
+                let owner = f.name.single_scope().map(|s| s.name.as_str());
+                scope_names.clear();
+                if let Some(cls) = owner.and_then(|o| classes.get(o)) {
+                    note_class_names(cls, &mut scope_names);
+                }
+                check(&f.name.name.name, dts, &f.items, &scope_names, errs);
             }
             ModuleItem::TaskDeclaration(t) => {
                 let dts = t.ports.iter().map(|p| &p.data_type).collect();
-                check(&t.name.name.name, dts, &t.items, errs);
+                let owner = t.name.single_scope().map(|s| s.name.as_str());
+                scope_names.clear();
+                if let Some(cls) = owner.and_then(|o| classes.get(o)) {
+                    note_class_names(cls, &mut scope_names);
+                }
+                check(&t.name.name.name, dts, &t.items, &scope_names, errs);
             }
             _ => {}
         }
@@ -4810,6 +5297,11 @@ fn check_nonansi_ports_declared(
     }
 }
 
+/// The unpacked dimensions the typedef `name` itself declares (§6.18).
+fn typedef_dim_count(elab: &ElaboratedModule, name: &str) -> usize {
+    elab.typedef_unpacked_dims.get(name).map_or(0, Vec::len)
+}
+
 /// §10.9: an ordered assignment pattern for a struct has one item per member,
 /// and for a packed array one per element of its outer dimension
 /// (`bit [2:0][3:0] x = '{1, 2};` and `struct packed {int x; shortint y;
@@ -4822,7 +5314,7 @@ fn check_pattern_counts(
     is_top: bool,
     errs: &mut Vec<String>,
 ) {
-    let mut local_typedefs: Option<HashMap<&str, &DataType>> = None;
+    let mut local_typedefs: Option<HashMap<&str, (&DataType, usize)>> = None;
     for it in items {
         let ModuleItem::DataDeclaration(d) = it else {
             continue;
@@ -4835,17 +5327,21 @@ fn check_pattern_counts(
                     let mut m = HashMap::default();
                     for item in items {
                         if let ModuleItem::TypedefDeclaration(t) = item {
-                            m.entry(t.name.name.as_str()).or_insert(&t.data_type);
+                            m.entry(t.name.name.as_str())
+                                .or_insert((&t.data_type, t.dimensions.len()));
                         }
                     }
                     m
                 });
-                match locals
-                    .get(name.name.name.as_str())
-                    .or_else(|| unit_typedefs.get(name.name.name.as_str()))
-                {
-                    Some(t) => t,
-                    None => continue,
+                let tn = name.name.name.as_str();
+                match locals.get(tn).copied().or_else(|| {
+                    unit_typedefs
+                        .get(tn)
+                        .map(|t| (*t, typedef_dim_count(elab, tn)))
+                }) {
+                    // §6.18: a typedef of an array takes one item per element.
+                    Some((t, 0)) => t,
+                    _ => continue,
                 }
             }
             dt => dt,
@@ -5346,29 +5842,40 @@ fn check_struct_pattern_coverage(
     elab: &ElaboratedModule,
     errs: &mut Vec<String>,
 ) {
-    let mut local_typedefs: HashMap<&str, &DataType> = HashMap::default();
+    let mut local_typedefs: HashMap<&str, (&DataType, usize)> = HashMap::default();
     for item in items {
         if let ModuleItem::TypedefDeclaration(t) = item {
-            local_typedefs.entry(t.name.name.as_str()).or_insert(&t.data_type);
+            local_typedefs
+                .entry(t.name.name.as_str())
+                .or_insert((&t.data_type, t.dimensions.len()));
         }
     }
-    let resolve_struct_members = |dt: &DataType| -> Option<Vec<String>> {
+    // The struct's members, and the unpacked dimensions the typedefs on the
+    // way to it add (§6.18): `typedef s_t s_q[$]` is a queue of structs, whose
+    // pattern has one item per element.
+    let resolve_struct_members = |dt: &DataType| -> Option<(Vec<String>, usize)> {
         let mut cur: &DataType = dt;
+        let mut dims = 0usize;
         for _ in 0..16 {
             match cur {
                 DataType::TypeReference {
                     name, dimensions, ..
                 } if dimensions.is_empty() => {
-                    cur = if name.scopes.is_empty() {
-                        local_typedefs
-                            .get(name.name.name.as_str())
-                            .copied()
-                            .or_else(|| unit_typedefs.get(name.name.name.as_str()).copied())
-                            .or_else(|| elab.typedef_types.get(&name.name.name))?
-                    } else {
+                    let tn = name.name.name.as_str();
+                    let (next, n) = if !name.scopes.is_empty() {
                         let q = name.qualified();
-                        elab.typedef_types.get(&q)?
+                        (elab.typedef_types.get(&q)?, typedef_dim_count(elab, &q))
+                    } else if let Some(&local) = local_typedefs.get(tn) {
+                        local
+                    } else {
+                        let t = unit_typedefs
+                            .get(tn)
+                            .copied()
+                            .or_else(|| elab.typedef_types.get(tn))?;
+                        (t, typedef_dim_count(elab, tn))
                     };
+                    cur = next;
+                    dims += n;
                 }
                 DataType::Struct(su)
                     if matches!(su.kind, xezim_core::ast::types::StructUnionKind::Struct)
@@ -5381,7 +5888,7 @@ fn check_struct_pattern_coverage(
                             out.push(d.name.name.clone());
                         }
                     }
-                    return (!out.is_empty()).then_some(out);
+                    return (!out.is_empty()).then_some((out, dims));
                 }
                 _ => return None,
             }
@@ -5474,17 +5981,18 @@ fn check_struct_pattern_coverage(
         let ModuleItem::DataDeclaration(d) = it else {
             continue;
         };
-        let Some(members) = resolve_struct_members(&d.data_type) else {
+        let Some((members, type_dims)) = resolve_struct_members(&d.data_type) else {
             continue;
         };
         for decl in &d.declarators {
+            let dims = decl.dimensions.len() + type_dims;
             if vars
-                .insert(decl.name.name.clone(), (decl.dimensions.len(), members.clone()))
+                .insert(decl.name.name.clone(), (dims, members.clone()))
                 .is_some()
             {
                 shadowed.insert(decl.name.name.clone());
             }
-            if decl.dimensions.is_empty()
+            if dims == 0
                 && let Some(init) = &decl.init
                 && let ExprKind::AssignmentPattern(pat) = &init.peel_typed_pattern().kind
             {
@@ -5497,7 +6005,7 @@ fn check_struct_pattern_coverage(
     let check_typed_in_expr = |e: &Expression, errs: &mut Vec<String>| {
         if let ExprKind::TypedPattern { ty, pattern } = &e.kind
             && let ExprKind::AssignmentPattern(pat) = &pattern.kind
-            && let Some(members) = resolve_struct_members(ty)
+            && let Some((members, 0)) = resolve_struct_members(ty)
         {
             let label = match &**ty {
                 DataType::TypeReference { name, .. } => name.name.name.as_str(),
@@ -5513,11 +6021,13 @@ fn check_struct_pattern_coverage(
                       shadowed: &HashSet<String>,
                       is_continuous: bool,
                       errs: &mut Vec<String>| {
-        // IEEE 1800-2023 §10.9: an untyped positional assignment pattern
-        // `'{l1, l2, ...} = rhs` is legal on the LHS of a procedural assignment
-        // (destructuring), except when it is a continuous assignment, carries a
-        // type cast, has non-positional items, or the RHS is also an untyped
-        // assignment pattern.
+        // IEEE 1800-2023 §10.9: a positional assignment pattern on the LHS
+        // of a procedural assignment destructures the RHS, untyped
+        // (`'{l1, l2, ...} = rhs`) or as a typed assignment pattern
+        // expression (`U'{a, b, c} = A; U'{c, a, b} = '{a+1, b+1, c+1};`,
+        // the §10.9 example). Illegal only as a continuous assignment,
+        // with non-positional items, or when neither side has a
+        // self-determined type (untyped pattern on both sides).
         if matches!(
             lhs.peel_typed_pattern().kind,
             ExprKind::AssignmentPattern(..)
@@ -5526,9 +6036,10 @@ fn check_struct_pattern_coverage(
             while let ExprKind::Paren(inner) = &r.kind {
                 r = inner;
             }
+            let lhs_typed = matches!(lhs.kind, ExprKind::TypedPattern { .. });
             let is_legal_destructure = !is_continuous
                 && matches!(
-                    &lhs.kind,
+                    &lhs.peel_typed_pattern().kind,
                     ExprKind::AssignmentPattern(pat)
                         if !pat.is_empty()
                             && pat.iter().all(|item| {
@@ -5539,7 +6050,7 @@ fn check_struct_pattern_coverage(
                                 )
                             })
                 )
-                && !matches!(r.kind, ExprKind::AssignmentPattern(..));
+                && (lhs_typed || !matches!(r.kind, ExprKind::AssignmentPattern(..)));
             if !is_legal_destructure {
                 errs.push(format!(
                     "assignment pattern is not allowed on the left-hand side of an assignment \
@@ -5616,7 +6127,7 @@ fn check_struct_pattern_coverage(
                 for d in declarators {
                     shadowed.insert(d.name.name.clone());
                     if d.dimensions.is_empty()
-                        && let Some(members) = &local_members
+                        && let Some((members, 0)) = &local_members
                         && let Some(init) = &d.init
                         && let ExprKind::AssignmentPattern(pat) = &init.peel_typed_pattern().kind
                     {
@@ -9733,7 +10244,11 @@ fn check_member_access_roots(items: &[ModuleItem], errs: &mut Vec<String>) {
         for_each_expr(e, &mut |x| {
             let ExprKind::MemberAccess(bx_member_access19) = &x.kind else {
                 return;
-            };let (expr, member) = (&bx_member_access19.expr, &bx_member_access19.member);
+            };
+            if bx_member_access19.scoped {
+                return;
+            }
+            let (expr, member) = (&bx_member_access19.expr, &bx_member_access19.member);
             let ExprKind::Ident(h) = &expr.kind else {
                 return;
             };
@@ -10503,17 +11018,59 @@ fn monitor_stmt(
 /// §10.9.1: an ordered assignment pattern for an unpacked array has exactly
 /// one item per element of the dimension it fills (`'{1,2,3}` for a
 /// `[1:4]` row is illegal). Checked for module-scope arrays whose bounds are
-/// literals (no parameter can change them), assigned whole or by row;
+/// literals (no parameter can change them), assigned whole or by row, the
+/// dimensions of a typedef (§6.18) following the variable's own;
 /// patterns with `default:`, keys, member names or replication are not
 /// counted. A name declared again in a procedural block is skipped.
-fn check_unpacked_pattern_counts(items: &[ModuleItem], errs: &mut Vec<String>) {
+fn check_unpacked_pattern_counts(
+    items: &[ModuleItem],
+    elab: &ElaboratedModule,
+    errs: &mut Vec<String>,
+) {
+    let mut typedefs: HashMap<&str, (&DataType, &[UnpackedDimension])> = HashMap::default();
+    for it in items {
+        if let ModuleItem::TypedefDeclaration(t) = it {
+            typedefs
+                .entry(t.name.name.as_str())
+                .or_insert((&t.data_type, &t.dimensions));
+        }
+    }
+    let typedef_dims = |dt: &DataType| -> Vec<UnpackedDimension> {
+        let mut out = Vec::new();
+        let mut cur = dt;
+        for _ in 0..16 {
+            let DataType::TypeReference {
+                name, dimensions, ..
+            } = cur
+            else {
+                break;
+            };
+            if !dimensions.is_empty() {
+                break;
+            }
+            let key = name.qualified();
+            let local = typedefs.get(key.as_str()).copied();
+            let Some((next, dims)) = local.or_else(|| {
+                let dims = elab.typedef_unpacked_dims.get(&key);
+                Some((elab.typedef_types.get(&key)?, dims.map_or(&[][..], |d| d)))
+            }) else {
+                break;
+            };
+            out.extend_from_slice(dims);
+            cur = next;
+        }
+        out
+    };
     let mut arrays: std::collections::HashMap<String, Vec<(i64, i64)>> =
         std::collections::HashMap::new();
     let mut shadowed: HashSet<String> = HashSet::default();
     for it in items {
         if let ModuleItem::DataDeclaration(d) = it {
+            let type_dims = typedef_dims(&d.data_type);
             for decl in &d.declarators {
-                if let Some(dims) = literal_unpacked_dims(&decl.dimensions) {
+                let mut dims = decl.dimensions.clone();
+                dims.extend_from_slice(&type_dims);
+                if let Some(dims) = literal_unpacked_dims(&dims) {
                     if arrays
                         .insert(decl.name.name.clone(), dims.clone())
                         .is_some()
@@ -10720,6 +11277,11 @@ struct UndeclaredTypeFinder<'a> {
     elab: &'a ElaboratedModule,
     pkg_names: &'a HashSet<String>,
     declared: HashSet<String>,
+    /// The parameters, enumeration labels, variables and genvars of the
+    /// design: what a name alone in a dimension can be besides a type.
+    values: HashSet<String>,
+    /// The names each package declares; `None` for one that exports another.
+    packages: HashMap<String, Option<HashSet<String>>>,
     collecting: bool,
     /// The definition being walked, to locate a span in the right file.
     owner: String,
@@ -10883,6 +11445,37 @@ impl<'a> UndeclaredTypeFinder<'a> {
                 );
                 self.report(&n, name.span, message);
             }
+            // §26.3: `p::t`, a name that the package does not declare.
+            DataType::TypeReference { name, .. } if name.scopes.len() == 1 => {
+                let (scope, n) = (&name.scopes[0].name.name, &name.name.name);
+                if self.collecting
+                    || !is_plain_ident(n)
+                    || !matches!(self.packages.get(scope), Some(Some(names)) if !names.contains(n))
+                {
+                    return;
+                }
+                let message = format!(
+                    "'{scope}::{n}' is not a declared type: it is used as the type of \
+                     '{declared_name}' but package '{scope}' declares no '{n}' \
+                     (IEEE 1800-2017 §6.18, §26.3)"
+                );
+                if self.seen.insert(message.clone()) {
+                    self.errs.push(xezim_core::elaborate::span_error_of(
+                        self.elab,
+                        name.span,
+                        &self.owner,
+                        &message,
+                    ));
+                }
+            }
+            DataType::Enum(e) => {
+                if self.collecting {
+                    self.values.extend(e.members.iter().map(|m| m.name.name.clone()));
+                }
+                if let Some(base) = &e.base_type {
+                    self.data_type(base, declared_name);
+                }
+            }
             DataType::Struct(su) => {
                 for m in &su.members {
                     let member = m
@@ -10891,15 +11484,77 @@ impl<'a> UndeclaredTypeFinder<'a> {
                         .map(|d| d.name.name.clone())
                         .unwrap_or_default();
                     self.data_type(&m.data_type, &member);
+                    for d in &m.declarators {
+                        self.dimensions(&d.dimensions, &d.name.name);
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    /// The dimensions of `declared_name`: the index type of an associative
+    /// array (§7.8). A name alone (`int a[key_t]`) is parsed as a size, and is
+    /// reported when it is neither a type nor a value of the design.
+    fn dimensions(&mut self, dims: &[UnpackedDimension], declared_name: &str) {
+        for d in dims {
+            match d {
+                // `[p::N]` can name a value of the package.
+                UnpackedDimension::Associative {
+                    data_type: Some(dt), ..
+                } if !matches!(&**dt, DataType::TypeReference { name, .. }
+                    if self.values.contains(&name.name.name)) =>
+                {
+                    self.data_type(dt, declared_name)
+                }
+                UnpackedDimension::Expression { expr, .. } => {
+                    if let ExprKind::Ident(h) = &expr.kind
+                        && let [seg] = h.path.as_slice()
+                        && seg.selects.is_empty()
+                    {
+                        let n = seg.name.name.clone();
+                        let message = format!(
+                            "'{n}' is not declared: it is the size or the index type of \
+                             '{declared_name}' but nothing in the design declares it \
+                             (IEEE 1800-2017 §6.18, §7.8)"
+                        );
+                        if !self.values.contains(&n) {
+                            self.report(&n, seg.name.span, message);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn declarators(&mut self, dt: &DataType, ds: &[VarDeclarator]) {
         let first = ds.first().map(|d| d.name.name.clone()).unwrap_or_default();
         self.data_type(dt, &first);
+        for d in ds {
+            if self.collecting {
+                self.values.insert(d.name.name.clone());
+            }
+            self.dimensions(&d.dimensions, &d.name.name);
+        }
+    }
+
+    /// The types of a definition's ports (§23.2.2). A port without a direction
+    /// may be one of an interface, which need not be compiled for a definition
+    /// that is not used.
+    fn port_list(&mut self, ports: &PortList) {
+        let PortList::Ansi(ports) = ports else {
+            return;
+        };
+        if self.collecting {
+            self.values.extend(ports.iter().map(|p| p.name.name.clone()));
+        }
+        for p in ports.iter().filter(|p| p.direction.is_some()) {
+            if let Some(dt) = &p.data_type {
+                self.data_type(dt, &p.name.name);
+            }
+            self.dimensions(&p.dimensions, &p.name.name);
+        }
     }
 
     fn note_non_class_type(&mut self, n: &str) {
@@ -10921,16 +11576,33 @@ impl<'a> UndeclaredTypeFinder<'a> {
         if self.collecting {
             self.note_non_class_type(&td.name.name.clone());
         }
+        self.data_type(&td.data_type, &td.name.name);
+        self.dimensions(&td.dimensions, &td.name.name);
     }
 
     /// Record a non-class type parameter name (`module m #(type T = int)`,
-    /// a package or body `parameter type T = int;`).
+    /// a package or body `parameter type T = int;`), and check the types that
+    /// a parameter declaration names.
     fn type_params(&mut self, pd: &ParameterDeclaration) {
-        if self.collecting
-            && let ParameterKind::Type { assignments } = &pd.kind
-        {
-            for a in assignments {
-                self.note_non_class_type(&a.name.name.clone());
+        match &pd.kind {
+            ParameterKind::Type { assignments } => {
+                for a in assignments {
+                    if self.collecting {
+                        self.note_non_class_type(&a.name.name.clone());
+                    }
+                    if let Some(init) = &a.init {
+                        self.data_type(init, &a.name.name);
+                    }
+                }
+            }
+            ParameterKind::Data { data_type, assignments } => {
+                for a in assignments {
+                    if self.collecting {
+                        self.values.insert(a.name.name.clone());
+                    }
+                    self.data_type(data_type, &a.name.name);
+                    self.dimensions(&a.dimensions, &a.name.name);
+                }
             }
         }
     }
@@ -10939,6 +11611,11 @@ impl<'a> UndeclaredTypeFinder<'a> {
         use xezim_core::ast::stmt::ForInit;
         match &s.kind {
             StatementKind::VarDecl {
+                data_type,
+                declarators,
+                ..
+            }
+            | StatementKind::ParamDecl {
                 data_type,
                 declarators,
                 ..
@@ -11001,11 +11678,18 @@ impl<'a> UndeclaredTypeFinder<'a> {
 
     fn ports(&mut self, ports: &[xezim_core::ast::decl::FunctionPort]) {
         for p in ports {
+            if self.collecting {
+                self.values.insert(p.name.name.clone());
+            }
             self.data_type(&p.data_type, &p.name.name);
+            self.dimensions(&p.dimensions, &p.name.name);
         }
     }
 
     fn function(&mut self, f: &xezim_core::ast::decl::FunctionDeclaration) {
+        if self.collecting {
+            self.values.insert(f.name.name.name.clone());
+        }
         self.data_type(&f.return_type, &f.name.name.name);
         self.ports(&f.ports);
         for st in f.items.iter() {
@@ -11069,6 +11753,11 @@ impl<'a> UndeclaredTypeFinder<'a> {
             self.extends_map.insert(c.name.name.clone(), None);
         }
         let prev = self.cur_class.replace(c.name.name.clone());
+        for p in &c.params {
+            if let ParameterKind::Data { .. } = &p.kind {
+                self.type_params(p);
+            }
+        }
         for it in &c.items {
             match it {
                 ClassItem::Property(pr) => self.declarators(&pr.data_type, &pr.declarators),
@@ -11098,6 +11787,7 @@ impl<'a> UndeclaredTypeFinder<'a> {
                         own.insert(leaf);
                     } else {
                         self.data_type(&td.data_type, &td.name.name);
+                        self.dimensions(&td.dimensions, &td.name.name);
                     }
                 }
                 ClassItem::Nettype(nt) => {
@@ -11137,6 +11827,14 @@ impl<'a> UndeclaredTypeFinder<'a> {
         for it in items {
             match it {
                 ModuleItem::DataDeclaration(d) => self.declarators(&d.data_type, &d.declarators),
+                ModuleItem::PortDeclaration(d) => self.declarators(&d.data_type, &d.declarators),
+                ModuleItem::NetDeclaration(d) => {
+                    let first = d.declarators.first().map(|n| n.name.name.clone());
+                    self.data_type(&d.data_type, &first.unwrap_or_default());
+                    for n in &d.declarators {
+                        self.dimensions(&n.dimensions, &n.name.name);
+                    }
+                }
                 ModuleItem::TypedefDeclaration(td) => self.typedef_name(td),
                 ModuleItem::ParameterDeclaration(pd) | ModuleItem::LocalparamDeclaration(pd) => {
                     self.type_params(pd)
@@ -11165,7 +11863,15 @@ impl<'a> UndeclaredTypeFinder<'a> {
                         self.items(its);
                     }
                 }
-                ModuleItem::GenerateFor(g) => self.items(&g.items),
+                ModuleItem::GenvarDeclaration(g) if self.collecting => {
+                    self.values.extend(g.names.iter().map(|n| n.name.clone()));
+                }
+                ModuleItem::GenerateFor(g) => {
+                    if self.collecting {
+                        self.values.insert(g.var.clone());
+                    }
+                    self.items(&g.items);
+                }
                 ModuleItem::GenerateCase(g) => {
                     for arm in &g.arms {
                         if self.collecting {
@@ -11195,6 +11901,7 @@ impl<'a> UndeclaredTypeFinder<'a> {
                     for pd in &m.params {
                         self.type_params(pd);
                     }
+                    self.port_list(&m.ports);
                     self.items(&m.items);
                     self.cur_unit = None;
                 }
@@ -11203,6 +11910,7 @@ impl<'a> UndeclaredTypeFinder<'a> {
                     for pd in &m.params {
                         self.type_params(pd);
                     }
+                    self.port_list(&m.ports);
                     self.items(&m.items);
                     self.cur_unit = None;
                 }
@@ -11211,6 +11919,7 @@ impl<'a> UndeclaredTypeFinder<'a> {
                     for pd in &m.params {
                         self.type_params(pd);
                     }
+                    self.port_list(&m.ports);
                     self.items(&m.items);
                     self.cur_unit = None;
                 }
@@ -11243,9 +11952,48 @@ impl<'a> UndeclaredTypeFinder<'a> {
     }
 }
 
-/// §6.18, §8.3, §8.13: report every unscoped type name, in a variable,
-/// property, subroutine-port or return-type declaration or in an `extends`
-/// clause, that nothing in the design declares.
+/// The names that the items of each package declare, `None` when the package
+/// exports names of another one (§26.6).
+fn package_names(defs: &[&SourceDefinition]) -> HashMap<String, Option<HashSet<String>>> {
+    use xezim_core::ast::decl::PackageItem;
+    let mut out = HashMap::new();
+    for d in defs {
+        let SourceDefinition::Package(p) = d else {
+            continue;
+        };
+        let mut names = HashSet::new();
+        let mut open = false;
+        for it in &p.items {
+            match it {
+                PackageItem::Typedef(td) => {
+                    names.insert(td.name.name.clone());
+                }
+                PackageItem::Class(c) => {
+                    names.insert(c.name.name.clone());
+                }
+                PackageItem::Nettype(nt) => {
+                    names.insert(nt.name.name.clone());
+                }
+                PackageItem::Covergroup(cg) => {
+                    names.insert(cg.name.name.clone());
+                }
+                PackageItem::Parameter(pd) => {
+                    if let ParameterKind::Type { assignments } = &pd.kind {
+                        names.extend(assignments.iter().map(|a| a.name.name.clone()));
+                    }
+                }
+                PackageItem::Export(_) | PackageItem::Null => open = true,
+                _ => {}
+            }
+        }
+        out.insert(p.name.name.clone(), (!open).then_some(names));
+    }
+    out
+}
+
+/// §6.18, §8.3, §8.13: report every type name, in a variable, port, net,
+/// parameter, property, typedef or subroutine declaration, in a dimension or in
+/// an `extends` clause, that nothing in the design declares.
 fn check_undeclared_type_names(
     defs: &[&SourceDefinition],
     elab: &ElaboratedModule,
@@ -11257,6 +12005,8 @@ fn check_undeclared_type_names(
         elab,
         pkg_names,
         declared,
+        values: HashSet::new(),
+        packages: package_names(defs),
         collecting: true,
         owner: String::new(),
         seen: HashSet::new(),

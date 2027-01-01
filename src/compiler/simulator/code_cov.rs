@@ -4382,6 +4382,11 @@ impl Simulator {
                     }
                 }
                 for ab in always.iter_mut() {
+                    // The parser's process for a clocking event (§14.3) is not
+                    // in the source.
+                    if crate::should_fail_lint::counts_clocking_events(&ab.stmt) {
+                        continue;
+                    }
                     let kind = match ab.kind {
                         crate::ast::decl::AlwaysKind::Always => "always",
                         crate::ast::decl::AlwaysKind::AlwaysComb => "always_comb",

@@ -140,3 +140,44 @@ endmodule
         assert_eq!(run(&src), ["T| 0 1"], "{free}");
     }
 }
+
+/// §4.4.2.3, §9.4.2: a `#0` lets the Active region end, so both edges of a
+/// pulse over a `#0` are seen, on the signal and on a net behind it, whether an
+/// edge, a `#0` or a `wait` let the process go on.
+#[test]
+fn a_pulse_over_a_zero_delay_is_seen() {
+    let free = "initial begin @(posedge clk); x = 1; end";
+    for (start, other) in [
+        ("@(posedge clk);", ""),
+        ("@(posedge clk); #0;", ""),
+        ("wait (x);", free),
+        ("wait (x); #0;", free),
+        ("wait (x); d <= 1;", free),
+        (
+            "wait (x);",
+            "initial begin @(posedge clk); foreach (m[i, j]) #1; x = 1; end",
+        ),
+        (
+            "wait (x);",
+            "initial begin @(posedge clk); x = 1; foreach (m[i, j]) #1; end",
+        ),
+    ] {
+        let src = r#"
+module tb;
+  bit clk, x, c, d;
+  int r, f, w, m[2][2];
+  wire n;
+  assign n = c;
+  always @(posedge c) r++;
+  always @(negedge c) f++;
+  always @(posedge n) w++;
+  initial begin START c = 1; #0; c = 0; end
+  OTHER
+  initial begin #5 clk = 1; #20 $display("T| %0d %0d %0d", r, f, w); $finish; end
+endmodule
+"#
+        .replace("START", start)
+        .replace("OTHER", other);
+        assert_eq!(run(&src), ["T| 1 1 1"], "{start} {other}");
+    }
+}

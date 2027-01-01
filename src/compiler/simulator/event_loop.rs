@@ -557,6 +557,14 @@ impl Simulator {
                 break;
             }
             fuel -= 1;
+            // §4.4.2.3: what was written so far is Active work: its edges come
+            // before the next `#0` round, which may write the signal again.
+            if !self.edge_exec_wrote.is_empty() {
+                if self.dirty_any {
+                    self.settle_combinatorial();
+                }
+                self.drain_edge_exec_rescan();
+            }
             let moved = std::mem::take(&mut self.inactive_queue);
             if !self.run_woken(moved.into_iter().collect()) {
                 self.in_edge_cont = __prev_edge_cont;

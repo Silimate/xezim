@@ -436,6 +436,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A function that changes a variable, or calls a task such as `$display`, is
+  compiled into its caller in more places where the call runs exactly once: as
+  the operand of a cast, in a concatenation, in the base of an indexed
+  part-select, in a `return`, in an assignment to an element or a part of a
+  variable, and with a `string` argument (§6.24.1, §11.4.12, §11.5.1,
+  §13.4.1, §13.5.1). Such a statement ran in the interpreter. The checks of a
+  VHDL design have this form.
 * A VHDL process, function or procedure on scalars and vectors of static
   length is compiled like a SystemVerilog function; all of them ran in the
   interpreter. One that works on a record, on another array or on one sized

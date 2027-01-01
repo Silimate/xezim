@@ -3513,11 +3513,22 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => true,
             }
         }
+        // §13.5.1: a `string` input is a copy, which a register holds.
+        let string_input = |p: &crate::ast::decl::FunctionPort| {
+            p.direction == PortDirection::Input
+                && matches!(
+                    p.data_type,
+                    DT::Simple {
+                        kind: crate::ast::types::SimpleType::String,
+                        ..
+                    }
+                )
+        };
         (plain(&fd.return_type) || matches!(fd.return_type, DT::Void(_)))
             && fd
                 .ports
                 .iter()
-                .all(|p| plain(&p.data_type) && p.dimensions.is_empty())
+                .all(|p| (plain(&p.data_type) || string_input(p)) && p.dimensions.is_empty())
             && fd.items.iter().all(stmt_ok)
     }
 
@@ -3545,6 +3556,22 @@ impl<'a> BytecodeCompiler<'a> {
             }
             ExprKind::Index { expr, index } => {
                 Self::calls_evaluated_once(expr) && Self::calls_evaluated_once(index)
+            }
+            // §11.5.1: the width of an indexed part-select is a constant.
+            ExprKind::RangeSelect(sel) if sel.kind != RangeKind::Constant => {
+                Self::calls_evaluated_once(&sel.expr)
+                    && Self::calls_evaluated_once(&sel.left)
+                    && !Self::expr_has_effect(&sel.right)
+            }
+            ExprKind::Concatenation(parts) => parts.iter().all(Self::calls_evaluated_once),
+            // §6.24.1: a cast evaluates its operand once.
+            ExprKind::SystemCall(call)
+                if matches!(
+                    call.name.as_str(),
+                    "$__xz_type_cast" | "$__xz_size_cast" | "$signed" | "$unsigned"
+                ) =>
+            {
+                call.args.iter().all(Self::calls_evaluated_once)
             }
             _ => !Self::expr_has_effect(e),
         }

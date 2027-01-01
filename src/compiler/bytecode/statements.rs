@@ -995,7 +995,13 @@ impl<'a> BytecodeCompiler<'a> {
                         return false;
                     };
                     self.pattern_ctx = self.inline_ret_ty.clone();
-                    let Some(v) = self.compile_expr(e, w) else {
+                    let saved_impure = std::mem::replace(
+                        &mut self.impure_inline_ok,
+                        Self::calls_evaluated_once(e),
+                    );
+                    let v = self.compile_expr(e, w);
+                    self.impure_inline_ok = saved_impure;
+                    let Some(v) = v else {
                         return false;
                     };
                     self.emit(Insn::Move(slot, v));
@@ -1410,8 +1416,7 @@ impl<'a> BytecodeCompiler<'a> {
                     self.pattern_ctx = self.lvalue_pattern_ctx(lvalue, rvalue);
                     let saved_impure = std::mem::replace(
                         &mut self.impure_inline_ok,
-                        matches!(lvalue.kind, ExprKind::Ident(_))
-                            && Self::calls_evaluated_once(rvalue),
+                        !Self::expr_has_effect(lvalue) && Self::calls_evaluated_once(rvalue),
                     );
                     let v = self.compile_assign_rhs(rvalue, rctx);
                     self.impure_inline_ok = saved_impure;

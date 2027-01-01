@@ -35,6 +35,7 @@ const SHARED_GATE: &str = include_str!("idle_shared_gate.sv");
 const GUARD_SLOT: &str = include_str!("idle_guard_slot.sv");
 const CHECKS: &str = include_str!("idle_checks.sv");
 const PROCEDURAL: &str = include_str!("idle_procedural.sv");
+const INFERRED: &str = include_str!("idle_inferred_clock.sv");
 
 /// Per assertion, the times of its failures; `a..b` is one at every tick
 /// from `a` to `b`.
@@ -298,6 +299,64 @@ fn an_assertion_in_a_procedure_is_not_repeated() {
             if idle != "0" {
                 assert!(repeats(&text, "ticks=") > 20, "{env:?}:\n{text}");
                 assert_eq!(repeats(&text, "can_repeat="), 1, "{env:?}:\n{text}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The counts of `idle_inferred_clock.sv` at the faster and at the slower
+/// clock, as in `COUNTS`.
+const INFERRED_COUNTS: [(&str, [&str; 6]); 2] = [
+    (
+        "fast",
+        [
+            "r_plain 352 345 0 7 0",
+            "r_stable 352 339 0 13 0",
+            "r_ante 352 9 331 12 0",
+            "r_next 352 9 331 12 0",
+            "r_nested 352 330 0 22 0",
+            "r_guard 352 327 0 4 21",
+        ],
+    ),
+    (
+        "slow",
+        [
+            "r_plain 88 87 0 1 0",
+            "r_stable 88 79 0 9 0",
+            "r_ante 88 4 83 1 0",
+            "r_next 88 4 83 1 0",
+            "r_nested 88 76 0 12 0",
+            "r_guard 88 81 0 2 5",
+        ],
+    ),
+];
+
+/// §14.12, §16.14.6: an assertion that has its clock from the default
+/// clocking of its instance rests on that clock. It has the counts of the one
+/// that names the clock, and repeats its results like that one.
+#[test]
+fn an_idle_assertion_keeps_the_clock_that_it_inferred() {
+    let dir = design_dir("idle_inferred", INFERRED);
+    let mut expected = Vec::new();
+    for (clock, rows) in INFERRED_COUNTS {
+        for clocked in ["i", "n"] {
+            expected.extend(rows.map(|row| format!("top.{clock}_{clocked}.{row}")));
+        }
+    }
+    for env in MODES {
+        for idle in ["1", "check", "0"] {
+            let mut env = env.to_vec();
+            env.push(("XEZIM_SVA_IDLE", idle));
+            let text = run_in(&dir, &env, &[]);
+            assert!(text.contains("INFERRED_DONE 3520"), "{env:?}:\n{text}");
+            assert_eq!(counts(&dir), expected, "{env:?}:\n{text}");
+            if idle == "0" {
+                assert_eq!(repeats(&text, "ticks="), 0, "{env:?}:\n{text}");
+            } else {
+                assert_eq!(repeats(&text, "can_repeat="), 24, "{env:?}:\n{text}");
+                // Of the 5,280 attempts above.
+                assert!(repeats(&text, "ticks=") > 3000, "{env:?}:\n{text}");
             }
         }
     }

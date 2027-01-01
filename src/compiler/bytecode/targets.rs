@@ -2112,6 +2112,7 @@ impl<'a> BytecodeCompiler<'a> {
             (Some(lo), _) => {
                 // Clip the field to the local's bits: below 0 drops the
                 // value's low bits, above N-1 its high bits.
+                let full = fw;
                 let (mut lo, mut fw, mut vshift) = (lo, fw, 0i64);
                 if lo < 0 {
                     vshift = -lo;
@@ -2125,6 +2126,12 @@ impl<'a> BytecodeCompiler<'a> {
                 let lo = lo as u32;
                 let vex = self.alloc_reg();
                 self.emit(Insn::Move(vex, val_reg));
+                // §13.5.3, §10.7: the value of an output argument still has
+                // its formal's type. Convert it to the whole select before
+                // dropping bits, so that its sign and a real's value survive.
+                if i64::from(fw) < full {
+                    self.emit(Insn::Resize(vex, full as u32));
+                }
                 if vshift > 0 {
                     let k = self.alloc_reg();
                     self.emit(Insn::LoadConst(

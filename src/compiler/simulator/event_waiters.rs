@@ -737,6 +737,17 @@ impl Simulator {
         }
     }
 
+    /// Give the waiters that parked before `build_sig_wake_rank` ran their
+    /// wake rank: a process that waits for a driven net at once is armed
+    /// before the time-0 settle (§9.2.2.1).
+    pub(super) fn rank_parked_waiters(&mut self) {
+        for p in self.event_waiters.entries.values_mut() {
+            for t in &mut p.w.resolved_sensitivities {
+                t.wake_rank = self.sig_wake_rank.get(&t.signal_id).copied().unwrap_or(0);
+            }
+        }
+    }
+
     /// Examine one parked waiter for a drain and account for its leaving
     /// the list. A waiter kept that the index can follow by now moves into
     /// it. Returns whether the waiter stays parked.

@@ -277,6 +277,7 @@ impl Simulator {
         }
         if !self.wake_rank_built {
             self.build_sig_wake_rank();
+            self.rank_parked_waiters();
         }
         super::checkpoint::audit::start(self);
         self.checkpoint_start();

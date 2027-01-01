@@ -3504,6 +3504,7 @@ fn run_main() -> i32 {
                 }
             }
             _ if arg.starts_with("--work=") => {
+                vhdl_option = true;
                 if let Err(e) = compat.vhdl_work_option(arg) {
                     eprintln!("Error: {}", e);
                     std::process::exit(1);
@@ -3812,7 +3813,6 @@ fn run_main() -> i32 {
         }
         i += 1;
     }
-    let vhdl_option = vhdl_option || compat.vhdl_work.is_some();
     if !ena_vhd && (vhdl_option || source_files.iter().chain(&lib_files).any(|p| xezim_core::vhdl::is_vhdl_path(p))) {
         eprintln!("Error: VHDL inputs and options require --ena-vhd");
         return 1;

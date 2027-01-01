@@ -1378,6 +1378,14 @@ impl Simulator {
                     self.rebase_value_terms(&mut waiter);
                 }
                 self.park_event_waiter(waiter);
+                // An event used up: see `examine_event_waiter`.
+                if ok
+                    && self.wake_fifo
+                    && let Some(seq) = self.event_waiters.last_seq()
+                {
+                    let turn = ProcCont::renew_waiter(seq);
+                    self.deferred_clocking_conts.push((RENEW_PID, turn));
+                }
             }
             if let Some(h) = saved_hint {
                 *self.name_resolve_hint.borrow_mut() = h;
@@ -1460,6 +1468,10 @@ impl Simulator {
             for (pid, stmts) in conts {
                 if self.finished {
                     break;
+                }
+                if pid == RENEW_PID {
+                    self.run_scheduled_process(pid, &stmts);
+                    continue;
                 }
                 // A prior continuation may kill a sibling in this batch.
                 // Dispatch already rejects killed pids; skip completion too.

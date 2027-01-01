@@ -448,10 +448,13 @@ const INTRA_RELEASE_MARKER: &str = "$__xz_intra_release";
 /// so concurrent `a <= @(obj.prop) b` waiters keep distinct gate-map keys.
 const INTRA_NBA_PID: usize = usize::MAX;
 const INTRA_NBA_PID_MIN: usize = usize::MAX - (1 << 30);
+/// Sentinel pid, next to those, of a turn `EventWaiters::renew` takes among
+/// the processes one event woke.
+const RENEW_PID: usize = INTRA_NBA_PID_MIN - 1;
 
 #[inline]
 pub(super) fn is_intra_nba_pid(pid: usize) -> bool {
-    pid >= INTRA_NBA_PID_MIN
+    pid >= RENEW_PID
 }
 /// Internal `$__xz_vc_changed(idx, expr)`: true once `expr` differs from the
 /// value stashed in `Simulator::vc_saved[idx]` when a value-change event

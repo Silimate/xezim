@@ -651,6 +651,18 @@ impl ProcCont {
         }
     }
 
+    /// What `RENEW_PID` runs: waiter `seq` takes its new place.
+    pub(super) fn renew_waiter(seq: u64) -> Self {
+        let mut cont = Self::empty();
+        cont.repeat_remaining = Some(seq);
+        cont
+    }
+
+    /// The waiter of a `renew_waiter` continuation.
+    pub(super) fn renewed_seq(&self) -> u64 {
+        self.repeat_remaining.unwrap_or(u64::MAX)
+    }
+
     /// A standalone continuation carrying only a deferred intra-assignment
     /// write (used for nonblocking intra-assignment event controls).
     pub(super) fn from_pending_intra(intra: PendingIntraWrite) -> Self {

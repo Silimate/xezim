@@ -262,7 +262,11 @@ impl Simulator {
         pid: usize,
         stmts: &ProcCont,
     ) {
-        if is_intra_nba_pid(pid) && stmts.frame().is_empty() && stmts.next.is_none() {
+        if is_intra_nba_pid(pid)
+            && pid != RENEW_PID
+            && stmts.frame().is_empty()
+            && stmts.next.is_none()
+        {
             if let Some(intra) = stmts.pending_intra.as_deref() {
                 let saved_hint = self.name_resolve_hint.borrow_mut().take();
                 if intra.remaining_events > 1 && intra.rearm_event.is_some() {
@@ -281,10 +285,16 @@ impl Simulator {
         // resumes there, after this slot's NBA updates and clocking events.
         if !self.program_pids.is_empty()
             && !self.in_reactive_drain
-            && self.program_pids.contains(&pid)
+            && self
+                .program_pids
+                .contains(&self.event_waiters.woken_pid(pid, stmts))
         {
             self.reactive_conts.push((pid, stmts.clone()));
             self.late_resume_epoch += 1;
+            return;
+        }
+        if pid == RENEW_PID {
+            self.event_waiters.renew(stmts.renewed_seq());
             return;
         }
         // §21.2.1.7: swap in THIS process's lexical `%m` chain for the run and

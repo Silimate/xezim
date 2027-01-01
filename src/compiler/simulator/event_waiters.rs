@@ -62,6 +62,16 @@ struct SigWatchers {
     seqs: Vec<u64>,
 }
 
+impl SigWatchers {
+    /// Waiters that left stay listed until their signal is written; on one
+    /// that never is, drop them once they outnumber the rest.
+    fn purge(&mut self, entries: &BTreeMap<u64, ParkedWaiter>) {
+        if self.seqs.len() >= 16 && self.seqs.len() > 2 * self.live as usize {
+            self.seqs.retain(|q| entries.contains_key(q));
+        }
+    }
+}
+
 /// How a drain finds a parked waiter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaiterClass {
@@ -246,11 +256,8 @@ impl EventWaiters {
         }
         for id in Self::term_ids(w) {
             let s = self.sigs.entry(id).or_default();
-            // Waiters that left stay listed until their signal is written;
-            // on one that never is, drop them once they outnumber the rest.
-            if !self.draining && s.seqs.len() >= 16 && s.seqs.len() > 2 * s.live as usize {
-                let entries = &self.entries;
-                s.seqs.retain(|q| entries.contains_key(q));
+            if !self.draining {
+                s.purge(&self.entries);
             }
             if s.live == 0 && s.cond_live == 0 {
                 s.live_pos = self.live_signals.len();
@@ -398,6 +405,48 @@ impl EventWaiters {
         }
         self.entries.insert(seq, ParkedWaiter { w, class });
         seq
+    }
+
+    /// Waiter `seq` counts its events (`repeat (n) @(...)`) and has used one
+    /// up: it goes behind every other one, as if its process had run and
+    /// waited again. Nothing to do when it is the last, or gone.
+    pub(super) fn renew(&mut self, seq: u64) {
+        if self.last_seq() == Some(seq) {
+            return;
+        }
+        let Some(p) = self.entries.remove(&seq) else {
+            return;
+        };
+        let new = self.next;
+        self.next += 1;
+        if p.indexed() {
+            for id in Self::term_ids(&p.w) {
+                if let Some(s) = self.sigs.get_mut(&id) {
+                    s.purge(&self.entries);
+                    s.seqs.push(new);
+                }
+            }
+        } else {
+            self.cons.remove(&seq);
+            self.cons.insert(new);
+        }
+        self.entries.insert(new, p);
+    }
+
+    /// The process `pid` stands for in a list of woken ones: for a turn of
+    /// `renew` the one whose waiter takes it.
+    pub(super) fn woken_pid(&self, pid: usize, cont: &ProcCont) -> usize {
+        if pid != RENEW_PID {
+            return pid;
+        }
+        self.entries
+            .get(&cont.renewed_seq())
+            .map_or(pid, |p| p.w.pid)
+    }
+
+    /// The waiter that parked last.
+    pub(super) fn last_seq(&self) -> Option<u64> {
+        self.entries.last_key_value().map(|(&seq, _)| seq)
     }
 
     fn remove_seq(&mut self, seq: u64) -> Option<EventWaiter> {
@@ -737,17 +786,6 @@ impl Simulator {
         }
     }
 
-    /// Give the waiters that parked before `build_sig_wake_rank` ran their
-    /// wake rank: a process that waits for a driven net at once is armed
-    /// before the time-0 settle (§9.2.2.1).
-    pub(super) fn rank_parked_waiters(&mut self) {
-        for p in self.event_waiters.entries.values_mut() {
-            for t in &mut p.w.resolved_sensitivities {
-                t.wake_rank = self.sig_wake_rank.get(&t.signal_id).copied().unwrap_or(0);
-            }
-        }
-    }
-
     /// Examine one parked waiter for a drain and account for its leaving
     /// the list. A waiter kept that the index can follow by now moves into
     /// it. Returns whether the waiter stays parked.
@@ -760,7 +798,7 @@ impl Simulator {
         ranks: &mut Vec<u8>,
     ) -> bool {
         self.prof_waiter_iters += 1;
-        if self.examine_event_waiter(&mut p.w, conts, ranks) {
+        if self.examine_event_waiter(seq, &mut p.w, conts, ranks) {
             if p.class == WaiterClass::Unhooked {
                 p.class = self.waiter_class(&p.w);
                 if p.class == WaiterClass::Indexed {
@@ -900,6 +938,14 @@ impl Simulator {
         if !early.is_empty() {
             // Woken by an earlier trigger in this slot: they resume first.
             triggered_conts.splice(0..0, early);
+        }
+        // With no process before them, these have their turn now.
+        let turns = triggered_conts
+            .iter()
+            .take_while(|c| c.0 == RENEW_PID)
+            .count();
+        for (_, turn) in triggered_conts.drain(..turns) {
+            self.event_waiters.renew(turn.renewed_seq());
         }
         triggered_conts
     }

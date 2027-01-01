@@ -4081,6 +4081,10 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("Expr_AssignExpr");
                     return None;
                 }
+                // §11.4.1: the value of this assignment is an operand of the
+                // enclosing expression, which doesn't know its width and sign.
+                // So a member counts as an `int` here (see `store_width`).
+                let saved_as_int = self.members_as_int.replace(true);
                 let width = self.infer_lhs_width(lvalue);
                 let start = self.insns.len();
                 let start_reg = self.next_reg;
@@ -4127,6 +4131,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Some(out)
                     }
                 })();
+                self.members_as_int.set(saved_as_int);
                 if let Some(out) = lowered {
                     return Some(out);
                 }

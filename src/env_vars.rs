@@ -941,6 +941,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     ("XEZIM_REG_DBG", "Debug: trace VM register allocation"),
     (
+        "XEZIM_REG_REUSE_FROM",
+        "Bytecode: number of registers from which a block uses the registers of its finished statements again (default 1024; 0 to always do so, for tests)",
+    ),
+    (
         "XEZIM_RELAX_CASEX_INSIDE",
         "Parse: read `casex/casez (e) inside` as `case (e) inside` (1 enables)",
     ),

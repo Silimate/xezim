@@ -391,7 +391,8 @@ thread_local! {}
 // a266: a25e and a265 together.
 // a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
 // a275: a function lowered from VHDL compiles unless it works on an array sized at run time.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a275;
+// a283: a long block uses the registers of its finished statements again.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a283;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the

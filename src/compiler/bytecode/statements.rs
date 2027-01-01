@@ -141,6 +141,10 @@ impl<'a> BytecodeCompiler<'a> {
         if strict_ok && !self.register_overflow && !unresolved {
             self.bail_reason = saved_reason;
             self.register_overflow = saved_overflow;
+            if start_reg >= reuse_registers_from() && self.leaves_no_register(stmt) {
+                self.peak_reg = self.peak_reg.max(self.next_reg);
+                self.next_reg = start_reg;
+            }
             return true;
         }
         // A loop that bailed part-way may leave its own patch frames pushed.
@@ -185,6 +189,21 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.register_overflow = saved_overflow;
         false
+    }
+
+    /// Whether no later code reads a register that `stmt`, now compiled, has
+    /// allocated. That holds for an assignment or a call, and for every
+    /// statement but a declaration in an inlined subroutine, whose locals are
+    /// all automatic there. A method's static locals keep theirs.
+    fn leaves_no_register(&self, stmt: &Statement) -> bool {
+        match stmt.kind {
+            StatementKind::VarDecl { .. } | StatementKind::ParamDecl { .. } => false,
+            _ if self.method_mode => false,
+            StatementKind::BlockingAssign { .. }
+            | StatementKind::NonblockingAssign { .. }
+            | StatementKind::Expr(_) => true,
+            _ => !self.inlining_stack.is_empty(),
+        }
     }
 
     /// Is `lvalue` a module variable of virtual interface type, or an element

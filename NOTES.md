@@ -436,6 +436,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A long block is compiled to its end. A block has 65,536 temporaries, and the
+  statements after the one that took the last ran in the interpreter. From
+  1,024 on, a statement uses those of the finished ones again, which also keeps
+  the memory of a run of the block small. `XEZIM_REG_REUSE_FROM` sets another
+  limit.
 * A VHDL process, function or procedure on scalars and vectors of static
   length is compiled like a SystemVerilog function; all of them ran in the
   interpreter. One that works on a record, on another array or on one sized

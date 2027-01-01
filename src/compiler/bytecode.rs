@@ -216,6 +216,21 @@ pub(crate) struct FnFacts {
 /// counter and falls back before an ID would overflow this representation.
 pub type RegId = u16;
 
+/// A block with more registers than this uses those of its finished statements
+/// again (`leaves_no_register`): a long block had the rest of its statements
+/// interpreted for want of registers, and each run touched all of its frame.
+/// Smaller blocks don't: a value that stays in a register of its own is what
+/// the peephole passes look for. `XEZIM_REG_REUSE_FROM` sets another limit.
+pub(super) fn reuse_registers_from() -> u32 {
+    static FROM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("XEZIM_REG_REUSE_FROM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1 << 10)
+    })
+}
+
 /// Unpacked two-dimensional bounds and the width of one element.
 type Array2dShape = ((i64, i64), (i64, i64), u32);
 
@@ -820,6 +835,8 @@ fn with_dotted<R>(scope: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
 pub struct BytecodeCompiler<'a> {
     insns: Vec<Insn>,
     next_reg: u32,
+    /// The registers in use before `next_reg` was last set back for reuse.
+    peak_reg: u32,
     register_overflow: bool,
     /// §11.5.1, §11.6.1: set when `infer_lhs_width` met a part-select
     /// target whose bounds it could not fold. The assignment's context width
@@ -1607,6 +1624,7 @@ impl<'a> BytecodeCompiler<'a> {
         Self {
             insns: Vec::with_capacity(64),
             next_reg: 0,
+            peak_reg: 0,
             register_overflow: false,
             lhs_width_unresolved: std::cell::Cell::new(false),
             members_as_int: std::cell::Cell::new(false),
@@ -2361,6 +2379,7 @@ impl<'a> BytecodeCompiler<'a> {
         // width-defining) and before `compact_nops` (which removes the `Nop`s
         // this pass leaves behind).
         let signal_widths = self.signal_widths;
+        self.next_reg = self.next_reg.max(self.peak_reg);
         let num_regs = (self.next_reg as usize).min(u16::MAX as usize + 1);
         Self::elide_redundant_resizes(&mut self.insns, signal_widths, self.signal_real, num_regs);
         Self::fold_fill_const_resize(&mut self.insns);

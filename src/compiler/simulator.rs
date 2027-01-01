@@ -392,7 +392,8 @@ thread_local! {}
 // a266: a25e and a265 together.
 // a26d: a25a (a269) and a266 together.
 // a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
-// a27b: a26d and a270 together.
+// a275: a function lowered from VHDL compiles unless it works on an array sized at run time.
+// a27b: a26d, a270 and a275 together.
 const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a27b;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
@@ -998,7 +999,8 @@ macro_rules! write_sig {
 // formal reads 0 out of range (s33).
 // s3a: this branch's changes (s36) and s33 together.
 // §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
-// s48: s3a and s3d together.
+// XZCMBs42: a function lowered from VHDL compiles unless it works on an array sized at run time.
+// s48: s3a, s3d and s42 together.
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs48";
 
 // Register the actual names written to each table, including dynamically
@@ -4594,6 +4596,10 @@ pub struct Simulator {
     /// memoizing them skips the gate + type-resolution re-validation on every
     /// one of the (mostly negative-cached) UVM calls.
     compiled_method_skip: HashSet<(u32, u32, u32)>,
+    /// Functions lowered from VHDL that work on an unpacked struct or an
+    /// array sized at run time, or call one that does, at any depth
+    /// (`generated_function_reaches_struct`).
+    generated_struct_functions: HashMap<String, bool>,
     /// class-perf adaptive tiering: per-interned-(cid, mid) call counters.
     /// Bumped ONLY by methods that passed the skip cache (plausibly
     /// compilable) and only while below the tier threshold; once a method

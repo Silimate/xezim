@@ -46,6 +46,14 @@ fn wide_local_slices_in_recursion_beside_neighbours_and_at_run_time_starts() {
     run_in_each_mode("wide_local_slice_frames.sv", "DONE: 240 checks, 0 errors");
 }
 
+/// §11.5.1, §11.4.10: in a recursive function, which the interpreter ran
+/// because of such a store, known bits beside x bits of the source became x
+/// (`XEZIM_METHOD_TIER=0`).
+#[test]
+fn wide_local_slices_keep_known_bits_beside_x_in_recursion() {
+    run_in_each_mode("wide_local_slice_x_bits.sv", "DONE: 12 checks, 0 errors");
+}
+
 #[test]
 fn wide_local_slices_compile() {
     let (stdout, stderr) = run(

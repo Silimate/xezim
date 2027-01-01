@@ -1145,7 +1145,7 @@ dependencies = [
 [[package]]
 name = "sv-parser"
 version = "0.11.8"
-source = "git+https://github.com/aionhw/xezim-core.git?rev=22c6ea8bff11f54568e4401bc13b36a4c4df8c6f#22c6ea8bff11f54568e4401bc13b36a4c4df8c6f"
+source = "git+https://github.com/aionhw/xezim-core.git?rev=84269ff7e15762d54210e966c416ea7165788c5a#84269ff7e15762d54210e966c416ea7165788c5a"
 dependencies = [
  "serde",
  "serde_json",
@@ -1310,7 +1310,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vhdl_lang"
 version = "0.88.0"
-source = "git+https://github.com/aionhw/xezim-core.git?rev=22c6ea8bff11f54568e4401bc13b36a4c4df8c6f#22c6ea8bff11f54568e4401bc13b36a4c4df8c6f"
+source = "git+https://github.com/aionhw/xezim-core.git?rev=84269ff7e15762d54210e966c416ea7165788c5a#84269ff7e15762d54210e966c416ea7165788c5a"
 dependencies = [
  "clap",
  "dirs",
@@ -1331,7 +1331,7 @@ dependencies = [
 [[package]]
 name = "vhdl_lang_macros"
 version = "0.88.0"
-source = "git+https://github.com/aionhw/xezim-core.git?rev=22c6ea8bff11f54568e4401bc13b36a4c4df8c6f#22c6ea8bff11f54568e4401bc13b36a4c4df8c6f"
+source = "git+https://github.com/aionhw/xezim-core.git?rev=84269ff7e15762d54210e966c416ea7165788c5a#84269ff7e15762d54210e966c416ea7165788c5a"
 dependencies = [
  "quote",
  "syn 3.0.9",
@@ -1515,7 +1515,7 @@ dependencies = [
 [[package]]
 name = "xezim-core"
 version = "0.11.8"
-source = "git+https://github.com/aionhw/xezim-core.git?rev=22c6ea8bff11f54568e4401bc13b36a4c4df8c6f#22c6ea8bff11f54568e4401bc13b36a4c4df8c6f"
+source = "git+https://github.com/aionhw/xezim-core.git?rev=84269ff7e15762d54210e966c416ea7165788c5a#84269ff7e15762d54210e966c416ea7165788c5a"
 dependencies = [
  "ahash",
  "backtrace",

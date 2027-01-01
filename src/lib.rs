@@ -307,6 +307,9 @@ fn design_cache_key_for(
     // dimensions, constant functions that write struct arrays, and constants
     // that call a function two packages have, elaborate differently.
     hash.text("member-bits-and-constant-calls-v1");
+    // §23.6, IEEE 1076-2008 §15.4.2: re-elaborate designs in which a name into
+    // a VHDL instance was left unresolved because of its case.
+    hash.text("vhdl-names-in-any-case-v1");
     hash.text(env!("CARGO_PKG_VERSION"));
     hash.text(&config.semantic_salt);
     hash.bytes(&xezim_core::elaborate::max_packed_width().to_le_bytes());
@@ -373,13 +376,10 @@ fn design_cache_key_for(
         hash.text(dir);
     }
     for (name, value) in defines {
+        let body = value.as_deref().unwrap_or_default();
         pp.define(
             name.clone(),
-            preprocessor::MacroDef {
-                name: name.clone(),
-                params: None,
-                body: value.clone().unwrap_or_default(),
-            },
+            preprocessor::MacroDef::from_command_line(name, body),
         );
         hash.text(name);
         hash.text(value.as_deref().unwrap_or(""));
@@ -425,13 +425,10 @@ fn design_cache_key_for(
     let inherited = if macro_carry == xezim_core::LibraryMacroCarry::None {
         let mut cli_pp = preprocessor::Preprocessor::new();
         for (name, value) in defines {
+            let body = value.as_deref().unwrap_or_default();
             cli_pp.define(
                 name.clone(),
-                preprocessor::MacroDef {
-                    name: name.clone(),
-                    params: None,
-                    body: value.clone().unwrap_or_default(),
-                },
+                preprocessor::MacroDef::from_command_line(name, body),
             );
         }
         std::borrow::Cow::Owned(cli_pp.snapshot_defines())
@@ -1248,13 +1245,10 @@ fn reinstall_ooc_constraint_bodies(
         pp.add_include_dir(std::path::PathBuf::from(dir));
     }
     for (name, val) in defines {
+        let body = val.as_deref().unwrap_or_default();
         pp.define(
             name.clone(),
-            preprocessor::MacroDef {
-                name: name.clone(),
-                params: None,
-                body: val.clone().unwrap_or_default(),
-            },
+            preprocessor::MacroDef::from_command_line(name, body),
         );
     }
     for (i, source) in sources.iter().enumerate() {

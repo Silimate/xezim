@@ -559,16 +559,18 @@ impl Simulator {
                 break;
             }
             fuel -= 1;
+            // §4.4.2.3: what was written so far is Active work: its edges come
+            // before the next `#0` round, which may write the signal again.
+            if !self.edge_exec_wrote.is_empty() {
+                if self.dirty_any {
+                    self.settle_combinatorial();
+                }
+                self.drain_edge_exec_rescan();
+            }
             let moved = std::mem::take(&mut self.inactive_queue);
-            for (pid, cont) in moved {
-                if self.finished {
-                    self.in_edge_cont = __prev_edge_cont;
-                    return;
-                }
-                self.run_scheduled_process(pid, &cont);
-                if !self.is_pid_suspended(pid) {
-                    self.child_finished(pid);
-                }
+            if !self.run_woken(moved.into_iter().collect()) {
+                self.in_edge_cont = __prev_edge_cont;
+                return;
             }
             if self.dirty_any {
                 self.settle_combinatorial();
@@ -731,6 +733,9 @@ impl Simulator {
                 self.in_edge_cont = true;
                 self.drain_condition_waiters(true, false);
                 self.in_edge_cont = __prev_edge_cont;
+                // §4.5: the edges these waiters made, and the `#0`s behind
+                // them, come before their NBAs too, as in `run_one_tick`.
+                self.drain_pre_nba_regions();
             }
             waiter_settle_unseen |= dirty_before_waiters && !self.dirty_any;
             if self.nba_fast.is_empty()

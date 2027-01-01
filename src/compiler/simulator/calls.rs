@@ -3826,14 +3826,7 @@ impl Simulator {
                     }
                 }
             }
-            // Handle static/constructor call: class_name::f() or new()
             let name = &hier.path.last().unwrap().name.name;
-            if let Some(class_def) = self.module.classes.get(name).cloned() {
-                return self.instantiate_class(&class_def, args);
-            }
-            if let Some(cg_def) = self.covergroup_def_for(name) {
-                return self.instantiate_covergroup(&cg_def, args);
-            }
             // DPI import call — through an instance path (`u_a.c_fn()`), the
             // call runs in that instance's scope (§35.5.3). The prefix is
             // looked up in the sorted instance index: every dotted call that
@@ -4070,6 +4063,14 @@ impl Simulator {
                 self.pending_pkg_scope = self.bare_call_pkg_scope(name, hier.path.len());
                 self.exec_task_call(&td, args);
                 return Value::zero(32);
+            }
+            // §23.9: the name of a class or covergroup, only when no subroutine
+            // in scope has it. A method may be named like its class.
+            if let Some(class_def) = self.module.classes.get(name).cloned() {
+                return self.instantiate_class(&class_def, args);
+            }
+            if let Some(cg_def) = self.covergroup_def_for(name) {
+                return self.instantiate_covergroup(&cg_def, args);
             }
             // §18.12: a bare `randomize(…)` outside a class is the scope
             // randomize function with its optional `std::` prefix left out.

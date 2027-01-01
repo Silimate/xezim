@@ -712,9 +712,15 @@ interface ifc;
       constraint c { a == get(3); }
       function new(int k = 9); $display("new %0d", k); endfunction
       function int get(int k); return k * 2; endfunction
-      function void post_randomize(); $display("%0d %0d %0d", a, v, get(4)); endfunction
+      function void show(int k = get(6)); $display("%0d %0d %0d %0d", a, v, get(4), k); endfunction
+      function void post_randomize(); show(); endfunction
     endclass
-    initial begin get o; #200 o = new(1); void'(o.randomize() with { a > get(1); }); end
+    initial begin
+      get o;
+      #200 o = new(1);
+      void'(o.randomize() with { a > get(1); });
+      $display("%0d", o.randomize() with { a < get(1); });
+    end
   end
 endinterface
 module top;
@@ -747,7 +753,8 @@ endmodule
             "mon 100: 13",
             "mon 100: 21",
             "new 1",
-            "6 10 8",
+            "6 10 8 12",
+            "0",
         ],
     );
 }

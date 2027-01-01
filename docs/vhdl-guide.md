@@ -202,7 +202,7 @@ VHDL and SystemVerilog sources can be given together:
 - The top is the SV module no other module instantiates; a VHDL top level
   is the top only when no SV module is left over (or when `-s` names it).
   An SV testbench may read the signals and constants of the VHDL entity it
-  instantiates by hierarchical names (`dut.count`).
+  instantiates by hierarchical names (`dut.count`), in any case.
 
 Ports cross the boundary as Questa passes them: std_ulogic and its
 vectors become 4-state logic (`U X W -` → x, `0 L` → 0, `1 H` → 1, `Z` →

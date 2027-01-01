@@ -7796,7 +7796,7 @@ pub(crate) fn check_with_selection(
     if types.classes.values().flatten().any(|c| !c.params.is_empty()) {
         types = declared_types(defs, elab, &class_names, &pkg_members, &types.classes);
     }
-    check_bodies(defs, elab, gen_sel, &class_names, &pkg_members, &types)
+    check_bodies(defs, elab, gen_sel, &class_names, &pkg_members, &types, warns)
 }
 
 /// The types and classes that the definitions declare.
@@ -8009,6 +8009,7 @@ fn check_bodies(
     class_names: &HashMap<String, usize>,
     pkg_members: &HashMap<String, Option<HashSet<String>>>,
     types: &DeclaredTypes,
+    warns: &mut Vec<String>,
 ) -> Vec<String> {
     let DeclaredTypes { unit, packages, classes } = types;
     // Modules something instantiates (their parameters may be overridden).

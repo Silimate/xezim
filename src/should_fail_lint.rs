@@ -4331,6 +4331,7 @@ fn collect_scope_names(
                                 xezim_core::ast::decl::PortConnection::Ordered(Some(e))
                                 | xezim_core::ast::decl::PortConnection::Named {
                                     expr: Some(e),
+                                    implicit: false,
                                     ..
                                 } => collect_implicit_net_names(e, &mut names),
                                 xezim_core::ast::decl::PortConnection::NamedIdent {
@@ -4402,11 +4403,7 @@ fn check_implicit_ports(
                 matches!(
                     conn,
                     xezim_core::ast::decl::PortConnection::Wildcard
-                        | xezim_core::ast::decl::PortConnection::Named {
-                            expr: None,
-                            implicit: true,
-                            ..
-                        }
+                        | xezim_core::ast::decl::PortConnection::Named { implicit: true, .. }
                 )
             })
         })
@@ -4435,14 +4432,24 @@ fn check_implicit_ports(
                     // same-named net; `.name()` is an explicit no-connect.
                     xezim_core::ast::decl::PortConnection::Named {
                         name,
-                        expr: None,
+                        expr,
                         implicit: true,
-                    } if !scope.contains(&name.name) => {
-                        errs.push(format!(
-                            "implicit port connection '.{}' has no matching signal in the \
-                             enclosing scope (LRM 1800-2017 §23.3.2.2)",
-                            name.name
-                        ));
+                    } => {
+                        // An expression names a block's net, or one spelled
+                        // unlike its VHDL port (IEEE 1076-2008 §15.4.2).
+                        let net = match expr.as_deref().map(|e| &e.kind) {
+                            None => &name.name,
+                            Some(ExprKind::Ident(h)) if h.bound.as_decl().is_none() => {
+                                &h.path[0].name.name
+                            }
+                            Some(_) => continue,
+                        };
+                        if !scope.contains(net) {
+                            errs.push(format!(
+                                "implicit port connection '.{net}' has no matching signal in the \
+                                 enclosing scope (LRM 1800-2017 §23.3.2.2)"
+                            ));
+                        }
                     }
                     xezim_core::ast::decl::PortConnection::Wildcard => {
                         if let Some(tports) = port_map.get(&inst.module_name.name) {

@@ -130,7 +130,10 @@ fn deferred_instance_callables_agree_on_every_path() {
     std::fs::write(dir.join("design.sv"), SRC).expect("write source");
     let run = |args: &[&str], interpreted: bool| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_xezim"));
-        cmd.args(args).current_dir(&dir);
+        // EXPECTED lists the processes of one edge last first (§4.7: any order).
+        cmd.args(args)
+            .current_dir(&dir)
+            .env("XEZIM_WAKE_ORDER", "lifo");
         if interpreted {
             cmd.env("XEZIM_COMPILE_METHODS", "0");
         }

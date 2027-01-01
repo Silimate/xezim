@@ -98,6 +98,20 @@ fn work_library_of_files_in_an_args_file() {
     assert!(!text.contains("unrecognized option"), "{text}");
 }
 
+/// §13.2: `--work=<lib>` in a `-f` file without VHDL files has nothing to
+/// name, so the run does not need `--ena-vhd`.
+#[test]
+fn work_library_in_an_args_file_without_vhdl() {
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .current_dir(dir())
+        .args(["--no-cache", "-f", "work_library_sv.f"])
+        .output()
+        .expect("run xezim");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text.contains("no VHDL here"), "{out:?}");
+}
+
 /// IEEE 1076-2008 §15.4: explicit VHDL entity names are case-insensitive,
 /// unlike the lowered SystemVerilog name.
 #[test]

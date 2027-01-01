@@ -35,7 +35,10 @@ fn run(src: &str, env: &[(&str, &str)]) -> (Vec<String>, String) {
     let _ = std::fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "simulation failed:\n{stdout}\n{stderr}");
+    assert!(
+        out.status.success(),
+        "simulation failed:\n{stdout}\n{stderr}"
+    );
     let pick = |mark: &str| {
         stdout
             .lines()

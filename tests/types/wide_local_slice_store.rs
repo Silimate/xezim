@@ -54,6 +54,13 @@ fn wide_local_slices_keep_known_bits_beside_x_in_recursion() {
     run_in_each_mode("wide_local_slice_x_bits.sv", "DONE: 12 checks, 0 errors");
 }
 
+/// §13.5.3, §10.7: an output argument is converted to the whole select's type
+/// before the bits outside the local are dropped, its sign and a real included.
+#[test]
+fn wide_local_slices_partly_outside_take_outputs() {
+    run_in_each_mode("wide_local_slice_outputs.sv", "DONE: 64 checks, 0 errors");
+}
+
 #[test]
 fn wide_local_slices_compile() {
     let (stdout, stderr) = run(

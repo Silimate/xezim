@@ -1,4 +1,6 @@
 // Constant part-select stores to locals, against the same store written bit by bit on a value extended to the select's width.
+// One case: f_NAME stores an SW-bit SRC value in bits HI:LO of an LW-bit local of type KIND, r_NAME does the same bit by
+// bit, and the two results are compared at each clock edge.
 `define CASE(NAME, KIND, LW, HI, LO, SRC, SW) \
   function automatic KIND [LW-1:0] f_``NAME(logic [LW-1:0] init, SRC [SW-1:0] s); \
     KIND [LW-1:0] o; o = init; o[HI:LO] = s; return o; endfunction \

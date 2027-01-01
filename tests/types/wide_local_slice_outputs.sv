@@ -16,6 +16,9 @@ module top;
   always @(trig) begin automatic logic [199:0] o; o = init; k_s(o[100:-9], v); a1 = o; o = init; k_s(o[259:120], v); a2 = o;
     o = init; k_r(o[263:136], r); a3 = o; o = init; k_r(o[90:-5], r); a4 = o; end
   task automatic chk(string n, logic [199:0] g, e); checks++; if (g !== e) begin errors++; $display("FAIL %s: %h, expected %h", n, g, e); end endtask
+  // Eight steps: two initial values, four signed values (-1, a positive one, one whose sign is x, a negative one with
+  // x and z bits) and two reals that are rounded, one of them negative. The functions run in always_comb, the tasks
+  // when `trig` changes.
   initial begin
     for (int s = 0; s < 8; s++) begin
       init = s[0] ? '1 : {5{40'h5a3c_96f1_0e}}; case (s % 4) 0: v = -1; 1: v = 70'sh15_5555_0000_ffff_1234; 2: v = {1'bx, 69'h7}; 3: v = {1'b1, 65'h0, 4'bz01x}; endcase

@@ -68,6 +68,8 @@ module top;
     return o;
   endfunction
 
+  // Runs f_NAME, with the wide stores, and r_NAME, its bit-by-bit reference, on the same arguments and compares
+  // their W-bit results at each clock edge. ARGS is the argument list with its parentheses.
   `define PAIR(NAME, W, ARGS) \
     logic [W-1:0] a_``NAME, b_``NAME; always_comb a_``NAME = f_``NAME ARGS; always_comb b_``NAME = r_``NAME ARGS; \
     always @(posedge clk) begin checks++; if (a_``NAME !== b_``NAME) begin errors++; \
@@ -78,6 +80,9 @@ module top;
   `PAIR(sign, 134, (init[129:0], src[69:0]))
   `PAIR(at,   200, (init, src, at, sat))
 
+  // Repeatable pseudo-random stimulus: a hash of the bit number and the step gives each bit its value.
+  // Steps 0 to 15 have known bits only. From step 16 on, in odd steps, about one source bit in eight is x or z;
+  // from step 24 on, in steps with bit 1 set, so is about one bit in eight of the initial value.
   initial begin
     for (step = 0; step < 48; step++) begin
       for (int k = 0; k < 200; k++) begin
@@ -86,6 +91,8 @@ module top;
         if (step >= 16 && step[0] && h[20:18] == 0) src[k] = h[9] ? 1'bx : 1'bz;
         if (step >= 24 && step[1] && h[24:22] == 0) init[k] = h[10] ? 1'bx : 1'bz;
       end
+      // The two-state copies turn x and z into 0. The starts run through 0 to 511 and -256 to 255, so many stores
+      // are partly or wholly outside the 200 bits; every fifth `at` and every seventh `sat` has one x or z bit.
       known_i = init; known_s = src; at = 9'(step * 37); sat = 9'(step * 53);
       if (step % 5 == 4) at[step % 9] = step[3] ? 1'bx : 1'bz;
       if (step % 7 == 6) sat[step % 8] = step[2] ? 1'bz : 1'bx;

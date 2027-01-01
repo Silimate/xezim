@@ -190,6 +190,167 @@ endmodule
     }
 }
 
+/// §9.4.2.2, §9.4.5: `repeat (2) @(e);` waits twice, like `@(e); @(e);`, so a
+/// process in it keeps its place among the waiters of `e` under `fifo`, and so
+/// does one whose guard (§9.4.2.3) was false. Process 2 counts, 1 and 3 do not.
+const COUNTED: &str = r#"
+interface ifc (input bit clk); endinterface
+program prg (input bit clk);
+  initial fork
+    forever begin @(posedge clk); tb.programs = {tb.programs, "1"}; end
+    forever begin TWICE(@(posedge clk)) tb.programs = {tb.programs, "2"}; @(posedge clk); tb.programs = {tb.programs, "2"}; end
+    forever begin @(posedge clk); tb.programs = {tb.programs, "3"}; end
+  join
+endprogram
+module tb;
+  bit clk, en, x, y;
+  event ev;
+  wire w;
+  assign w = clk;
+  ifc bus (clk);
+  prg pr (clk);
+  clocking cb @(posedge clk); endclocking
+  string edges, events, nets, guarded, methods, programs, delayed, clocked;
+  class monitor;
+    virtual ifc vif;
+    task plain(string id);
+      forever begin @(posedge vif.clk); methods = {methods, id}; end
+    endtask
+    task counted(string id);
+      forever begin
+        TWICE(@(posedge vif.clk)) methods = {methods, id};
+        @(posedge vif.clk); methods = {methods, id};
+      end
+    endtask
+  endclass
+  monitor m = new;
+  initial begin
+    m.vif = bus;
+    #1;
+    fork
+      forever begin @(posedge clk); edges = {edges, "1"}; end
+      forever begin TWICE(@(posedge clk)) edges = {edges, "2"}; @(posedge clk); edges = {edges, "2"}; end
+      forever begin @(posedge clk); edges = {edges, "3"}; end
+      forever begin @(ev); events = {events, "1"}; end
+      forever begin TWICE(@(ev)) events = {events, "2"}; @(ev); events = {events, "2"}; end
+      forever begin @(ev); events = {events, "3"}; end
+      forever begin @(posedge w); nets = {nets, "1"}; end
+      forever begin TWICE(@(posedge w)) nets = {nets, "2"}; @(posedge w); nets = {nets, "2"}; end
+      forever begin @(posedge w); nets = {nets, "3"}; end
+      forever begin @(posedge clk); guarded = {guarded, "1"}; end
+      forever begin TWICE(@(posedge clk iff en)) guarded = {guarded, "2"}; end
+      forever begin @(posedge clk); guarded = {guarded, "3"}; end
+      forever begin @(posedge clk); delayed = {delayed, "1"}; end
+      forever begin ASSIGN(x = @(posedge clk)) delayed = {delayed, "2"}; @(posedge clk); delayed = {delayed, "2"}; end
+      forever begin @(posedge clk); delayed = {delayed, "3"}; end
+      forever begin @(cb); clocked = {clocked, "1"}; end
+      forever begin ASSIGN(y = @(cb)) clocked = {clocked, "2"}; @(cb); clocked = {clocked, "2"}; end
+      forever begin @(cb); clocked = {clocked, "3"}; end
+      m.plain("1");
+      m.counted("2");
+      m.plain("3");
+    join_none
+  end
+  always @(negedge clk) begin
+    edges = {edges, " "}; events = {events, " "}; nets = {nets, " "};
+    guarded = {guarded, " "}; methods = {methods, " "}; programs = {programs, " "};
+    delayed = {delayed, " "}; clocked = {clocked, " "};
+  end
+  initial begin
+    for (int i = 1; i <= 6; i++) begin
+      en = i != 2;
+      #5 clk = 1; -> ev;
+      #5 clk = 0;
+    end
+    #1;
+    $display("T| edges %s", edges);
+    $display("T| events %s", events);
+    $display("T| nets %s", nets);
+    $display("T| methods %s", methods);
+    $display("T| programs %s", programs);
+    $display("T| delayed %s", delayed);
+    $display("T| clocked %s", clocked);
+    $display("T| guarded %s", guarded);
+    $finish;
+  end
+endmodule
+"#;
+
+/// `COUNTED` with its double waits counted, and written out.
+fn counted(order: &str) -> [Vec<String>; 2] {
+    [true, false].map(|repeat| {
+        let mut src = COUNTED.to_string();
+        for marker in ["TWICE(", "ASSIGN("] {
+            while let Some(at) = src.find(marker) {
+                let len = src[at..].find(")) ").expect("end of the marker") + 1;
+                let arg = &src[at + marker.len()..at + len];
+                let wait = &arg[arg.find('@').expect("an event")..];
+                let text = match arg.split_once(" = ") {
+                    Some((lhs, _)) if repeat => format!("{lhs} = repeat (2) {wait} 1;"),
+                    _ if repeat => format!("repeat (2) {wait};"),
+                    _ => format!("{wait}; {wait};"),
+                };
+                src.replace_range(at..at + len + 1, &text);
+            }
+        }
+        run(&src, Some(order))
+    })
+}
+
+/// The lines of `COUNTED` whose waits have no guard.
+const UNGUARDED: [&str; 6] = ["edges", "events", "nets", "methods", "programs", "delayed"];
+
+#[test]
+fn fifo_keeps_the_place_of_a_counted_wait() {
+    let [repeated, written_out] = counted("fifo");
+    assert_eq!(repeated, written_out);
+    for (line, kind) in repeated.iter().zip(UNGUARDED.iter().chain(&["clocked"])) {
+        assert_eq!(*line, format!("T| {kind} 13 123 123 13 123 123 "));
+    }
+    // The guard is false on the second edge: the others wait again, it does not.
+    assert_eq!(repeated[7], "T| guarded 13 13 213 13 213 13 ");
+}
+
+/// Under `lifo` a counted wait keeps the place it took at its start.
+#[test]
+fn lifo_leaves_a_counted_wait_in_its_place() {
+    let [repeated, _] = counted("lifo");
+    for (line, kind) in repeated.iter().zip(UNGUARDED) {
+        assert_eq!(*line, format!("T| {kind} 31 132 231 13 312 213 "));
+    }
+    // Clocking events resume their waiters in order (§14.13) whatever is chosen.
+    assert_eq!(repeated[6], "T| clocked 13 213 213 13 213 213 ");
+    assert_eq!(repeated[7], "T| guarded 31 13 312 13 312 13 ");
+}
+
+/// §4.5, §9.4.2, §23.3.3: a process whose first statement waits for an input
+/// port is armed before the time-0 settle. Its place on the first edge is the
+/// one it has on all others: the waiters of an interface's port come last.
+#[test]
+fn a_port_waiter_has_the_same_place_on_the_first_edge() {
+    let src = r#"
+interface ifc (input bit clk);
+  initial begin @(posedge clk); tb.s = {tb.s, "I"}; forever begin @(posedge clk); tb.s = {tb.s, "I"}; end end
+endinterface
+module child (input bit clk);
+  initial begin @(posedge clk); tb.s = {tb.s, "C"}; forever begin @(posedge clk); tb.s = {tb.s, "C"}; end end
+endmodule
+module tb;
+  bit clk;
+  string s;
+  ifc bus (clk);
+  child u (clk);
+  initial begin @(posedge clk); s = {s, "T"}; forever begin @(posedge clk); s = {s, "T"}; end end
+  initial begin
+    repeat (4) begin #5 clk = 1; #5 clk = 0; s = {s, " "}; end
+    $display("T| %s", s);
+    $finish;
+  end
+endmodule
+"#;
+    assert_eq!(run(src, Some("fifo")), ["T| CTI CTI CTI CTI "]);
+}
+
 /// Any other value is an error, and nothing runs.
 #[test]
 fn unknown_order_is_an_error() {

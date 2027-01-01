@@ -612,3 +612,45 @@ ENTRY from_c() {
         expect_all(&text, form, stack, &["R|wf t=0 g=0 sink=1", "R|wfend g=1"]);
     }
 }
+
+/// §9.6.1, §9.7.4, §4.5: a `wait fork` without children and a `wait` whose net
+/// follows in the same time step do not block, so the exported task returns
+/// before the non-blocking updates of that time, and so do the processes that
+/// the same edge woke, whether they began to wait before or after its caller.
+#[test]
+fn exported_task_wait_that_is_over_at_once_keeps_the_time_slot() {
+    let sv = r#"
+module top;
+  bit clk, x;
+  wire nx;
+  int q;
+  assign nx = x;
+  IMPORT go();
+  export "DPI-C" task work;
+  task work();
+    WAIT
+  endtask
+  always @(posedge clk) q <= q + 1;
+  initial begin @(posedge clk); $display("first %0d at %0t", q, $time); end
+  initial begin @(posedge clk); go(); $display("caller %0d at %0t", q, $time); end
+  initial begin @(posedge clk); $display("last %0d at %0t", q, $time); end
+  initial begin #5 clk = 1; #20 $finish; end
+endmodule
+"#;
+    let c = "extern int work(void);\nENTRY go(void) { work(); DONE }\n";
+    for (tag, wait) in [
+        ("over_fork", "wait fork;"),
+        ("over_net", "x = 1; wait (nx);"),
+    ] {
+        let sv = sv.replace("WAIT", wait);
+        for (form, stack) in forms_and_stacks(&[Import::Task, Import::Function]) {
+            let text = run_as(tag, form, stack, &sv, c);
+            expect_all(
+                &text,
+                form,
+                stack,
+                &["first 0 at 5", "caller 0 at 5", "last 0 at 5"],
+            );
+        }
+    }
+}

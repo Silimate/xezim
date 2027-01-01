@@ -109,8 +109,9 @@ impl Simulator {
             .flatten()
             .min();
             let t = match next {
+                // §4.4.2.3: `#0` continuations belong to this time slot.
+                _ if !self.inactive_queue.is_empty() => self.time,
                 Some(t) => t,
-                None if !self.inactive_queue.is_empty() => self.time,
                 // Nothing scheduled: finish this time slot's own work (an
                 // NBA, a waiter it frees) once, then look again.
                 None if !idle_flushed => {
@@ -438,8 +439,9 @@ impl Simulator {
             {
                 // §4.5: the edges of the Active region, and the waits (§9.7.4)
                 // and `#0` continuations they free, come before the NBA
-                // region. Time 0 keeps its order, as in `run_one_tick`.
-                if self.time > 0 && (ran_process || fired_clock) {
+                // region, a delayed net's (§10.3.3) too. Time 0 keeps its
+                // order, as in `run_one_tick`.
+                if self.time > 0 {
                     if self.dirty_any {
                         self.settle_combinatorial();
                     }

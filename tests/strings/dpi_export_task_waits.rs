@@ -654,3 +654,48 @@ endmodule
         }
     }
 }
+
+/// §4.4.2.3, §35.8: what a `#0` continuation does belongs to the time slot in
+/// which the exported task began to wait, so the task returns in it, whether
+/// or not that slot has other work and a later event is scheduled.
+#[test]
+fn exported_task_wait_sees_a_zero_delay_of_its_time_slot() {
+    let c = "extern int work(void);\nENTRY go(void) { work(); DONE }\n";
+    for (wait, process) in [
+        ("wait (x);", "#5; #0 x = 1;"),
+        ("wait (nx);", "#5; #0; #0 x = 1;"),
+        ("@(posedge x);", "#5; #0 x = 1;"),
+        ("@(ev);", "#5; #0 x = 1; -> ev;"),
+        ("fork begin #0; x = 1; end join_none wait fork;", ""),
+    ] {
+        for other in ["", "initial begin #5; d <= 1; end"] {
+            for clock in ["", "always #10 clk = !clk;"] {
+                let sv = r#"
+module top;
+  bit clk, x, d;
+  event ev;
+  wire nx = x;
+  IMPORT go();
+  export "DPI-C" task work;
+  task work();
+    WAIT
+  endtask
+  initial begin PROCESS end
+  initial begin #5; go(); $display("returned at %0t x=%b", $time, x); end
+  OTHER
+  CLOCK
+  initial #43 $finish;
+endmodule
+"#
+                .replace("WAIT", wait)
+                .replace("PROCESS", process)
+                .replace("OTHER", other)
+                .replace("CLOCK", clock);
+                for (form, stack) in forms_and_stacks(&[Import::Task, Import::Function]) {
+                    let text = run_as("zero_delay_slot", form, stack, &sv, c);
+                    expect_all(&text, form, stack, &["returned at 5 x=1"]);
+                }
+            }
+        }
+    }
+}

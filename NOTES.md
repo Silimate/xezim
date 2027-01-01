@@ -14,6 +14,14 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `@` in the order they began to wait, `lifo` the last one first. With `lifo`
   two processes in a `forever @(posedge clk)` change places on every edge. §4.7
   allows any order, but testbenches rely on a steady one. The default is `fifo`.
+* While a process waits in a `foreach` over several dimensions, the edge of a
+  net with a delay (`assign #5 ck = a;`) is seen before the non-blocking
+  updates of that time, and so is an edge made by a process that such a net
+  frees from a `wait`: an `always @(posedge ck) q <= d;` read the new `d`
+  (§4.5, §10.3.3).
+* An `@(ev)` in a task that C calls resumes when a process triggers `ev` after
+  a `#0` at that time. It resumed at the time of the next event, or not at all
+  (§4.4.2.3, §35.8).
 * A pulse over a `#0` is no longer lost: after `@(posedge clk); #0; c = 1; #0;
   c = 0;` neither `@(posedge c)` nor `@(negedge c)` resumed (§4.4.2.3, §9.4.2).
 * The edge that a process freed by `wait (x)` makes with a blocking write is

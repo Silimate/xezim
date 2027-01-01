@@ -181,3 +181,36 @@ endmodule
         assert_eq!(run(&src), ["T| 1 1 1"], "{start} {other}");
     }
 }
+
+/// §4.5, §10.3.3: the edge of a net with a delay, and the edge that a process
+/// makes which such a net frees from a `wait` (§9.7.4), come before the
+/// non-blocking updates of that time, while a loop waits as well.
+#[test]
+fn a_delayed_net_makes_its_edge_before_the_updates() {
+    for body in [
+        "initial begin wait (x); c0 = 1; d <= 1; end always @(posedge c0) q <= d;",
+        "initial begin wait (x); #0; c0 = 1; d <= 1; end always @(posedge c0) q <= d;",
+        "initial begin wait (x); c0 = 1; d <= 1; end always @(posedge n) q <= d;",
+        "initial d <= #8 1; always @(posedge x) q <= d;",
+        "initial d <= #8 1; initial begin @(posedge x); #0; q = d; end",
+        "initial d <= #8 1; initial begin wait (x); q = d; end",
+    ] {
+        for other in ["foreach (m[i, j]) #10;", "repeat (4) #10;"] {
+            let src = r#"
+module tb;
+  bit a, c0, d, q;
+  int m[2][2];
+  wire x, n;
+  assign #5 x = a;
+  assign n = c0;
+  BODY
+  initial OTHER
+  initial begin #3 a = 1; #45 $display("T| %b %b", q, d); $finish; end
+endmodule
+"#
+            .replace("BODY", body)
+            .replace("OTHER", other);
+            assert_eq!(run(&src), ["T| 0 1"], "{body} {other}");
+        }
+    }
+}

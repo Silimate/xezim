@@ -919,7 +919,7 @@ impl Simulator {
     /// pre-Phase-3 inline body for context.
 
     /// How deep `exec_forever_sched` may re-enter itself before it stops
-    /// recursing and trampolines through the event queue instead. Small: real
+    /// recursing and trampolines (`run_on_after_unwind`) instead. Small: real
     /// designs suspend on the first iteration, so any depth beyond a handful
     /// means the loop is not actually blocking.
     pub(super) const FOREVER_RECURSION_LIMIT: u32 = 32;
@@ -4231,6 +4231,13 @@ impl Simulator {
             self.sva_preponed_counts[0],
             self.sva_preponed_counts[1]
         );
+        chatter!(
+            "[PROF] sampled_watches={} samples={} values_copied={}",
+            self.sampled_watches.len(),
+            self.watch_counts[0],
+            self.watch_counts[1]
+        );
+        self.sva_repeat_report();
         chatter!(
             "[PROF] sva_scan sites={} clock_cells={} every_pass={} loud_guards={}",
             self.sva_scan.writes.len(),

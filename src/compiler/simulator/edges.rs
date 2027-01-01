@@ -851,6 +851,15 @@ impl Simulator {
         self.activation_scope.borrow().clone().unwrap_or_default()
     }
 
+    /// Whether a history kept for `site` under one scope may stand in for a
+    /// scope that has none. Only the calls of blocks and assertions are all
+    /// registered at the start of the simulation. A function's or an initial
+    /// block's gets its history when an instance first evaluates it, and the
+    /// next instance has a clock and an operand of its own.
+    fn sampled_site_is_registered(&self, site: usize) -> bool {
+        !self.sampled_registering && self.sampled_site_clock.contains_key(&site)
+    }
+
     /// The entry recorded for `site` under `scope`, else — with `fallback`,
     /// for a site seen from a single scope only — that one entry (a block
     /// run outside its own activation scope). Registration passes no
@@ -868,9 +877,117 @@ impl Simulator {
             .or_else(|| (fallback && v.len() == 1).then(|| v[0].1))
     }
 
+    /// §14.12: the clocking event of the `default clocking` that governs
+    /// `scope`: its own, else that of the nearest scope around it.
+    ///
+    /// The walk goes on past the instance because a nested module takes the
+    /// default clocking of the module it is declared in, and the elaborated
+    /// design doesn't tell a nested module from an instantiated one. An
+    /// instantiated module takes none from its parent, so without one of its
+    /// own, a call or an assertion that asks here has no clock at all. The
+    /// LRM doesn't allow that (§16.9.3, §16.14.6), so no legal design reads
+    /// its parent's clock through this. A call in such a module's always block
+    /// that waits is one of these: it gets the parent's clock, not the block's.
+    pub(super) fn default_clocking_in(&self, scope: &str) -> Option<&(String, EdgeKind)> {
+        if self.default_clockings.is_empty() {
+            return None;
+        }
+        let mut cur = scope;
+        loop {
+            if let Some(clocking) = self.default_clockings.get(cur) {
+                return Some(clocking);
+            }
+            if cur.is_empty() {
+                return None;
+            }
+            cur = cur.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+    }
+
+    /// §16.14.6: the event of an always block with the events `events` that
+    /// clocks the sampled-value calls in its `body`. The inferred clock is
+    /// the one edge whose signal the body names nowhere else, in a body
+    /// without a further blocking timing control. `None` for a block without
+    /// an edge. The names resolve in `activation_scope`.
+    fn block_clock(&self, events: &[SensitivityId], body: &Statement) -> Option<BlockClock> {
+        let mut edges: Vec<(u8, usize)> = events
+            .iter()
+            .filter_map(|s| match s.edge {
+                EdgeKind::Posedge => Some((1, s.signal_id)),
+                EdgeKind::Negedge => Some((2, s.signal_id)),
+                EdgeKind::LsbEdge => Some((3, s.signal_id)),
+                EdgeKind::AnyEdge => None,
+            })
+            .collect();
+        let first = *edges.first()?;
+        let named = self.signals_named_in(body);
+        edges.retain(|(_, id)| !named.contains(id));
+        let only = match edges[..] {
+            [edge] => Some(edge),
+            _ => None,
+        };
+        let mut waits =
+            Self::stmt_contains_delay_control(body) || Self::stmt_contains_event_control(body);
+        crate::should_fail_lint::for_each_stmt(body, &mut |s| {
+            use crate::ast::stmt::StatementKind as SK;
+            waits |= matches!(
+                s.kind,
+                SK::Wait { .. } | SK::WaitFork | SK::WaitOrder { .. }
+            );
+        });
+        let (edge, signal) = only.unwrap_or(first);
+        Some(BlockClock {
+            edge,
+            signal,
+            inferred: only.is_some() && !waits,
+        })
+    }
+
+    /// The signals `body` names outside its assertion statements and outside
+    /// the arguments of its sampled-value calls (§16.14.6).
+    fn signals_named_in(&self, body: &Statement) -> HashSet<usize> {
+        use super::elaborate::{for_each_stmt_expr, for_each_sub_expr};
+        let mut skip: HashSet<*const Expression> = HashSet::default();
+        crate::should_fail_lint::for_each_stmt(body, &mut |s| {
+            if matches!(s.kind, crate::ast::stmt::StatementKind::Assertion(_)) {
+                for_each_stmt_expr(s, &mut |e| {
+                    for_each_sub_expr(e, &mut |x| {
+                        skip.insert(x as *const Expression);
+                    });
+                });
+            }
+        });
+        let mut named = HashSet::default();
+        for_each_stmt_expr(body, &mut |e| {
+            for_each_sub_expr(e, &mut |x| {
+                if skip.contains(&(x as *const Expression)) {
+                    return;
+                }
+                match &x.kind {
+                    // Visited before its arguments.
+                    ExprKind::SystemCall(call)
+                        if matches!(
+                            call.name.as_str(),
+                            "$rose" | "$fell" | "$stable" | "$changed" | "$past" | "$sampled"
+                        ) =>
+                    {
+                        for arg in &call.args {
+                            for_each_sub_expr(arg, &mut |y| {
+                                skip.insert(y as *const Expression);
+                            });
+                        }
+                    }
+                    ExprKind::Ident(_) => named.extend(self.get_lhs_signal_id(x)),
+                    _ => {}
+                }
+            });
+        });
+        named
+    }
+
     /// §16.9.3 sampled-value function with an EXPLICIT clocking argument
-    /// (`$rose(x, @(posedge clk))`) or, in a procedural context, the
-    /// module's `default clocking`. Returns `(sample_at_latest_edge,
+    /// (`$rose(x, @(posedge clk))`) or, in a procedural context, the clock
+    /// inferred there. Returns `(sample_at_latest_edge,
     /// sample_n_edges_back)`; None -> caller uses its legacy (inferred/SVA)
     /// path.
     pub(super) fn sampled_fn_via_watch(
@@ -923,6 +1040,8 @@ impl Simulator {
         if !Self::same_past_gate(w.gate.as_ref(), gate) {
             w.gate = gate.cloned();
             w.gate_code.gate_changed();
+            // The other uses have to be evaluated to get their gate back.
+            self.sva_watch_changed(widx);
         }
         if self.sampled_registering
             && let Some(g) = args.get(2)
@@ -984,30 +1103,32 @@ impl Simulator {
                 .or(Some(usize::MAX));
         }
         if edge_code.is_none() {
-            // Procedural context + default clocking: infer from it.
-            // No default clocking: fall back to the clock inferred from the
-            // enclosing always block. Without this, procedural `$rose(a)`
-            // inside `always @(posedge clk)` had no history at all — `prev`
-            // defaulted to `cur`, so $rose/$fell were ALWAYS 0 and $stable
-            // ALWAYS 1, silently.
-            if !self.clocking_meta.contains_key("__xz_default_clocking") {
-                let (ec, cid) = Self::sampled_site_lookup(
-                    &self.sampled_site_clock,
-                    expr.span.start as usize,
-                    self.activation_scope.borrow().as_deref().unwrap_or(""),
-                    !self.sampled_registering,
-                )?;
-                edge_code = Some(ec);
-                clk_id = Some(cid);
-            }
-            if edge_code.is_none() {
-                let (clk_str, _) = self.clocking_meta.get("__xz_default_clocking")?.clone();
-                // clocking_meta stores the bare clock SIGNAL name (the parser
-                // drops the event's edge); default clocking events are
-                // overwhelmingly posedge — same assumption the `##N` cycle-delay
-                // machinery makes.
-                edge_code = Some(1);
+            // Procedural context: the enclosing block's inferred clock, else
+            // the default clocking there (§16.9.3), else the block's edge.
+            // Without the last, `$rose(a)` in a block whose clock can't be
+            // inferred had no history at all.
+            let scope = self.activation_scope.borrow();
+            let scope = scope.as_deref().unwrap_or("");
+            let block = Self::sampled_site_lookup(
+                &self.sampled_site_clock,
+                expr.span.start as usize,
+                scope,
+                !self.sampled_registering,
+            );
+            if !block.is_some_and(|b| b.inferred)
+                && let Some((clk_str, edge)) = self.default_clocking_in(scope)
+            {
+                edge_code = Some(match edge {
+                    EdgeKind::Negedge => 2,
+                    EdgeKind::LsbEdge => 3,
+                    EdgeKind::AnyEdge => 0,
+                    EdgeKind::Posedge => 1,
+                });
                 clk_id = self.signal_name_to_id.get(clk_str.trim()).copied();
+            } else {
+                let block = block?;
+                edge_code = Some(block.edge);
+                clk_id = Some(block.signal);
             }
         }
         let clk_id = clk_id?;
@@ -1053,14 +1174,9 @@ impl Simulator {
             v
         } else if Self::sampled_reads_triggered(operand) {
             // Its other signals at their Preponed values.
-            let mut saved = self.sampled_watches[widx].slot_values.clone();
-            for (sid, v) in &mut saved {
-                std::mem::swap(&mut self.signal_table[*sid], v);
-            }
+            let replaced = self.enter_samples(widx);
             let cur = self.eval_expr(operand);
-            for (sid, v) in saved.into_iter().rev() {
-                self.signal_table[sid] = v;
-            }
+            self.leave_samples(replaced);
             cur
         } else {
             self.eval_expr(operand)
@@ -1094,11 +1210,7 @@ impl Simulator {
         // Off the clock's tick the current sample is still the operand's
         // PREPONED value in this slot (§16.5.1), not its live one: an
         // operand written earlier in the slot must not count yet.
-        let sid = w.sig_id?;
-        match &w.slot_val {
-            Some(v) if w.slot_time == Some(self.time) => Some(v.clone()),
-            _ => Some(self.slot_preponed(sid)),
-        }
+        w.sig_id.map(|sid| self.watch_preponed(sid))
     }
 
     /// The sample `n` edges back, at least 1, in the history of watch `widx`
@@ -1303,7 +1415,7 @@ impl Simulator {
     /// §16.14.6: the signals whose time-step start value tells whether a
     /// procedural concurrent assertion registered later in the time step is
     /// at a tick of its clock: every signal named like the clock of such an
-    /// assertion (or of a named property, or the default clocking's, when
+    /// assertion (or of a named property, or a default clocking's, when
     /// one has no explicit clock). An extra match costs only its sample.
     pub(super) fn collect_sva_clock_watch(&mut self) {
         let mut leaves = std::mem::take(&mut self.always_sva_clocks);
@@ -1320,7 +1432,7 @@ impl Simulator {
             for body in self.module.property_decls.values() {
                 Self::sva_expr_clocks(body, &mut leaves);
             }
-            if let Some((clk, _)) = self.clocking_meta.get("__xz_default_clocking") {
+            for (clk, _) in self.default_clockings.values() {
                 let leaf = clk.rsplit(['.', ':']).next().unwrap_or_default();
                 leaves.insert(leaf.to_string());
             }
@@ -1575,7 +1687,7 @@ impl Simulator {
             }
             let e = self.sampled_watches[i].expr.clone();
             let ops = self.sampled_watches[i].sample_ids.clone();
-            let v = self.eval_with_defaults(&e, &ops);
+            let v = self.in_watch_context(i, |sim| sim.eval_with_defaults(&e, &ops));
             self.sampled_watches[i].default = Some(v);
         }
     }
@@ -1627,22 +1739,22 @@ impl Simulator {
         // Read through a second handle on the list instead of cloning every
         // block's statement (the registration below needs `&mut self`).
         let blocks = Arc::clone(&self.edge_blocks);
-        for b in blocks.iter() {
-            let clk = b.resolved_sensitivities.iter().find_map(|s| match s.edge {
-                EdgeKind::Posedge => Some((1u8, s.signal_id)),
-                EdgeKind::Negedge => Some((2u8, s.signal_id)),
-                _ => None,
-            });
-            if let Some((ec, cid)) = clk {
-                *self.activation_scope.borrow_mut() = Some(b.scope.clone());
-                self.record_sampled_sites(&b.stmt, ec, cid);
+        for b in blocks
+            .iter()
+            .filter(|b| Self::stmt_has_sampled_call(&b.stmt))
+        {
+            *self.activation_scope.borrow_mut() = Some(b.scope.clone());
+            if let Some(clock) = self.block_clock(&b.resolved_sensitivities, &b.stmt) {
+                self.record_sampled_sites(&b.stmt, clock);
                 self.scan_sampled_stmt(&b.stmt);
             }
         }
-        for (st, scope, ec, cid) in std::mem::take(&mut self.proc_sampled_blocks) {
+        for (st, scope, events) in std::mem::take(&mut self.proc_sampled_blocks) {
             *self.activation_scope.borrow_mut() = Some(scope);
-            self.record_sampled_sites(&st, ec, cid);
-            self.scan_sampled_stmt(&st);
+            if let Some(clock) = self.block_clock(&events, &st) {
+                self.record_sampled_sites(&st, clock);
+                self.scan_sampled_stmt(&st);
+            }
         }
         self.sampled_registering = false;
         *self.activation_scope.borrow_mut() = saved_activation_scope;
@@ -1770,14 +1882,14 @@ impl Simulator {
     }
 
     /// Tag every sampled-value call site inside `st` with the block's clock.
-    pub(super) fn record_sampled_sites(&mut self, st: &Statement, ec: u8, cid: usize) {
+    pub(super) fn record_sampled_sites(&mut self, st: &Statement, clock: BlockClock) {
         let mut sites: Vec<usize> = Vec::new();
         Self::collect_sampled_sites_stmt(st, &mut sites);
         for site in sites {
             let scope = self.sampled_scope();
             let v = self.sampled_site_clock.entry(site).or_default();
             if !v.iter().any(|(s, _)| **s == *scope) {
-                v.push((scope.into(), (ec, cid)));
+                v.push((scope.into(), clock));
             }
         }
     }
@@ -1786,11 +1898,23 @@ impl Simulator {
     /// inside a statement — the key `sampled_site_clock` and
     /// `sampled_watch_site` both use.
     pub(super) fn collect_sampled_sites_stmt(st: &Statement, out: &mut Vec<usize>) {
-        use crate::ast::stmt::StatementKind as SK;
+        Self::for_each_procedural_expr(st, &mut |e| Self::collect_sampled_sites_expr(e, out));
+    }
+
+    /// The expressions that `st` and the statements in it evaluate where the
+    /// procedure runs. An event control's are not among them, nor is a
+    /// concurrent assertion, whose own clock its sampled-value calls take.
+    pub(super) fn for_each_procedural_expr(st: &Statement, f: &mut dyn FnMut(&Expression)) {
+        use crate::ast::stmt::{ForInit, StatementKind as SK};
         match &st.kind {
             SK::SeqBlock { stmts, .. } | SK::ParBlock { stmts, .. } => {
                 for s in stmts {
-                    Self::collect_sampled_sites_stmt(s, out);
+                    Self::for_each_procedural_expr(s, f);
+                }
+            }
+            SK::VarDecl { declarators, .. } => {
+                for init in declarators.iter().filter_map(|d| d.init.as_ref()) {
+                    f(init);
                 }
             }
             SK::If {
@@ -1799,28 +1923,57 @@ impl Simulator {
                 else_stmt,
                 ..
             } => {
-                Self::collect_sampled_sites_expr(condition, out);
-                Self::collect_sampled_sites_stmt(then_stmt, out);
+                f(condition);
+                Self::for_each_procedural_expr(then_stmt, f);
                 if let Some(e) = else_stmt {
-                    Self::collect_sampled_sites_stmt(e, out);
+                    Self::for_each_procedural_expr(e, f);
                 }
             }
-            SK::TimingControl { stmt, .. } => Self::collect_sampled_sites_stmt(stmt, out),
-            SK::For { body, .. }
-            | SK::While { body, .. }
-            | SK::DoWhile { body, .. }
-            | SK::Repeat { body, .. }
-            | SK::Forever { body }
-            | SK::Foreach { body, .. } => Self::collect_sampled_sites_stmt(body, out),
+            SK::TimingControl { stmt, .. } => Self::for_each_procedural_expr(stmt, f),
+            SK::For {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                for i in init {
+                    match i {
+                        ForInit::VarDecl { init, .. } => f(init),
+                        ForInit::Assign { rvalue, .. } => f(rvalue),
+                    }
+                }
+                condition.iter().chain(step.iter()).for_each(&mut *f);
+                Self::for_each_procedural_expr(body, f);
+            }
+            SK::While { condition, body } | SK::DoWhile { body, condition } => {
+                f(condition);
+                Self::for_each_procedural_expr(body, f);
+            }
+            SK::Repeat { count, body } => {
+                f(count);
+                Self::for_each_procedural_expr(body, f);
+            }
+            SK::Forever { body } | SK::Foreach { body, .. } => {
+                Self::for_each_procedural_expr(body, f)
+            }
             SK::Case { expr, items, .. } => {
-                Self::collect_sampled_sites_expr(expr, out);
+                f(expr);
                 for it in items {
-                    Self::collect_sampled_sites_stmt(&it.stmt, out);
+                    it.patterns
+                        .iter()
+                        .chain(it.guard.as_deref())
+                        .for_each(&mut *f);
+                    Self::for_each_procedural_expr(&it.stmt, f);
                 }
             }
-            SK::BlockingAssign { rvalue, .. } => Self::collect_sampled_sites_expr(rvalue, out),
-            SK::NonblockingAssign { rvalue, .. } => Self::collect_sampled_sites_expr(rvalue, out),
-            SK::Expr(e) => Self::collect_sampled_sites_expr(e, out),
+            SK::Assertion(a) if !a.is_property && !a.is_sequence => {
+                f(&a.expr);
+                for action in a.action.iter().chain(&a.else_action) {
+                    Self::for_each_procedural_expr(action, f);
+                }
+            }
+            SK::BlockingAssign { rvalue, .. } | SK::NonblockingAssign { rvalue, .. } => f(rvalue),
+            SK::Expr(e) => f(e),
             _ => {}
         }
     }
@@ -1929,43 +2082,7 @@ impl Simulator {
     }
 
     pub(super) fn scan_sampled_stmt(&mut self, st: &Statement) {
-        use crate::ast::stmt::StatementKind as SK;
-        match &st.kind {
-            SK::SeqBlock { stmts, .. } | SK::ParBlock { stmts, .. } => {
-                for s in stmts {
-                    self.scan_sampled_stmt(s);
-                }
-            }
-            SK::If {
-                condition,
-                then_stmt,
-                else_stmt,
-                ..
-            } => {
-                self.scan_sampled_expr(condition);
-                self.scan_sampled_stmt(then_stmt);
-                if let Some(e) = else_stmt {
-                    self.scan_sampled_stmt(e);
-                }
-            }
-            SK::TimingControl { stmt, .. } => self.scan_sampled_stmt(stmt),
-            SK::For { body, .. }
-            | SK::While { body, .. }
-            | SK::DoWhile { body, .. }
-            | SK::Repeat { body, .. }
-            | SK::Forever { body }
-            | SK::Foreach { body, .. } => self.scan_sampled_stmt(body),
-            SK::Case { expr, items, .. } => {
-                self.scan_sampled_expr(expr);
-                for it in items {
-                    self.scan_sampled_stmt(&it.stmt);
-                }
-            }
-            SK::BlockingAssign { rvalue, .. } => self.scan_sampled_expr(rvalue),
-            SK::NonblockingAssign { rvalue, .. } => self.scan_sampled_expr(rvalue),
-            SK::Expr(e) => self.scan_sampled_expr(e),
-            _ => {}
-        }
+        Self::for_each_procedural_expr(st, &mut |e| self.scan_sampled_expr(e));
     }
 
     pub(super) fn scan_sampled_expr(&mut self, e: &Expression) {
@@ -2135,20 +2252,6 @@ impl Simulator {
         }
     }
 
-    /// §16.5.1: the sampled value of signal `id` in this slot's Preponed
-    /// region. In time slot 0 that is its default sampled value: the
-    /// preponed snapshot is taken after the time-0 settle has run the
-    /// continuous assignments, so it would read what they drive.
-    #[inline]
-    pub(super) fn slot_preponed(&self, id: usize) -> Value {
-        if self.time == 0
-            && let Some(v) = self.sampled_defaults.get(&id)
-        {
-            return v.clone();
-        }
-        self.preponed_value_of(id)
-    }
-
     /// §16.5.1: in time slot 0, the default sampled value of signal `id`
     /// (`sampled_defaults`), when it has one.
     pub(super) fn slot0_default(&self, id: usize) -> Option<Value> {
@@ -2315,7 +2418,7 @@ impl Simulator {
             &self.sampled_watch_site,
             site,
             self.activation_scope.borrow().as_deref().unwrap_or(""),
-            !self.sampled_registering,
+            self.sampled_site_is_registered(site),
         ) {
             if depth + 1 > self.sampled_watches[i].depth {
                 self.sampled_watches[i].depth = depth + 1;
@@ -2431,13 +2534,12 @@ impl Simulator {
             action_gate: false,
             pending_sample: None,
             sample_ids: Vec::new(),
-            slot_values: Vec::new(),
             depth: depth + 1,
+            same: 0,
             last_sample_time: None,
-            slot_val: None,
-            slot_time: None,
             default,
             site: clock_site,
+            scope: self.activation_scope.borrow().clone(),
             op_code: Default::default(),
             gate_code: Default::default(),
         });
@@ -2479,130 +2581,6 @@ impl Simulator {
             _ => {}
         });
         hit
-    }
-
-    /// §16.13.6: correct this slot's sample of every watch whose operand
-    /// reads `triggered`, now that the end-point sites have ticked. The
-    /// operand's other signals keep their Preponed values.
-    pub(super) fn refresh_triggered_samples(&mut self) {
-        for i in 0..self.sampled_watches.len() {
-            let w = &self.sampled_watches[i];
-            if w.last_sample_time != Some(self.time)
-                || w.hist.is_empty()
-                || !Self::sampled_reads_triggered(&w.expr)
-            {
-                continue;
-            }
-            let mut saved = self.sampled_watches[i].slot_values.clone();
-            for (sid, v) in &mut saved {
-                std::mem::swap(&mut self.signal_table[*sid], v);
-            }
-            let e = self.sampled_watches[i].expr.clone();
-            let sample = self.eval_expr(&e);
-            for (sid, v) in saved.into_iter().rev() {
-                self.signal_table[sid] = v;
-            }
-            self.sampled_watches[i].hist[0] = sample;
-        }
-    }
-
-    /// Advance each sampled watch whose clock edged this delta: push the
-    /// PREPONED sample of the operand onto its history.
-    pub(super) fn tick_sampled_watches(&mut self) {
-        for i in 0..self.sampled_watches.len() {
-            if self.sampled_watches[i].slot_time != Some(self.time) {
-                let ids = self.sampled_watches[i].sample_ids.clone();
-                let vals = ids
-                    .into_iter()
-                    .map(|sid| (sid, self.slot_preponed(sid)))
-                    .collect();
-                let slot_val = self.sampled_watches[i]
-                    .sig_id
-                    .map(|sid| self.slot_preponed(sid));
-                let w = &mut self.sampled_watches[i];
-                w.slot_values = vals;
-                w.slot_val = slot_val;
-                w.slot_time = Some(self.time);
-            }
-            let (clk_id, edge) = {
-                let w = &self.sampled_watches[i];
-                (w.clk_id, w.edge)
-            };
-            let fired = if self.sampled_watches[i].clock_events.is_empty() && clk_id == usize::MAX {
-                // An unbound inferred clock has no ticks to sample.
-                false
-            } else if self.sampled_watches[i].clock_events.is_empty() {
-                self.check_edge_id(clk_id, edge)
-            } else {
-                let mut events = std::mem::take(&mut self.sampled_watches[i].clock_events);
-                let fired = self.sva_events_fired(&mut events);
-                self.sampled_watches[i].clock_events = events;
-                fired
-            };
-            if !fired {
-                continue;
-            }
-            let mut saved = self.sampled_watches[i].slot_values.clone();
-            for (sid, v) in &mut saved {
-                std::mem::swap(&mut self.signal_table[*sid], v);
-            }
-            // §16.9.3: a sampled-value call in the operand (`$past(m[$past(i)])`)
-            // takes its clock from the same assertion, so evaluate the operand in
-            // that assertion's context, as its body is.
-            let site = self.sampled_watches[i].site;
-            let prev_site = self.active_sva_site;
-            let prev_scope = site.map(|s| {
-                self.active_sva_site = Some(s);
-                self.activation_scope
-                    .replace(Some(self.sva_sites[s].scope.clone()))
-            });
-            let gate = self.sampled_watches[i].gate.as_ref().map(|_| ());
-            let deferred_gate = self.sampled_watches[i].action_gate && gate.is_some();
-            let qualifies = deferred_gate || gate.is_none() || self.watch_sample(i, true).is_true();
-            let sample = if qualifies {
-                Some(self.watch_sample(i, false))
-            } else {
-                None
-            };
-            if let Some(scope) = prev_scope {
-                self.active_sva_site = prev_site;
-                *self.activation_scope.borrow_mut() = scope;
-            }
-            for (sid, v) in saved.into_iter().rev() {
-                self.signal_table[sid] = v;
-            }
-            if let Some(sample) = sample {
-                let w = &mut self.sampled_watches[i];
-                if deferred_gate {
-                    w.pending_sample = Some((self.time, sample));
-                    continue;
-                }
-                w.last_sample_time = Some(self.time);
-                w.hist.push_front(sample);
-                while w.hist.len() > w.depth + 1 {
-                    w.hist.pop_back();
-                }
-            }
-        }
-    }
-
-    /// §16.9.3 / §16.14.1: the operand is sampled in Preponed, but an
-    /// action block's unsampled gate is evaluated after NBA, before actions.
-    pub(super) fn finish_action_sampled_watches(&mut self) {
-        for i in 0..self.sampled_watches.len() {
-            let Some((time, sample)) = self.sampled_watches[i].pending_sample.take() else {
-                continue;
-            };
-            let gate = self.sampled_watches[i].gate.clone();
-            if gate.as_ref().is_none_or(|g| self.eval_expr(g).is_true()) {
-                let w = &mut self.sampled_watches[i];
-                w.last_sample_time = Some(time);
-                w.hist.push_front(sample);
-                while w.hist.len() > w.depth + 1 {
-                    w.hist.pop_back();
-                }
-            }
-        }
     }
 
     /// One edge pass: detect the edges of `detect_subset` (every edge
@@ -2685,6 +2663,8 @@ impl Simulator {
     #[inline(never)]
     fn check_edges_small(&mut self, subset: &[usize]) {
         if self.edge_pass_depth >= EDGE_PASS_DEPTH_LIMIT {
+            // A clock may have moved with no sample taken (§16.9.3).
+            self.sva_all_stale();
             return;
         }
         self.edge_pass_depth += 1;
@@ -3016,6 +2996,8 @@ impl Simulator {
         // outer pass's post-exec rescan still delivers what is pending.
         const EDGE_PASS_DEPTH_LIMIT: u32 = 8;
         if self.edge_pass_depth >= EDGE_PASS_DEPTH_LIMIT {
+            // A clock may have moved with no sample taken (§16.9.3).
+            self.sva_all_stale();
             return;
         }
         self.edge_pass_depth += 1;
@@ -4102,6 +4084,12 @@ impl Simulator {
         // reads as a fresh edge against this prev, so the rescan drain can
         // re-trigger sensitive blocks without re-firing the edge already
         // consumed here.
+        // The baselines move on: the watches' cells keep their Preponed values.
+        if !self.sampled_watches.is_empty() {
+            for &(sid, ..) in &fired_snap {
+                self.keep_slot_sample(sid);
+            }
+        }
         for &(sid, v, x) in &fired_snap {
             self.prev_val[sid] = v;
             self.prev_xz[sid] = x;

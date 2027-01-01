@@ -196,8 +196,9 @@ impl Simulator {
         inferred: Option<&EventExpr>,
         span: Span,
     ) {
+        let scope = self.running_instance_scope();
         for event in events.iter_mut().filter(|ev| Self::sva_is_inferred_clock(ev)) {
-            if let Some(mut actual) = self.sva_assertion_clock(inferred, span) {
+            if let Some(mut actual) = self.sva_assertion_clock(inferred, span, scope) {
                 if let Some(filter) = event.iff.take() {
                     actual.iff = Some(match actual.iff.take() {
                         Some(outer) => Expression::new(ExprKind::Binary {
@@ -213,28 +214,32 @@ impl Simulator {
         }
     }
 
+    /// The clock of an assertion in `scope` that names none: the one
+    /// `inferred` from its procedure, else the default clocking's.
     pub(in crate::compiler::simulator) fn sva_assertion_clock(
         &self,
         inferred: Option<&EventExpr>,
         span: Span,
+        scope: &str,
     ) -> Option<EventExpr> {
         if let Some(inferred) = inferred {
             return Some(inferred.clone());
         }
-        let name = "__xz_default_clocking";
-        let (clk, _) = self.clocking_meta.get(name)?;
-        let edge = match self.clocking_edge.get(name) {
-            Some(EdgeKind::Negedge) => Some(Edge::Negedge),
-            Some(EdgeKind::LsbEdge) => Some(Edge::Edge),
-            Some(EdgeKind::AnyEdge) => None,
-            _ => Some(Edge::Posedge),
+        let (clk, edge) = self.default_clocking_in(scope)?;
+        let edge = match edge {
+            EdgeKind::Negedge => Some(Edge::Negedge),
+            EdgeKind::LsbEdge => Some(Edge::Edge),
+            EdgeKind::AnyEdge => None,
+            EdgeKind::Posedge => Some(Edge::Posedge),
+        };
+        // `clk` is the signal's full name. Resolved in the instance, it could
+        // name a port there instead.
+        let expr = match self.signal_name_to_id.get(clk.trim()) {
+            Some(&id) => Self::sva_signal_marker(id, span),
+            None => Self::flat_name_ident(clk.clone(), span),
         };
         Some(EventExpr {
-            expr: Self::hier_ident_expr(vec![HierPathSegment {
-                name: crate::ast::Identifier { name: clk.clone(), span },
-                selects: Vec::new(),
-                scoped: false,
-            }], span),
+            expr,
             edge,
             iff: None,
             span,
@@ -245,7 +250,7 @@ impl Simulator {
     /// (`@(posedge x iff g)`), used to tell whether two embedded clock event
     /// lists describe the same clock. Comparing raw `Debug` output would
     /// differ on every iterator's `Span`, so the clock expression is reduced
-    /// to its flat name.
+    /// to its flat name, a signal marker to its signal.
     fn sva_event_key(ev: &crate::ast::stmt::EventExpr) -> String {
         let edge = match ev.edge {
             Some(crate::ast::stmt::Edge::Posedge) => "posedge ",
@@ -267,6 +272,9 @@ impl Simulator {
                     .join("."),
                 crate::ast::expr::ExprKind::MemberAccess(bx_member_access) => {let (expr, member) = (&bx_member_access.expr, &bx_member_access.member);
                     format!("{}.{}", hier_name(expr), member.name)
+                }
+                crate::ast::expr::ExprKind::SystemCall(call) if call.name == SVA_SIG_MARKER => {
+                    format!("#{:?}", Simulator::sva_signal_marker_id(&call.args))
                 }
                 _ => format!("{:?}", std::mem::discriminant(&e.kind)),
             }
@@ -1225,7 +1233,7 @@ impl Simulator {
             }
         }
         let context = self
-            .sva_assertion_clock(None, head.span)
+            .sva_assertion_clock(None, head.span, self.running_instance_scope())
             .map(|ev| vec![ev]);
         let spec = self.seq_endpoint_spec(
             head,
@@ -1386,25 +1394,30 @@ impl Simulator {
             return;
         }
         let mut refs = Vec::new();
+        let mut add = |st: &Statement, scope: &str| {
+            let mut heads = Vec::new();
+            self.seq_method_refs_stmt(st, &mut heads);
+            refs.extend(heads.into_iter().map(|head| {
+                let clock = self.sva_assertion_clock(None, Span::dummy(), scope);
+                (head, clock.map(|ev| vec![ev]))
+            }));
+        };
         for ib in &self.module.initial_blocks {
-            self.seq_method_refs_stmt(&ib.stmt, &mut refs);
+            add(&ib.stmt, &ib.scope);
         }
         for p in &self.module.pending_initial {
-            self.seq_method_refs_stmt(&p.source, &mut refs);
+            add(&p.source, &format!("{}{}", p.ctx.prefix, p.gen_scope));
         }
         for ab in &self.module.always_blocks {
-            self.seq_method_refs_stmt(&ab.stmt, &mut refs);
+            add(&ab.stmt, &ab.scope);
         }
         for b in self.edge_blocks.iter() {
-            self.seq_method_refs_stmt(&b.stmt, &mut refs);
+            add(&b.stmt, &b.scope);
         }
-        for (st, ..) in &self.proc_sampled_blocks {
-            self.seq_method_refs_stmt(st, &mut refs);
+        for (st, scope, _) in &self.proc_sampled_blocks {
+            add(st, scope);
         }
-        let context = self
-            .sva_assertion_clock(None, Span::dummy())
-            .map(|ev| vec![ev]);
-        for head in refs {
+        for (head, context) in refs {
             if let Some(spec) = self.seq_endpoint_spec(
                 &head,
                 context.as_deref(),
@@ -2331,8 +2344,8 @@ impl Simulator {
     /// §16.12: `disable iff` uses the current value in the assertion's
     /// scope, independently of its sampling clock.
     pub(super) fn sva_site_disabled(&mut self, i: usize) -> bool {
-        // A guard of signal reads and operators gives the same result while
-        // none of its cells moves (#1654).
+        // A guard that reads variables alone gives the same result while none
+        // of its cells moves (#1654).
         if let Some(memo) = &self.sva_sites[i].guard_memo
             && let Some(last) = memo.last
             && memo
@@ -2350,7 +2363,7 @@ impl Simulator {
         let prev_active = self.active_sva_site.replace(i);
         let prev_scope = self.activation_scope.borrow().clone();
         *self.activation_scope.borrow_mut() = Some(self.sva_sites[i].scope.clone());
-        let disabled = self.eval_expr(&guard).is_true();
+        let disabled = self.sva_guard_holds(i, &guard);
         self.sva_sites[i].disable = Some(guard);
         self.active_sva_site = prev_active;
         *self.activation_scope.borrow_mut() = prev_scope;
@@ -2456,7 +2469,7 @@ impl Simulator {
     /// The tally of site `i` in `assert_insts`. `None` for a sequence
     /// monitor, which has none, and while coverage control has the
     /// assertion stopped (§40.3.2.1).
-    fn sva_inst_tally(&mut self, i: usize) -> Option<&mut AssertInst> {
+    pub(super) fn sva_inst_tally(&mut self, i: usize) -> Option<&mut AssertInst> {
         let site = &self.sva_sites[i];
         if self.coverage_control.assertion_stopped(&site.scope, site.stat_key) {
             return None;
@@ -2467,6 +2480,7 @@ impl Simulator {
 
     /// Drop the attempts in flight a `disable iff` disables.
     pub(super) fn sva_drop_attempts(&mut self, i: usize) {
+        self.sva_sites[i].repeat.forget();
         // silimate: count them in the instance's tally
         let n = self.sva_sites[i].attempts.len() as u64;
         if let Some(ai) = self.sva_inst_tally(i) {
@@ -4209,6 +4223,8 @@ impl Simulator {
             settled: Vec::new(),
             quiet_disable: disable.as_ref().is_some_and(Self::sva_quiet_disable),
             guard_memo: disable.as_ref().and_then(|g| self.sva_guard_memo(g)),
+            guard_code: Default::default(),
+            repeat: Default::default(),
             disable,
             fired: false,
             clk_mask: 0,
@@ -4246,10 +4262,14 @@ impl Simulator {
                 .get(self.sva_sites.last().unwrap().clock_signal.as_str())
                 .copied()
                 .unwrap_or(usize::MAX);
-            let ec = match edge {
-                1 => 2,
-                2 => 0,
-                _ => 1,
+            let clock = BlockClock {
+                edge: match edge {
+                    1 => 2,
+                    2 => 0,
+                    _ => 1,
+                },
+                signal: cid,
+                inferred: cid != usize::MAX,
             };
             let saved_scope = self.activation_scope.borrow().clone();
             *self.activation_scope.borrow_mut() =
@@ -4261,11 +4281,11 @@ impl Simulator {
                 StatementKind::Expr(body_expanded.clone()),
                 body_expanded.span,
             );
-            self.record_sampled_sites(&body_stmt, ec, cid);
+            self.record_sampled_sites(&body_stmt, clock);
             self.scan_sampled_expr(&body_expanded);
             for action in [&a.action, &a.else_action].into_iter().flatten() {
                 let first = self.sampled_watches.len();
-                self.record_sampled_sites(action, ec, cid);
+                self.record_sampled_sites(action, clock);
                 self.scan_sampled_stmt(action);
                 for watch in &mut self.sampled_watches[first..] {
                     watch.action_gate = true;
@@ -4334,27 +4354,7 @@ impl Simulator {
                 &inner.kind
             {let (events, b) = (&bx_sva_clocked11.events, &bx_sva_clocked11.body);
                 ((*events).clone(), (**b).clone())
-            } else if let Some((clk, _)) = self.clocking_meta.get("__xz_default_clocking") {
-                let edge = match self.clocking_edge.get("__xz_default_clocking") {
-                    Some(EdgeKind::Negedge) => Edge::Negedge,
-                    _ => Edge::Posedge,
-                };
-                let event = EventExpr {
-                    expr: Self::hier_ident_expr(
-                        vec![HierPathSegment {
-                            name: crate::ast::Identifier {
-                                name: clk.clone(),
-                                span: crate::ast::Span::dummy(),
-                            },
-                            selects: Vec::new(),
-                            scoped: false,
-                        }],
-                        crate::ast::Span::dummy(),
-                    ),
-                    edge: Some(edge),
-                    iff: None,
-                    span: crate::ast::Span::dummy(),
-                };
+            } else if let Some(event) = self.sva_assertion_clock(None, Span::dummy(), "") {
                 (vec![event], body)
             } else {
                 // No way to clock it: it can still be `triggered`-read as a
@@ -4479,6 +4479,8 @@ impl Simulator {
                 settled: Vec::new(),
                 quiet_disable: true,
                 guard_memo: disable.as_ref().and_then(|g| self.sva_guard_memo(g)),
+                guard_code: Default::default(),
+                repeat: Default::default(),
                 disable,
                 fired: false,
                 clk_mask: 0,
@@ -5501,6 +5503,7 @@ impl Simulator {
             // site (#1654). A cell no site samples any more keeps an entry
             // that nothing reads.
             self.sva_preponed_watched = false;
+            self.sva_all_stale();
             self.sva_preponed_counts[0] += 1;
             let table = &self.signal_table;
             for (&id, v) in self.sva_preponed.iter_mut() {
@@ -5529,7 +5532,11 @@ impl Simulator {
                 for j in 0..self.sva_sites[i].sampled_ids.len() {
                     let id = self.sva_sites[i].sampled_ids[j];
                     let old = if let Some(cur) = self.signal_table.get(id) {
-                        self.sva_preponed.insert(id, cur.clone())
+                        let old = self.sva_preponed.insert(id, cur.clone());
+                        if old.as_ref() != Some(cur) {
+                            self.sva_cell_changed(id);
+                        }
+                        old
                     } else if is_packed_id(id) {
                         self.sva_preponed.insert(id, self.packed.read(id))
                     } else {
@@ -5593,16 +5600,19 @@ impl Simulator {
                 && cur != v
             {
                 v.clone_from(cur);
+                self.sva_cell_changed(id);
             }
         }
         written.clear();
         self.event_waiters.sva_dirty = written;
         self.sva_preponed_counts[1] += self.sva_preponed_retake.len() as u64;
-        for &id in &self.sva_preponed_retake {
+        for k in 0..self.sva_preponed_retake.len() {
+            let id = self.sva_preponed_retake[k];
             if let Some(v) = self.sva_preponed.get_mut(&id) {
                 if let Some(cur) = self.signal_table.get(id) {
                     if cur != v {
                         v.clone_from(cur);
+                        self.sva_cell_changed(id);
                     }
                 } else {
                     *v = self.packed.read(id);
@@ -6144,6 +6154,8 @@ impl Simulator {
         }
         self.sva_scan.built = Some((n, self.sva_sites_gen));
         let scan = &mut self.sva_scan;
+        let sites = &self.sva_sites;
+        scan.loud.retain(|&i| !sites[i].quiet_disable);
         for (k, cell) in scan.cells.iter_mut().enumerate() {
             let now = self.signal_table[cell.0].get_bit_code(cell.1);
             if now != cell.2 {
@@ -6370,6 +6382,11 @@ impl Simulator {
                 }
                 continue;
             }
+            // The result of the last tick stands (`sva_repeat`).
+            if !late && self.sva_repeat_tick(i) {
+                continue;
+            }
+            let expected = self.sva_forget_result(i);
             self.sva_sites[i].tick_time = Some(self.time);
             if !self.sva_sites[i].seq_reads.is_empty() {
                 self.seq_note_reader_tick(i);
@@ -6451,6 +6468,7 @@ impl Simulator {
                 let padded = self.sva_take_meta(i, n);
                 self.sva_sites[i].attempt_meta = padded;
             }
+            let alone = n == 0 && settled.is_empty() && !late;
             let mut started = 0usize;
             if self.sva_sites[i].procedural {
                 // §16.14.6: one attempt per matured instance, none otherwise.
@@ -6503,9 +6521,11 @@ impl Simulator {
             let mut result_meta: Vec<SvaAttemptMeta> = settled_meta;
             result_meta.resize(results.len(), new_meta);
             let mask = multiclock.then_some(clk_mask);
+            let interpreted = self.pure_stats.interpreted();
             self.sva_step_attempts(i, &node, mask, skip, &mut results, &mut result_meta);
             self.restore_preponed_names(saved_names);
             self.restore_preponed(saved);
+            let programs = self.pure_stats.interpreted() == interpreted;
             self.sva_sites[i].sampled_ids = sampled_ids;
             self.sva_sites[i].sampled_names = sampled_names;
             // IEEE 1800-2017 Clause 39: with stepping enabled, report attempts
@@ -6535,7 +6555,11 @@ impl Simulator {
                     }
                 }
             } else {
+                self.sva_keep_result(i, &results, alone && started == 1, programs);
                 self.sva_report_outcomes(i, results, result_meta);
+                if let Some(expected) = expected {
+                    self.sva_check_repeat(i, expected);
+                }
             }
             self.active_sva_site = prev_active;
             *self.activation_scope.borrow_mut() = prev_activation_scope;
@@ -6756,6 +6780,9 @@ impl Simulator {
         span: Span,
     ) -> Option<Expression> {
         let name = self.resolve_hier_name(h).into_owned();
+        if self.scope_is_lost(h, &name) {
+            return None;
+        }
         let &id = self.signal_name_to_id.get(name.as_str())?;
         if self.has_array_entry(&name)
             || self.has_array_2d_or_nd(&name)
@@ -6765,7 +6792,12 @@ impl Simulator {
         {
             return None;
         }
-        Some(Expression::new(
+        Some(Self::sva_signal_marker(id, span))
+    }
+
+    /// The `SVA_SIG_MARKER` read of signal `id`.
+    fn sva_signal_marker(id: usize, span: Span) -> Expression {
+        Expression::new(
             ExprKind::SystemCall(Box::new(SystemCallData {
                 name: SVA_SIG_MARKER.to_string(),
                 args: vec![Expression::new(
@@ -6780,7 +6812,7 @@ impl Simulator {
                 )],
             })),
             span,
-        ))
+        )
     }
 
     /// §16.12, §23.3.3: a `disable iff` guard's whole reads of the parent

@@ -391,7 +391,9 @@ thread_local! {}
 // a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
 // a266: a25e and a265 together.
 // a26d: a25a (a269) and a266 together.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a26d;
+// a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
+// a27b: a26d and a270 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a27b;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -426,9 +428,9 @@ struct SpecPropWidth {
 }
 
 /// Depth at which `run_process_stmts` loop handlers switch from recursing to
-/// trampolining via the event queue. ~2.9KB/frame overflows an 8MB stack near
-/// ~2800; 300 leaves a wide margin while keeping normal (shallow) loops on the
-/// fast recursive path.
+/// trampolining via `run_process_to_wait`. ~2.9KB/frame overflows an 8MB stack
+/// near ~2800; 300 leaves a wide margin while keeping normal (shallow) loops
+/// on the fast recursive path.
 const RPS_TRAMPOLINE_DEPTH: usize = 300;
 /// `edge_exec_writer` value for a position written by more than one
 /// process (or not yet written): the §9.2 rescan wakes every sensitive block.
@@ -995,7 +997,9 @@ macro_rules! write_sig {
 // §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
 // formal reads 0 out of range (s33).
 // s3a: this branch's changes (s36) and s33 together.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs3a";
+// §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
+// s48: s3a and s3d together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs48";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1114,6 +1118,7 @@ mod udp;
 mod unpacked_slices;
 mod value_display;
 mod virtual_interfaces;
+mod watch_samples;
 mod waveforms;
 mod assert_ctl;
 mod code_cov;
@@ -1730,6 +1735,18 @@ pub struct Simulator {
     /// `$past`, …): their preponed value lives in `prev_*` and is read by
     /// `preponed_value_of`, so the incremental snapshot always walks them.
     preponed_ids: Vec<usize>,
+    /// §16.5.1: Preponed values that the edge baseline holds no longer. Not in
+    /// a checkpoint, which is taken at the end of a time slot.
+    #[serde(skip)]
+    slot_samples: watch_samples::SlotSamples,
+    /// The sampled watches by clock and by kind. Derived, not saved: a restored
+    /// run lists them again.
+    #[serde(skip)]
+    watch_lists: watch_samples::WatchLists,
+    /// For the profile (`[PROF] sampled_watches`): the samples the watches
+    /// took, and the Preponed values copied for them.
+    #[serde(skip)]
+    watch_counts: [u64; 2],
     /// Reverse index signal_id → edge_block_idx lists by edge kind, built once after
     /// edge_blocks are classified. Lets `check_edges` iterate edge-sensitive
     /// signals (typically ~100s on c910: clk, rst_b, a few enables) instead
@@ -1824,6 +1841,10 @@ pub struct Simulator {
     /// of sampled-value functions (see `pure_code`).
     #[serde(skip)]
     pure_stats_op: pure_code::PureStats,
+    /// `[PROF] pure_exprs disable_guard`: the compiled `disable iff` guards
+    /// (see `pure_code`).
+    #[serde(skip)]
+    pure_stats_guard: pure_code::PureStats,
     /// §16.9.5 (#1717): for each sequence-monitor site (`kind == 3`), the
     /// canonical event name its match fires (`fire_named_event`), keyed by
     /// the site's `stat_key`. Not saved: monitors re-register on restore.
@@ -1922,6 +1943,10 @@ pub struct Simulator {
     /// not saved.
     #[serde(skip)]
     sva_scan: SvaScan,
+    /// The assertions whose last result stands until something they read
+    /// changes, by what they read (`sva_repeat`). Not saved.
+    #[serde(skip)]
+    sva_readers: sva_repeat::SvaReaders,
     /// Moves when a site's guard or clocks change after registration, so
     /// `sva_scan` is built again.
     #[serde(skip)]
@@ -2065,6 +2090,10 @@ pub struct Simulator {
     /// The `default clocking` block's real name — `##0` consults its
     /// `clocking_last_edge` entry to decide "already at the clocking event".
     default_clocking_cb: Option<String>,
+    /// §14.12: the clocking event of each scope's own `default clocking`, by
+    /// the scope's path (empty for the top module). `##N` still reads the one
+    /// `__xz_default_clocking` entry.
+    default_clockings: HashMap<Box<str>, (String, EdgeKind)>,
     /// LRM §14.4 `#1step` input skew — Preponed (slot-entry) value of every
     /// clocking-block INPUT signal, keyed by signal name. Captured at the top
     /// of each time slot BEFORE callback writes and active/NBA regions run,
@@ -2973,13 +3002,19 @@ pub struct Simulator {
     /// `(body address, frame generation)` of the synchronous loop body whose
     /// block scope `loop_scope_open` holds open across iterations.
     hoisted_scope: (usize, u64),
-    /// Pids whose continuation `continue_stmts_or_trampoline` rescheduled
-    /// with their context left live on the simulator.
+    /// Pids whose continuation `requeue_running_process` or a finished
+    /// `fork...join` rescheduled with a context left live on the simulator.
     trampolined_pids: HashSet<usize>,
+    /// The running process and the rest of it, put aside while its nested
+    /// `run_process_stmts` frames unwind: `run_process_to_wait` goes on with
+    /// it before anything else runs. `None` whenever the event loop runs, so
+    /// a checkpoint never sees it.
+    #[serde(skip)]
+    run_on: Option<(usize, ProcCont)>,
     /// §16.4.2: pids whose next `run_process_stmts_inner` entry continues the
-    /// running activation (`continue_stmts_or_trampoline`), not a resume
-    /// after a suspension: their pending deferred reports and procedural
-    /// assertion instances stay queued.
+    /// running activation (`requeue_running_process`, a finished
+    /// `fork...join`), not a resume after a suspension: their pending deferred
+    /// reports and procedural assertion instances stay queued.
     #[serde(skip)]
     cont_pids: HashSet<usize>,
     /// Pids parked on a delay (`#d`, `#0`, an intra-assignment delay), each
@@ -6258,16 +6293,16 @@ pub struct Simulator {
     /// child module shares the call's span, so the scope tells them apart.
     sampled_watch_site: HashMap<usize, Vec<(Box<str>, usize)>>,
     /// §16.9.3: for a `$rose`/`$fell`/`$stable`/`$changed`/`$past` call with no
-    /// explicit `@(...)` argument and no `default clocking`, the clocking event
-    /// is inferred from the ENCLOSING procedural block's event control. Filled
-    /// in by `register_sampled_watches` (call-site span → (edge code, clock
-    /// signal id)) so the history accumulates from time 0. Keyed per
-    /// activation scope like `sampled_watch_site`.
-    sampled_site_clock: HashMap<usize, Vec<(Box<str>, (u8, usize))>>,
+    /// explicit `@(...)` argument, the clocking event of the ENCLOSING
+    /// procedural block's event control. Filled in by
+    /// `register_sampled_watches` (call-site span → `BlockClock`) so the
+    /// history accumulates from time 0. Keyed per activation scope like
+    /// `sampled_watch_site`.
+    sampled_site_clock: HashMap<usize, Vec<(Box<str>, BlockClock)>>,
     /// Edge-controlled always blocks that run as PROCESSES (blocking body)
-    /// and call a sampled-value function: (body, scope, edge code, clock id),
-    /// consumed by `register_sampled_watches` like the edge blocks.
-    proc_sampled_blocks: Vec<(Statement, String, u8, usize)>,
+    /// and call a sampled-value function: (body, scope, events), consumed by
+    /// `register_sampled_watches` like the edge blocks.
+    proc_sampled_blocks: Vec<(Statement, String, Vec<SensitivityId>)>,
     /// §16.9.3: the operand of each `$sampled` call in an always block,
     /// with the scope it resolves in, taken as the blocks are classified and
     /// consumed by `register_procedural_sampled`.
@@ -6405,6 +6440,7 @@ mod rand_state;
 mod run_options;
 mod scheduler_state;
 mod signal_map;
+mod sva_repeat;
 mod sva_state;
 mod vpi_entry;
 mod word_ops;

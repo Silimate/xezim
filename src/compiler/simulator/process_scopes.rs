@@ -3915,7 +3915,7 @@ impl Simulator {
             let cont = self.forever_cont(pid, body, std::slice::from_ref(body), 0, 4, body);
             let contp = pc.pushed_frame(cont, resume_at);
             if self.forever_depth >= Self::FOREVER_RECURSION_LIMIT {
-                self.event_queue.schedule(self.time, pid, contp);
+                self.run_on_after_unwind(pid, contp);
                 return;
             }
             self.forever_depth += 1;
@@ -4053,7 +4053,7 @@ impl Simulator {
                         let cont = self.forever_cont(pid, body, body_stmts, i, 2, s);
                         let contp = pc.pushed_frame(cont, resume_at);
                         if self.forever_depth >= Self::FOREVER_RECURSION_LIMIT {
-                            self.event_queue.schedule(self.time, pid, contp);
+                            self.run_on_after_unwind(pid, contp);
                             return;
                         }
                         self.forever_depth += 1;
@@ -4091,13 +4091,13 @@ impl Simulator {
                 // continuation, and lands back here — one recursion per loop
                 // iteration. Unbounded, that overflows the Rust stack (an abort,
                 // with no hint of which loop did it) instead of presenting as
-                // what it is: a zero-delay livelock. Past a small depth, hand the
-                // continuation to the scheduler as a delta at the current time.
-                // The loop then spins through the event loop, where it is bounded,
-                // and the stall detector can see it and name it.
+                // what it is: a zero-delay livelock. Past a small depth, unwind the
+                // stack and go on from there (`run_on_after_unwind`). The loop
+                // then spins in `run_on_to_wait`, where the stall detector can
+                // see it and name it.
                 let contp = pc.pushed_frame(cont, resume_at);
                 if self.forever_depth >= Self::FOREVER_RECURSION_LIMIT {
-                    self.event_queue.schedule(self.time, pid, contp);
+                    self.run_on_after_unwind(pid, contp);
                     return;
                 }
                 self.forever_depth += 1;
@@ -4125,10 +4125,7 @@ impl Simulator {
                 let cont = self.forever_cont(pid, body, body_stmts, i, 3, &null);
                 let contp = pc.pushed_frame(cont, resume_at);
                 if self.forever_depth >= Self::FOREVER_RECURSION_LIMIT {
-                    if let Some(t) = self.disable_target.clone() {
-                        self.pending_block_disable.insert(pid, t);
-                    }
-                    self.event_queue.schedule(self.time, pid, contp);
+                    self.run_on_after_unwind(pid, contp);
                     return;
                 }
                 self.forever_depth += 1;
@@ -7965,6 +7962,7 @@ impl Simulator {
         // New snapshot generation: waiters registered before this point
         // become eligible for edges detected against it (see EventWaiter).
         self.snap_gen = self.snap_gen.wrapping_add(1);
+        self.keep_slot_samples();
         let walk_edges = full || !self.dirty_edge || self.dirty_edge_shadow;
         #[inline]
         fn snap_one(

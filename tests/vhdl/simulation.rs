@@ -458,6 +458,14 @@ fn condition_selects() {
     check("condition_selects");
 }
 
+/// Record fields wider than 32 bits, and narrower ones beside them, of a
+/// variable (§10.6.2) and of a signal (§10.5.2), assigned from a clocked
+/// process and from a procedure.
+#[test]
+fn wide_record_fields() {
+    check("wide_record_fields");
+}
+
 /// Force and release of signals (§10.5.2.1): the forced value holds from
 /// the next cycle whatever the drivers do, until released.
 #[test]
@@ -725,4 +733,11 @@ fn nested_record_drivers() {
 #[test]
 fn nested_record_activity() {
     check("nested_record_activity");
+}
+
+/// The visibility rules (§12.3, §12.4) give the subprogram, the enumeration
+/// literal or the predefined operator that a name denotes (§12.5).
+#[test]
+fn name_visibility() {
+    check("name_visibility");
 }

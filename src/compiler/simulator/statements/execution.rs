@@ -2143,9 +2143,17 @@ impl Simulator {
                                 if !self.sva_sites[i].explicit_disable {
                                     let key = self.sva_sites[i].disable_scope.clone();
                                     let disable = self.sva_default_disable_for(&key);
-                                    self.sva_sites[i].quiet_disable =
+                                    let memo =
+                                        disable.as_ref().and_then(|g| self.sva_guard_memo(g));
+                                    let site = &mut self.sva_sites[i];
+                                    site.quiet_disable =
                                         disable.as_ref().is_some_and(Self::sva_quiet_disable);
-                                    self.sva_sites[i].disable = disable;
+                                    // Not the result of the guard it had, an
+                                    // outer scope's default (§16.15).
+                                    site.guard_memo = memo;
+                                    site.guard_code = Default::default();
+                                    site.repeat = Default::default();
+                                    site.disable = disable;
                                 }
                             }
                         }
@@ -2233,7 +2241,12 @@ impl Simulator {
                                 );
                                 Some((events, (**body).clone()))
                             }
-                            _ => self.sva_assertion_clock(a.inferred_clock.as_deref(), a.span)
+                            _ => self
+                                .sva_assertion_clock(
+                                    a.inferred_clock.as_deref(),
+                                    a.span,
+                                    self.running_instance_scope(),
+                                )
                                 .map(|event| (vec![event], resolved_expr.clone())),
                         };
                     }

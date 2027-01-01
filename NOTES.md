@@ -10,6 +10,82 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A subroutine that copies a value to a member of an unpacked struct variable
+  (`s.m = v`) or to a signal of an instance or interface (`bus.data = v`)
+  stores the whole value (§7.2, §11.6.1, §23.6). Compiled code sized the
+  right-hand side at 32 bits: it cut a wider value to its low 32 bits and a
+  string to its last four characters, and rounded a real to an integer. A
+  right-hand side with an operator, such as `s.m = a + b` or `s.m = f(a + b)`,
+  still computes at 32 bits. It affected functions and tasks called from
+  `always` blocks, and functions, class methods and package functions called
+  from `initial` blocks after their first 32 calls.
+* A process goes on until it waits or ends. A loop whose body may wait but
+  did not for some hundred turns (32 in a `forever`) went to the back of the
+  event queue, so every process queued for that time ran in the middle of it.
+  A `fork...join_none` child then started before its parent blocked (§9.3.2),
+  a testbench that empties a queue on the edge on which another process moves
+  an item found the item again afterwards, and a `final` block lost the rest
+  of the loop and what follows it (§9.2.3). A loop that polls a flag without
+  waiting (`while (!flag) poll();`) now keeps the others from running until
+  the stall check trips, and for good if it also changes something each turn
+  (`while (!flag) begin n++; poll(); end`): the check finds progress then.
+  §4.7 lets a simulator run a process until it waits.
+* A named connection of a SystemVerilog instance finds the port or generic of a
+  VHDL entity whatever its case (IEEE 1076-2008 §15.4.2), also when a plain
+  name is connected to it: `.Bus_Live(a)` was not a port of an entity that
+  declares `Bus_Live`, while `.Bus_Live(a & b)` was. `.Bus_Live` alone connects
+  the net of that name, which has to exist (IEEE 1800-2023 §23.3.2.2). An
+  extended identifier is found only as it is written (§15.4.3).
+* A hierarchical name into a VHDL instance (`u_hub.Bus_Enable`) finds the
+  signal, constant, port or SystemVerilog instance whatever its case (§23.6;
+  IEEE 1076-2008 §15.4.2). It did not resolve unless it was written in lower
+  case, and read x with `--no-strict`.
+* An assertion that names a package constant or an enumeration label which
+  another package in use declares too takes the one its module imports, or the
+  one `pkg::NAME` names. Concurrent assertions could take the other package's,
+  so a right design failed or a wrong one passed (§16.7, §26.3). Compiled
+  booleans read such a constant from the parameter table, so they stay
+  compiled.
+* `pkg::NAME` has the sign, the width and the type of that package's constant
+  or label (§11.6.1, §11.8.1, §26.3), in assertions and in procedural code.
+  Interpreted code took them from the bare name, so where the module imports or
+  declares another constant of that name, `p::K < 2` with a signed `p::K` of -1
+  could be false.
+* A macro of the command line (`+define+`, `-D`) keeps its value over a
+  `` `define `` in the source, in library files too. One with another text is
+  reported once, with its file, line and both texts. `` `undef `` removes the
+  macro, and a `` `define `` after it counts. The standard rules only on macros
+  the source defines, and simulators differ (§22.5; xezim-core). A macro given
+  without a value stays empty: with `+define+FOO` and `` `define FOO 1 `` in
+  the source, `` if (`FOO) `` worked before and is now a syntax error, after
+  that warning. Write `+define+FOO=1`; `` `ifdef FOO `` is not affected
+* `$bits` and the array queries (`$size`, `$left` and so on) of a member of an
+  interface port are known at elaboration, and each instance has those of the
+  interface connected to it (§20.6.2, §20.7, §25.3). They read 0 there without
+  a message: a port or variable sized by `$bits(bus.id)` was one bit wide, `if
+  ($bits(bus.user) > 32)` left its generate block out and a loop up to
+  `$bits(bus.addr)` made no blocks. The same query at run time was right. A
+  size that is known only at run time, such as that of a queue in the
+  interface, is an error in a constant expression (§11.2.1), and so is a member
+  that xezim cannot size at elaboration yet.
+* `$bits` of a package's constant is its width, by its scope name, in the
+  package itself and in a module that imports it (§20.6.2, §26.3). It read 0
+  unless the top module imported the package too, so `logic [$bits(Default)-1:0]`
+  was one bit wide.
+* A size query in the arguments, the result or the variables of a subroutine
+  (§13.3, §13.4), or in the value of a parameter (`.WIDTH($size(bus))`, §23.10),
+  is answered in the scope that it is written in. Such an argument was one bit
+  wide and such a parameter 0 or the default.
+* A VHDL call, operator or enumeration literal denotes the declaration that the
+  visibility rules give. A subprogram hides one with the same profile further
+  out, the operators of a type count only where they are visible, and a function
+  that needs arguments no longer competes with a literal of its name. Valid
+  designs stopped with "ambiguous call" or "no matching subprogram" (IEEE 1076
+  §4.5.1, §5.2, §9.3.6, §12.3–§12.5; xezim-core).
+* An assertion written before the `default disable iff` of its own block, in
+  a module whose default guards a different signal, follows its block's guard
+  alone (§16.15). It kept the last result while the signal of the module's
+  guard held, so it could stay disabled after its own guard had ended.
 * A VHDL condition that reads a bit or a slice of an array element, or of a
   function's result, is no longer always `'U'`: the element is read before the
   condition is tested, again on each turn of a `while` and at each event of a
@@ -106,6 +182,25 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   value of the operand's type with the operand's sign; it was unsigned
   (§16.9.3). The bits were the same, but a comparison of whole values, as
   the audit of compiled assertion code makes, saw two different values.
+* `$past`, `$rose`, `$fell`, `$stable` and `$changed` without a clock argument
+  in an `always` block take the block's own clock before a default clocking:
+  the one edge whose signal the body names nowhere else, in a body without a
+  further wait (§16.9.3, §16.14.6). `@(negedge rst_n or posedge clk)` samples at
+  `clk`; it sampled at `rst_n`. Everywhere else, and in a concurrent assertion or
+  a sequence without a clock, the default clocking is the one of the call's own
+  module, interface or program instance (§14.12), with its own edge. One default
+  clocking served the whole design, also modules without any, so two instances
+  on different clocks shared one of them. A design's only clocking block no
+  longer counts as the default for these calls and assertions when nothing
+  names it so. `##N` still has one default clocking for the design.
+* These calls in a function, an initial block or an `always_comb` keep a
+  history for each instance (§16.9.3). The second instance of a module
+  read the operand and the clock of the first one. So does such a call inside
+  the operand of another (`$past($rose(req))`), in an `always` block too.
+* `$past`, `$rose`, `$fell`, `$stable` and `$changed` have the block's clock
+  also in an immediate assertion's condition, a case item, the condition of a
+  `for`, `while` or `do`, the count of a `repeat` and the initial value of a
+  block's variable (§16.14.6). They gave the value of now there.
 * A size cast (`5'(u)`, `W'(u)` with `W` a parameter) has the sign of its
   operand, and a cast to an integral type (`int'(v)`, `byte'(v)`, a typedef
   of the design) the sign of that type, where they set the sign of the
@@ -419,6 +514,30 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   2.5 s and now take 0.6 s. An enum, a structure, an array typedef and a type
   that names a type parameter, a parameterized class or another typedef are
   still entered each time.
+* A concurrent assertion whose inputs all hold their values gives the result
+  of its last tick again without being evaluated (§16.5, §16.14). At most
+  clock ticks most assertions of a design are at rest, and each one was
+  evaluated at every tick. The result stands until the sampled value of a
+  variable that the property reads changes, the history of one of its
+  sampled-value functions does, its guard holds, or an assertion or coverage
+  control is called. An assertion with a pass action, several clocks, an
+  abort condition or a match item, and one that the interpreter evaluates,
+  runs at every tick as before. `[PROF] sva_repeat` counts the repeated ticks
+  and says why the other assertions have none. `XEZIM_SVA_IDLE=0` turns it
+  off; `XEZIM_SVA_IDLE=check` evaluates those ticks as well and ends the run
+  if one gives another result.
+* A `disable iff` guard that reads a member of a packed structure, a select,
+  an array element or `$past` and its like is compiled at its first
+  evaluation (§16.12). It is then looked at only while its assertion has an
+  attempt to cancel, and evaluated again only when a variable it reads has
+  changed; it was interpreted at every clock event of the design. A guard
+  with a call, `$sampled` or `triggered` is interpreted as before. `[PROF]
+  pure_exprs disable_guard` counts the compiled guards.
+* A sampled-value function (`$past`, `$rose`, ...) copies the variables of its
+  operand only when its clock moves, and the copies still hold the values from
+  the start of the time slot (§16.5.1, §16.9.3). Every slot with an edge
+  copied them for every such function of the design. `[PROF]
+  sampled_watches=... samples=... values_copied=...` counts them.
 * The operand and the `$past` gate of a sampled-value function in a
   concurrent assertion are compiled once and kept, rather than interpreted
   at every tick of their clock (§16.9.3). `[PROF] pure_exprs

@@ -91,7 +91,8 @@ pub(super) struct SvaScan {
     /// wait for future samples (§16.9.4).
     pub(super) every: Vec<usize>,
     /// Sites whose guard is looked at even when their clocks are unmoved and
-    /// nothing is in flight: one that is not quiet (`quiet_disable`).
+    /// nothing is in flight: one that is not quiet (`quiet_disable`). A site
+    /// leaves the list once its guard has a program (`guard_code`).
     pub(super) loud: Vec<usize>,
     /// Sites that may have something in flight (not `idle`), or matured
     /// procedural instances: a superset, trimmed after each tick.
@@ -110,7 +111,8 @@ pub(super) struct SvaScan {
 pub(super) const SVA_CELL_UNSEEN: u8 = u8::MAX;
 
 /// The remembered result of a `disable iff` guard made of signal reads and
-/// operators (`SvaClockedSite::guard_memo`).
+/// operators, or of one whose program reads a few variables and nothing else
+/// (`SvaClockedSite::guard_memo`).
 #[derive(Debug, Clone, Default)]
 pub(super) struct SvaGuardMemo {
     pub(super) ids: Vec<usize>,
@@ -223,6 +225,16 @@ pub(super) struct SvaClockedSite {
     /// restored site evaluates its guard each time.
     #[serde(skip)]
     pub(super) guard_memo: Option<SvaGuardMemo>,
+    /// The program of a guard that was not quiet at registration, built at
+    /// its first evaluation (`sva_guard_holds`). A guard with a program is
+    /// quiet from then on.
+    #[serde(skip)]
+    pub(super) guard_code: super::pure_code::PureCode,
+    /// The result of the last tick, while nothing it was computed from has
+    /// changed (`sva_repeat`). Not saved: a restored site evaluates its
+    /// next tick.
+    #[serde(skip)]
+    pub(super) repeat: super::sva_repeat::SvaRepeat,
     /// The clock event happened and the attempts it starts have not been
     /// evaluated yet (`sva_note_edges`).
     pub(super) fired: bool,
@@ -1031,6 +1043,19 @@ pub(super) struct AssertionStat {
     pub(super) fail_count: u64,
 }
 
+/// The event of an always block or of an assertion that can clock the
+/// sampled-value calls in it.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct BlockClock {
+    /// 1 posedge, 2 negedge, 3 either edge, 0 any change.
+    pub(super) edge: u8,
+    pub(super) signal: usize,
+    /// §16.14.6: this is the block's inferred clock, which comes before the
+    /// default clocking. Otherwise it's only the best of the block's edges,
+    /// for a call that has no default clocking either.
+    pub(super) inferred: bool,
+}
+
 /// One `$rose/$fell/$stable/$changed/$past(x, @(edge clk))` call site.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SampledWatch {
@@ -1050,21 +1075,15 @@ pub(super) struct SampledWatch {
     pub(super) action_gate: bool,
     pub(super) pending_sample: Option<(u64, Value)>,
     pub(super) sample_ids: Vec<usize>,
-    pub(super) slot_values: Vec<(usize, Value)>,
     pub(super) depth: usize,
+    /// How many of the latest samples, the ones gone from `hist` too, are
+    /// known to be equal. Not saved: a restored watch counts again.
+    #[serde(skip)]
+    pub(super) same: usize,
     /// Time of the most recent sample. A PROCEDURAL `$past` runs before this
     /// slot's sampler (an SVA site after it), so the reader checks whether the
     /// current edge is already at the front of `hist` before indexing.
     pub(super) last_sample_time: Option<u64>,
-    /// §16.5.1: a simple-signal operand's value at the START of the time
-    /// slot (`slot_val` taken at `slot_time`'s first sampler pass, when the
-    /// delta snapshot still holds the previous slot's final values). A clock
-    /// that edges in a LATER delta of the slot than an operand change (a
-    /// port clock driven through a continuous assignment, `.ck(a & en)`)
-    /// must still sample the operand's preponed value, not the
-    /// previous delta's.
-    pub(super) slot_val: Option<Value>,
-    pub(super) slot_time: Option<u64>,
     /// §16.9.3 default sampled value — what the operand held before time 0
     /// (its declaration initializer, else its type's default) — used for a
     /// tick before the first one. Known only for a watch registered before
@@ -1073,6 +1092,10 @@ pub(super) struct SampledWatch {
     /// The concurrent assertion that clocks this watch, if any.
     #[serde(default)]
     pub(super) site: Option<usize>,
+    /// `activation_scope` where the call is evaluated. A sampled-value call in
+    /// the operand or the gate has its clock and history by it
+    /// (`in_watch_context`).
+    pub(super) scope: Option<String>,
     /// The program of the operand (`pure_code`), built at the first tick.
     /// Not saved: a restored watch builds it again.
     #[serde(skip)]

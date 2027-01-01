@@ -381,11 +381,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// extended in an unsigned expression (§11.8.1), and at fewer a shift can
     /// lose bits that it reads. Then the member counts as an `int` in the
     /// context, in the split of a concatenation and in the conversion of a
-    /// real, as it did before these members had their own widths. So do the
-    /// members that an assignment inside such a `rvalue` stores to.
+    /// real, as it did before these members had their own widths.
     pub(super) fn store_width(&mut self, lvalue: &Expression, rvalue: &Expression) -> u32 {
-        let as_int = self.members_as_int.get()
-            || self.names_member_signal(lvalue) && !Self::has_no_operator(rvalue);
+        let as_int = self.names_member_signal(lvalue) && !Self::has_no_operator(rvalue);
         self.members_as_int.set(as_int);
         self.infer_lhs_width(lvalue)
     }
@@ -404,23 +402,10 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    /// §11.4.1: the signal that the assignment `e` stores to, if it is a member
-    /// that the store gives its own width (`store_width`). The value of `e` has
-    /// the width and the sign of that signal.
-    pub(super) fn assigned_member(&self, e: &Expression) -> Option<usize> {
-        let ExprKind::AssignExpr { lvalue, rvalue } = &e.kind else {
-            return None;
-        };
-        if self.members_as_int.get() || !self.in_subroutine() || !Self::has_no_operator(rvalue) {
-            return None;
-        }
-        self.member_signal(lvalue).map(|(id, _)| id)
-    }
-
-    /// Whether `e` has no operator, also inside casts, braces and arguments. An
-    /// assignment used as a value (`a = (b = c)`) has none of its own.
+    /// Whether `e` has no operator, also inside casts, braces and arguments.
     /// An index doesn't count: it is computed on its own. A kind of expression
-    /// that isn't listed here counts as an operator.
+    /// that isn't listed here counts as an operator, and so does an assignment
+    /// used as a value (`a = (b = c)`, §11.4.1).
     fn has_no_operator(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Number(_)
@@ -431,7 +416,6 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Paren(x) | ExprKind::Index { expr: x, .. } => Self::has_no_operator(x),
             ExprKind::MemberAccess(m) => Self::has_no_operator(&m.expr),
             ExprKind::TypedPattern { pattern, .. } => Self::has_no_operator(pattern),
-            ExprKind::AssignExpr { rvalue, .. } => Self::has_no_operator(rvalue),
             ExprKind::RangeSelect(r) => Self::has_no_operator(&r.expr),
             ExprKind::Concatenation(parts) => parts.iter().all(Self::has_no_operator),
             ExprKind::Replication(r) => r.exprs.iter().all(Self::has_no_operator),
@@ -1686,9 +1670,6 @@ impl<'a> BytecodeCompiler<'a> {
 /// shared §11.8.1 oracle (see `expr_leaf_signedness`).
 impl<'a> super::elaborate::TypeEnv for BytecodeCompiler<'a> {
     fn leaf_signedness(&mut self, e: &Expression) -> Option<bool> {
-        if let Some(id) = self.assigned_member(e) {
-            return self.signal_signed.get(id).copied();
-        }
         self.expr_leaf_signedness(e)
     }
 
@@ -1696,9 +1677,6 @@ impl<'a> super::elaborate::TypeEnv for BytecodeCompiler<'a> {
     fn leaf_width(&mut self, e: &Expression) -> u32 {
         if let Some((width, _)) = self.fixed_element(e) {
             return width;
-        }
-        if let Some(id) = self.assigned_member(e) {
-            return self.signal_widths.get(id).copied().unwrap_or(0);
         }
         self.expr_max_width(e)
     }

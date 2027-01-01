@@ -4072,8 +4072,11 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("Expr_AssignExpr");
                     return None;
                 }
-                let saved_as_int = self.members_as_int.get();
-                let width = self.store_width(lvalue, rvalue);
+                // §11.4.1: the value of this assignment is an operand of the
+                // enclosing expression, which doesn't know its width and sign.
+                // So a member counts as an `int` here (see `store_width`).
+                let saved_as_int = self.members_as_int.replace(true);
+                let width = self.infer_lhs_width(lvalue);
                 let start = self.insns.len();
                 let start_reg = self.next_reg;
                 let rctx = self.assign_rhs_ctx(lvalue, width);
@@ -4091,18 +4094,6 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     if !self.compile_blocking_target(lvalue, store_reg, width) {
                         return None;
-                    }
-                    // §11.4.1: a member with its own width is read back as an
-                    // operand of the enclosing expression, which extends it by
-                    // its declared sign or by zeros (§11.8.2).
-                    if let Some(id) = self.assigned_member(expr) {
-                        let member = self.alloc_reg();
-                        self.emit(if self.signal_signed[id] {
-                            Insn::LoadSignalSigned(member, as_sig_id(id))
-                        } else {
-                            Insn::LoadSignal(member, as_sig_id(id))
-                        });
-                        return Some(member);
                     }
                     let out = if matches!(
                         &lvalue.kind,

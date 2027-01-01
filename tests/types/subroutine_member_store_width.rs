@@ -126,6 +126,8 @@ module top;
     j = (s.b = 8'h80) + 32'd0; $display("%0d", j);
     j = (s.b = 8'h80) + 0; $display("%0d", j);
     j = (s.b = 8'h80) >>> 2; $display("%0d", j);
+    j = (s.b = 8'h80) >> 2; $display("%h", j);
+    j = (s.b = 8'h80) == -128; $display("%0d", j);
     j = (s.b = 8'h80) < 0; $display("%0d", j);
     j = {(s.b = 8'h80), 4'h3}; $display("%h", j);
     l = -(s.h = 16'hffff); $display("%0d", l);
@@ -151,6 +153,8 @@ endmodule
             "128",
             "-128",
             "-32",
+            "3fffffe0",
+            "1",
             "1",
             "00000803",
             "1",

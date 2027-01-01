@@ -322,6 +322,9 @@ fn design_cache_key_for(
     // dimensions, constant functions that write struct arrays, and constants
     // that call a function two packages have, elaborate differently.
     hash.text("member-bits-and-constant-calls-v1");
+    // §8.7, §23.9: a cached class of an instance keeps the callees `u.mon` that
+    // are the class's method `mon`.
+    hash.text("method-named-like-class-v1");
     // §23.6, IEEE 1076-2008 §15.4.2: re-elaborate designs in which a name into
     // a VHDL instance was left unresolved because of its case.
     hash.text("vhdl-names-in-any-case-v1");

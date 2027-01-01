@@ -486,3 +486,4 @@ mod semantic_edges;
 mod return_variable_default;
 mod return_variable_scope;
 mod scoped_timing_regressions;
+mod long_block_registers;

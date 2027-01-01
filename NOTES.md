@@ -33,6 +33,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   are seen: after `clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read
   the new `d` (§4.5). A task that C calls and whose `wait fork` or `wait` is
   over at once no longer commits them either (§9.6.1, §9.7.4, §35.8).
+* A call inside a class to a method that is named like a class (`mon();` in
+  class `mon`, inherited from it, or in another class) runs the method (§23.9).
+  It built a new object of that class and dropped it, without a message. The
+  same held for a function or task that shares its name with a class of a
+  package, and for a method named like a covergroup or an interface class. A
+  static call `c::m()` from a task that waits no longer also calls a function
+  or method named `c` (§8.23), and `c::m()` is accepted beside an out-of-block
+  `task c::c();` (§8.24). With the matching xezim-core this also holds for
+  classes of modules, interfaces and programs below the top, and for a class
+  that two packages declare.
 * A subroutine that copies a value to a member of an unpacked struct variable
   (`s.m = v`) or to a signal of an instance or interface (`bus.data = v`)
   stores the whole value (§7.2, §11.6.1, §23.6). Compiled code sized the

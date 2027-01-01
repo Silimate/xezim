@@ -381,9 +381,11 @@ impl<'a> BytecodeCompiler<'a> {
     /// extended in an unsigned expression (§11.8.1), and at fewer a shift can
     /// lose bits that it reads. Then the member counts as an `int` in the
     /// context, in the split of a concatenation and in the conversion of a
-    /// real, as it did before these members had their own widths.
+    /// real, as it did before these members had their own widths. So do the
+    /// members that an assignment inside such a `rvalue` stores to.
     pub(super) fn store_width(&mut self, lvalue: &Expression, rvalue: &Expression) -> u32 {
-        let as_int = self.names_member_signal(lvalue) && !Self::has_no_operator(rvalue);
+        let as_int = self.members_as_int.get()
+            || self.names_member_signal(lvalue) && !Self::has_no_operator(rvalue);
         self.members_as_int.set(as_int);
         self.infer_lhs_width(lvalue)
     }
@@ -409,13 +411,14 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::AssignExpr { lvalue, rvalue } = &e.kind else {
             return None;
         };
-        if !self.in_subroutine() || !Self::has_no_operator(rvalue) {
+        if self.members_as_int.get() || !self.in_subroutine() || !Self::has_no_operator(rvalue) {
             return None;
         }
         self.member_signal(lvalue).map(|(id, _)| id)
     }
 
-    /// Whether `e` has no operator, also inside casts, braces and arguments.
+    /// Whether `e` has no operator, also inside casts, braces and arguments. An
+    /// assignment used as a value (`a = (b = c)`) has none of its own.
     /// An index doesn't count: it is computed on its own. A kind of expression
     /// that isn't listed here counts as an operator.
     fn has_no_operator(e: &Expression) -> bool {
@@ -428,6 +431,7 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Paren(x) | ExprKind::Index { expr: x, .. } => Self::has_no_operator(x),
             ExprKind::MemberAccess(m) => Self::has_no_operator(&m.expr),
             ExprKind::TypedPattern { pattern, .. } => Self::has_no_operator(pattern),
+            ExprKind::AssignExpr { rvalue, .. } => Self::has_no_operator(rvalue),
             ExprKind::RangeSelect(r) => Self::has_no_operator(&r.expr),
             ExprKind::Concatenation(parts) => parts.iter().all(Self::has_no_operator),
             ExprKind::Replication(r) => r.exprs.iter().all(Self::has_no_operator),

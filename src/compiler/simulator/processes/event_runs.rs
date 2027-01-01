@@ -73,14 +73,17 @@ impl Simulator {
             *self.name_resolve_hint.borrow_mut() = saved_hint;
             return;
         }
-        self.requeue_slot_batches();
-        if !self.in_edge_block && self.time == 0 {
-            self.apply_nba();
-            self.settle_combinatorial();
+        if self.slot_unrun() {
+            self.requeue_slot_batches();
+        } else {
+            if !self.in_edge_block && self.time == 0 {
+                self.apply_nba();
+                self.settle_combinatorial();
+            }
+            self.check_edges();
+            let _ = self.drain_edge_cascade(self.cascade_limit);
+            self.snapshot_edge_signals();
         }
-        self.check_edges();
-        let _ = self.drain_edge_cascade(self.cascade_limit);
-        self.snapshot_edge_signals();
         let mut stalled = 0u32;
         let mut idle_flushed = false;
         loop {
@@ -148,6 +151,26 @@ impl Simulator {
         *self.name_resolve_hint.borrow_mut() = saved_hint;
     }
 
+    /// Whether the Active region of this time slot has processes or clocks
+    /// that have yet to run: in a batch or still in the queue. Time 0 keeps
+    /// its order, so only a batch counts there.
+    fn active_unrun(&self) -> bool {
+        self.slot_batches.iter().any(|(_, b)| !b.is_empty())
+            || (self.time > 0
+                && (self.event_queue.next_time() == Some(self.time)
+                    || self
+                        .clock_generators
+                        .iter()
+                        .any(|c| c.next_toggle_time == self.time)))
+    }
+
+    /// As `active_unrun`, `#0` continuations included. All of these come
+    /// before this slot's NBA region (§4.5), so a nested scheduler leaves the
+    /// region and the edges to `run_events_until`, which runs them first.
+    pub(in crate::compiler::simulator) fn slot_unrun(&self) -> bool {
+        self.active_unrun() || (self.time > 0 && !self.inactive_queue.is_empty())
+    }
+
     /// A scheduler is starting nested inside a process that an enclosing
     /// `run_events_until` took from its time slot's batch: hand the batch's
     /// unrun processes back to the queue, so they run in their own time slot
@@ -211,7 +234,14 @@ impl Simulator {
         let saved_return = self.return_flag;
         // §4.4.2.3: `#0` continuations parked by earlier same-batch
         // processes must resume in THIS time slot, not drift to a later nt.
-        self.promote_inactive_to_active();
+        // Active work comes first (the loop promotes after it), and so do the
+        // edges the caller made.
+        if !self.active_unrun() && self.promote_inactive_to_active() && self.time > 0 {
+            if self.dirty_any {
+                self.settle_combinatorial();
+            }
+            self.check_edges();
+        }
         // §4.4.2.4: this is a nested event loop — it advances `self.time`
         // across whole time slots on its own. It used to run NONE of the
         // postponed region for them, so every slot consumed inside a `#delay`

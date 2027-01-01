@@ -1189,13 +1189,16 @@ impl Simulator {
                         // The edges this process made come first too: the
                         // cascade below commits the NBAs after them. Time 0
                         // rescans every edge, so it keeps flushing here.
-                        if !self.in_edge_block && self.time == 0 {
+                        let unrun = self.slot_unrun();
+                        if !self.in_edge_block && self.time == 0 && !unrun {
                             self.apply_nba();
                         }
                         self.settle_combinatorial();
-                        self.check_edges();
-                        let _ = self.drain_edge_cascade(self.cascade_limit);
-                        self.snapshot_edge_signals();
+                        if !unrun {
+                            self.check_edges();
+                            let _ = self.drain_edge_cascade(self.cascade_limit);
+                            self.snapshot_edge_signals();
+                        }
                         let target = self.time + delay;
                         // Run scheduled continuations (other processes,
                         // clock toggles, delayed updates) whose fire time

@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* Processes that resume together with one that then waits in a `foreach` over
+  several dimensions (`foreach (m[i, j]) #2;`) resume at once, before the
+  non-blocking updates of that time. They resumed when the loop had ended, and
+  their own delays counted from there (§4.4.2.2, §4.5, §9.4.2).
 * A `foreach` over several dimensions that waits (`foreach (m[i, j]) #1;`) no
   longer commits the non-blocking updates of that time before the edges of it
   are seen: after `clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read

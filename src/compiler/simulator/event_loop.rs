@@ -558,15 +558,9 @@ impl Simulator {
             }
             fuel -= 1;
             let moved = std::mem::take(&mut self.inactive_queue);
-            for (pid, cont) in moved {
-                if self.finished {
-                    self.in_edge_cont = __prev_edge_cont;
-                    return;
-                }
-                self.run_scheduled_process(pid, &cont);
-                if !self.is_pid_suspended(pid) {
-                    self.child_finished(pid);
-                }
+            if !self.run_woken(moved.into_iter().collect()) {
+                self.in_edge_cont = __prev_edge_cont;
+                return;
             }
             if self.dirty_any {
                 self.settle_combinatorial();

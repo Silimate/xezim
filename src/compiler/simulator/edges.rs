@@ -2943,28 +2943,12 @@ impl Simulator {
             let mut settle_guard = 0u32;
             let mut settle_state = 0;
             loop {
-                let mut conts = self.drain_triggered_event_waiters();
+                let conts = self.drain_triggered_event_waiters();
                 if conts.is_empty() {
                     self.recycle_conts(conts);
                     break;
                 }
-                for (pid, stmts) in conts.drain(..) {
-                    if self.finished {
-                        break;
-                    }
-                    self.run_scheduled_process(pid, &stmts);
-                    if !self.is_pid_suspended(pid) {
-                        self.child_finished(pid);
-                    }
-                    // A continuation that ended on a break/return leaves its
-                    // control flags set; everything downstream of this edge
-                    // pass (edge blocks' fallback exec, SVA actions) runs
-                    // through exec_statement, which no-ops while they're up.
-                    self.break_flag = false;
-                    self.continue_flag = false;
-                    self.return_flag = false;
-                }
-                self.recycle_conts(conts);
+                self.run_woken(conts);
                 settle_guard += 1;
                 if self.finished
                     || (settle_guard > 10_000
@@ -4528,6 +4512,46 @@ impl Simulator {
         self.edge_sequential_work = sequential_blocks;
     }
 
+    /// Resume the processes one drain woke, in order. Until its turn each
+    /// stays where a scheduler nested in an earlier one finds it
+    /// (`requeue_slot_batches`): a `#delay` in a `foreach` over several
+    /// dimensions advances time on its own, and the others resume in this time
+    /// slot all the same (§4.4.2.2). Returns false when the run finished
+    /// before all of them had their turn.
+    pub(super) fn run_woken(&mut self, conts: Vec<(usize, ProcCont)>) -> bool {
+        if conts.is_empty() {
+            self.recycle_conts(conts);
+            return true;
+        }
+        self.slot_batches.push((self.time, conts.into()));
+        let depth = self.slot_batches.len();
+        while !self.finished {
+            let Some((pid, stmts)) = self
+                .slot_batches
+                .get_mut(depth - 1)
+                .and_then(|(_, b)| b.pop_front())
+            else {
+                break;
+            };
+            self.run_scheduled_process(pid, &stmts);
+            if !self.is_pid_suspended(pid) {
+                self.child_finished(pid);
+            }
+            // A continuation that ended on a break/return leaves its
+            // control flags set; everything downstream of this edge
+            // pass (edge blocks' fallback exec, SVA actions) runs
+            // through exec_statement, which no-ops while they're up.
+            self.break_flag = false;
+            self.continue_flag = false;
+            self.return_flag = false;
+        }
+        self.slot_batches.truncate(depth);
+        let rest = self.slot_batches.pop().map(|(_, b)| b).unwrap_or_default();
+        let all = rest.is_empty();
+        self.recycle_conts(rest.into());
+        all
+    }
+
     /// The end of an edge pass: run the event-waiter continuations it woke,
     /// then any waiter those (or the pass's blocks) woke in turn.
     fn run_edge_pass_conts(
@@ -4559,26 +4583,20 @@ impl Simulator {
         // post-#0 write executed — losing exactly the event this exists for.
         let __prev_edge_cont = self.in_edge_cont;
         self.in_edge_cont = true;
-        let mut triggered_conts = triggered_conts;
-        for (pid, stmts) in triggered_conts.drain(..) {
-            if self.finished {
-                break;
-            }
-            if active_region {
-                // Inline execution — see tests/nba_leak_waiter_active_region.rs
-                self.run_scheduled_process(pid, &stmts);
-                if !self.is_pid_suspended(pid) {
-                    self.child_finished(pid);
+        if active_region {
+            // Inline execution — see tests/nba_leak_waiter_active_region.rs
+            self.run_woken(triggered_conts);
+        } else {
+            let mut triggered_conts = triggered_conts;
+            for (pid, stmts) in triggered_conts.drain(..) {
+                if self.finished {
+                    break;
                 }
-                self.break_flag = false;
-                self.continue_flag = false;
-                self.return_flag = false;
-            } else {
                 // Legacy: schedule for next event_loop iter
                 self.event_queue.schedule(self.time, pid, stmts);
             }
+            self.recycle_conts(triggered_conts);
         }
-        self.recycle_conts(triggered_conts);
         if waiters_first || active_region {
             // Waiters whose trigger was produced DURING this pass — by the
             // blocks just executed (`-> ev` inside an always_ff) or, in
@@ -4593,24 +4611,12 @@ impl Simulator {
             let mut settle_guard = 0u32;
             let mut settle_state = 0;
             loop {
-                let mut conts = self.drain_triggered_event_waiters();
+                let conts = self.drain_triggered_event_waiters();
                 if conts.is_empty() {
                     self.recycle_conts(conts);
                     break;
                 }
-                for (pid, stmts) in conts.drain(..) {
-                    if self.finished {
-                        break;
-                    }
-                    self.run_scheduled_process(pid, &stmts);
-                    if !self.is_pid_suspended(pid) {
-                        self.child_finished(pid);
-                    }
-                    self.break_flag = false;
-                    self.continue_flag = false;
-                    self.return_flag = false;
-                }
-                self.recycle_conts(conts);
+                self.run_woken(conts);
                 settle_guard += 1;
                 if self.finished
                     || (settle_guard > 10_000

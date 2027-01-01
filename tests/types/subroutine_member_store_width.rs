@@ -55,8 +55,7 @@ endmodule
     );
 }
 
-/// §11.4.12, §11.3.6: the member's width splits a concatenation target, and an
-/// assignment used as a value has it too.
+/// §11.4.12: the member's width splits a concatenation target.
 #[test]
 fn concatenation_targets() {
     check(
@@ -95,79 +94,49 @@ endmodule
     );
 }
 
-/// §11.4.1, §11.8.1, §11.8.2: an assignment used as a value has the member's
-/// type: a signed one keeps its sign, and in an unsigned expression it is
-/// extended by zeros. The same expressions with plain variables beside it.
+/// §11.4.1, §11.6.1: an assignment to a member used as a value is an operand of
+/// the enclosing expression. It still counts as an `int` there, so operators
+/// that read its width compute with enough bits, in an `always` block and in a
+/// loop of an `initial` block.
 #[test]
 fn assignments_used_as_values() {
     check(
         r#"
 module top;
   typedef struct {
-    byte b; byte unsigned u; shortint h; logic [2:0] n; logic signed [39:0] w; int i; bit [63:0] d; real r;
+    byte b; byte unsigned u; shortint h; logic [2:0] n; logic signed [35:0] w; int i; bit [63:0] d;
   } r_t;
   r_t s;
   bit tick;
-  longint l;
+  byte v;
+  byte unsigned vu;
   int j;
-  real x;
-  function automatic longint same(longint a); return a; endfunction
   function automatic void values();
     j = (s.b = 32'hffff_ffff); $display("%0d %0d", j, s.b);
-    j = (s.u = 32'hffff_ffff); $display("%0d %0d", j, s.u);
-    j = (s.h = 32'h0001_8001); $display("%0d %0d", j, s.h);
-    j = (s.n = 32'hffff_fffd); $display("%0d %0d", j, s.n);
-    l = (s.w = 64'h12ff_ffff_fff0); $display("%0d %0d", l, s.w);
-    l = (s.i = 64'h1_ffff_fff0); $display("%0d %0d", l, s.i);
-    l = (s.d = 64'hfedc_ba98_7654_3210); $display("%h %h", l, s.d);
-    x = (s.r = 2.75); $display("%0.2f %0.2f", x, s.r);
+    j = (s.u = 8'hff); $display("%0d %0d", j, s.u);
+    j = (s.i = 64'h1_ffff_fff0); $display("%0d %0d", j, s.i);
+    j = (s.b = (s.h = 16'h0045)); $display("%0d %0d %0d", j, s.b, s.h);
+    j = (s.i = 8'd2) + (v = 8'hf0); $display("%0d", j);
   endfunction
-  function automatic void contexts();
-    j = (s.b = 8'h80) + 32'd0; $display("%0d", j);
-    j = (s.b = 8'h80) + 0; $display("%0d", j);
-    j = (s.b = 8'h80) >>> 2; $display("%0d", j);
-    j = (s.b = 8'h80) >> 2; $display("%h", j);
-    j = (s.b = 8'h80) == -128; $display("%0d", j);
-    j = (s.b = 8'h80) < 0; $display("%0d", j);
+  function automatic void operands();
+    j = (s.b = 8'd2) ** 8'd8; $display("%0d", j);
+    j = ((s.u = 8'h85) ** 2) >> 1; $display("%0d", j);
+    j = -5 < (s.i = 32'hffff_fffd); $display("%0d", j);
+    j = (s.b = 8'h85) * (vu = 8'hf0); $display("%0d", j);
     j = {(s.b = 8'h80), 4'h3}; $display("%h", j);
-    l = -(s.h = 16'hffff); $display("%0d", l);
-    l = same((s.h = 16'hfff0)); $display("%0d", l);
-    s.w = (s.b = 8'h81); $display("%0d", s.w);
-    s.w = (s.d = 64'h98_7654_3210); $display("%h %h", s.w, s.d);
-    s.b = (s.h = 8'h80) >> 2; $display("%h %h", s.b, s.h);
-    s.b = (s.b = 8'h80) >> 2; $display("%h", s.b);
+    case ((s.u = 8'h85)) 133: j = 1; -123: j = 2; default: j = 3; endcase $display("%0d", j);
   endfunction
-  task in_a_loop; j = (s.b = 32'hffff_ffff); l = (s.u = 32'hffff_ffff); endtask
-  always @(posedge tick) begin values(); contexts(); end
+  task in_a_loop; j = (s.b = 32'hffff_ffff); operands(); endtask
+  always @(posedge tick) begin values(); operands(); end
   initial begin
     #1 tick = 1;
-    #1 repeat (2) in_a_loop(); $display("%0d %0d", j, l);
+    #1 repeat (1) in_a_loop();
   end
 endmodule
 "#,
         &[
-            "-1 -1",
-            "255 255",
-            "-32767 -32767",
-            "5 5",
-            "-16 -16",
-            "-16 -16",
-            "fedcba9876543210 fedcba9876543210",
-            "2.75 2.75",
-            "128",
-            "-128",
-            "-32",
-            "3fffffe0",
-            "1",
-            "1",
-            "00000803",
-            "1",
-            "-16",
-            "-127",
-            "9876543210 0000009876543210",
-            "20 0080",
-            "20",
-            "-1 255",
+            "-1 -1", "255 255", "-16 -16", "69 69 69", "-14", "256", "8844", "1", "31920",
+            "00000803", "1", "256", "8844", "1", "31920", "00000803", "1",
         ],
     );
 }

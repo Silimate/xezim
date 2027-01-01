@@ -394,14 +394,14 @@ fn only_a_static_cell_is_held() {
 /// A called function reaches the variable it names: the block's by its path,
 /// the module's by a name the block hides, or its own. A loop that ends
 /// early keeps the value it reached. In each instance the loops that call
-/// `ma`, `rm` and `lo` compile with the variables held in registers; the
+/// `ms`, `ma`, `rm` and `lo` compile with the variables held in registers; the
 /// others stay on the interpreter.
 #[test]
 fn a_call_from_a_loop_reaches_the_variable_it_names() {
     for env in MODES {
         let text = run(CALLS, "calls", env);
         assert_eq!(t_lines(&text), CALLS_EXPECTED, "{env:?}:\n{text}");
-        assert_eq!(loops(&text, "compiled=true"), 6, "{env:?}:\n{text}");
+        assert_eq!(loops(&text, "compiled=true"), 8, "{env:?}:\n{text}");
     }
 }
 

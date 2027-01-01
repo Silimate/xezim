@@ -33,7 +33,10 @@ fn run(src: &str, env: &[(&str, &str)]) -> (Vec<String>, String) {
     let _ = std::fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "simulation failed:\n{stdout}\n{stderr}");
+    assert!(
+        out.status.success(),
+        "simulation failed:\n{stdout}\n{stderr}"
+    );
     let pick = |mark: &str| {
         stdout
             .lines()
@@ -65,7 +68,8 @@ fn design() -> String {
             3 => "if ((a & 3) == 2) b = b + m[b[2:0]]; else a = a - (b | 1);".into(),
             4 => "b[a[4:3] * 8 +: 8] = 8'(a + (b >> 7));".into(),
             5 => format!("a = {{b[15:0], a[31:16]}} + sum({});", i % 7),
-            6 => "case (b[1:0]) 0: a = a + 1; 1: a = a ^ b; default: b = b + (a >> 1); endcase".into(),
+            6 => "case (b[1:0]) 0: a = a + 1; 1: a = a ^ b; default: b = b + (a >> 1); endcase"
+                .into(),
             _ => "b = (a > b) ? a - b : b - a + 1;".into(),
         };
         body.push_str("    ");
@@ -112,7 +116,11 @@ fn expected() -> Vec<String> {
     for _ in 0..3 {
         for i in 0..STATEMENTS {
             match i % 8 {
-                0 => a = (a ^ b.wrapping_add(i)).wrapping_mul(2 * i + 1).wrapping_add(b >> 3),
+                0 => {
+                    a = (a ^ b.wrapping_add(i))
+                        .wrapping_mul(2 * i + 1)
+                        .wrapping_add(b >> 3)
+                }
                 1 => {
                     let (x, y) = (a, b.wrapping_add(i));
                     let mut t = x.wrapping_add(y << 2);
@@ -169,6 +177,10 @@ fn the_start_of_register_reuse_changes_no_value() {
     for from in ["0", "100", "70000"] {
         let (checks, sites) = run(&src, &[("XEZIM_REG_REUSE_FROM", from)]);
         assert_eq!(checks, expected, "from {from}");
-        assert_eq!(sites.contains("register_limit"), from == "70000", "from {from}:\n{sites}");
+        assert_eq!(
+            sites.contains("register_limit"),
+            from == "70000",
+            "from {from}:\n{sites}"
+        );
     }
 }

@@ -1,0 +1,4 @@
+This golden is worked out by hand from the two standards, not recorded from
+another simulator: a VHDL basic identifier is the same in any case (IEEE
+1076-2008 §15.4.2), an extended one is not (§15.4.3), and `.EN` connects the
+net of that name (IEEE 1800-2023 §23.3.2.2).

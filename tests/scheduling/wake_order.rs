@@ -131,7 +131,7 @@ fn lifo_resumes_the_last_waiter_first() {
 /// Without the variable the order is the default one.
 #[test]
 fn default_order() {
-    assert_eq!(run(SAME_EVENT, None), run(SAME_EVENT, Some("lifo")));
+    assert_eq!(run(SAME_EVENT, None), run(SAME_EVENT, Some("fifo")));
 }
 
 /// §4.4, §10.3: the update of a continuous assignment is an event of its own,

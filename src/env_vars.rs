@@ -1264,7 +1264,7 @@ pub static ENV_VARS: &[(&str, &str)] = &[
     ),
     (
         "XEZIM_WAKE_ORDER",
-        "Scheduling: the order in which processes waiting for the same event with @ resume (§4.7): fifo as they began to wait, lifo the last one first (default lifo)",
+        "Scheduling: the order in which processes waiting for the same event with @ resume (§4.7): fifo as they began to wait, lifo the last one first (default fifo)",
     ),
     (
         "XEZIM_XZ_STATS",

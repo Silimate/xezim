@@ -2521,6 +2521,8 @@ fn run_main() -> i32 {
     // silimate: the fork settles a property `or` early and arms every top's event-headed always blocks first by default
     xezim::compiler::simulator::set_sva_or_settle_early(true);
     xezim::compiler::simulator::set_time0_arm_all_roots_first(true);
+    // silimate: the fork wakes the waiters of an event in the order they began to wait by default
+    xezim::compiler::simulator::set_wake_fifo(true);
     // silimate: the fork reruns self-latching always blocks for late inputs unless the variable is 0
     xezim::compiler::simulator::set_always_rerun_late_inputs(
         env::var("XEZIM_ALWAYS_RERUN_LATE_INPUTS").map_or(true, |v| v != "0"),

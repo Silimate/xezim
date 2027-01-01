@@ -20,6 +20,17 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   `task c::c();` (§8.24). With the matching xezim-core this also holds for
   classes of modules, interfaces and programs below the top, and for a class
   that two packages declare
+* An assertion that names a package constant or an enumeration label which
+  another package in use declares too takes the one its module imports, or the
+  one `pkg::NAME` names. Concurrent assertions could take the other package's,
+  so a right design failed or a wrong one passed (§16.7, §26.3). Compiled
+  booleans read such a constant from the parameter table, so they stay
+  compiled.
+* `pkg::NAME` has the sign, the width and the type of that package's constant
+  or label (§11.6.1, §11.8.1, §26.3), in assertions and in procedural code.
+  Interpreted code took them from the bare name, so where the module imports or
+  declares another constant of that name, `p::K < 2` with a signed `p::K` of -1
+  could be false.
 * A macro of the command line (`+define+`, `-D`) keeps its value over a
   `` `define `` in the source, in library files too. One with another text is
   reported once, with its file, line and both texts. `` `undef `` removes the

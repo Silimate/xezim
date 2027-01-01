@@ -80,6 +80,7 @@ mod concat_port_bit_reads;
 mod sva_preponed_writes;
 mod sva_leaf_code;
 mod sva_leaf_names;
+mod sva_package_names;
 mod sampled_operand_code;
 mod sampled_operand_gates;
 mod sampled_operand_names;

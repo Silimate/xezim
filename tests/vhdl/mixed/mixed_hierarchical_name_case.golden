@@ -1,0 +1,18 @@
+other top 1 0 7
+mixed_hierarchical_name_case.dut.above 1 19
+mixed_hierarchical_name_case.g[0].w.above 0 09
+mixed_hierarchical_name_case.g[1].w.above 0 08
+ports 1 6 0
+selects 1 7
+signals 19 0
+lower case 1 19
+systemverilog 1 0
+below vhdl 1 0
+keyword 0 0
+argument 9
+assertion holds
+written d 0
+forced port 6 16
+released port 19, changes 2, passes 1
+edges 1
+forced 15

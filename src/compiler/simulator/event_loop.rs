@@ -719,6 +719,9 @@ impl Simulator {
                 self.in_edge_cont = true;
                 self.drain_condition_waiters(true, false);
                 self.in_edge_cont = __prev_edge_cont;
+                // §4.5: the edges these waiters made, and the `#0`s behind
+                // them, come before their NBAs too, as in `run_one_tick`.
+                self.drain_pre_nba_regions();
             }
             waiter_settle_unseen |= dirty_before_waiters && !self.dirty_any;
             if self.nba_fast.is_empty()

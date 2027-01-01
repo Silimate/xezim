@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* The edge that a process freed by `wait (x)` makes with a blocking write is
+  seen before its non-blocking updates, also when an edge made `x` true:
+  after `wait (x); clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read
+  the new `d` (§4.5, §9.7.4).
 * Processes that resume together with one that then waits in a `foreach` over
   several dimensions (`foreach (m[i, j]) #2;`) resume at once, before the
   non-blocking updates of that time. They resumed when the loop had ended, and

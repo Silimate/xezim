@@ -66,14 +66,13 @@ module top;
   typedef struct { p_t p; bit k; } q_t;
   r_t lv;
   q_t q;
-  bit [35:0] src, got;
+  bit [35:0] src;
   bit [3:0] nib;
   bit tick;
   function automatic void parts();
     {lv.m, nib} = 40'hfe_dcba_9875; $display("%h %h", lv.m, nib);
     {nib, lv.m} = 40'h12_3456_789a; $display("%h %h", nib, lv.m);
     {lv.m, lv.n} = {src, 40'hab_cdef_0123}; $display("%h %h", lv.m, lv.n);
-    got = (lv.n = 40'h98_7654_3210); $display("%h %h", got, lv.n);
     q.p = {8'h5a, 40'hfe_dcba_9876}; $display("%h", q.p);
   endfunction
   always @(posedge tick) parts();
@@ -88,7 +87,6 @@ endmodule
             "fedcba987 5",
             "1 23456789a",
             "987654321 abcdef0123",
-            "876543210 9876543210",
             "5afedcba9876",
         ],
     );

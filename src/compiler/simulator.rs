@@ -389,7 +389,8 @@ thread_local! {}
 // a25e: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
 // a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
 // a266: a25e and a265 together.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a266;
+// a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a270;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -990,7 +991,8 @@ macro_rules! write_sig {
 // parameter that it hides (s32).
 // §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
 // formal reads 0 out of range (s33).
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs33";
+// §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs3d";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

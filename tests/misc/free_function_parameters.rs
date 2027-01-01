@@ -33,7 +33,10 @@ fn run(src: &str, env: &[(&str, &str)]) -> (Vec<String>, String) {
     let _ = std::fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "simulation failed:\n{stdout}\n{stderr}");
+    assert!(
+        out.status.success(),
+        "simulation failed:\n{stdout}\n{stderr}"
+    );
     let pick = |mark: &str| {
         stdout
             .lines()
@@ -131,7 +134,8 @@ fn a_function_reads_the_parameters_of_the_top_module() {
 }
 
 /// Integer and one-vector parameters of every width and sign are constants of
-/// the compiled function.
+/// the compiled function. The bit-select makes the sum unsigned, so the `byte`
+/// -3 counts as 253 (§11.8.2).
 #[test]
 fn a_function_that_reads_integral_parameters_compiles() {
     let src = r#"
@@ -155,7 +159,7 @@ endmodule
         let (checks, sites) = run(src, env);
         assert_eq!(
             checks,
-            ["CHECK v=3 w=90123456789abcdefdeadbeef sx=1111111110000x1z"],
+            ["CHECK v=259 w=90123456789abcdefdeadbeef sx=1111111110000x1z"],
             "{env:?}"
         );
         assert!(!sites.contains("free_fn_pkg_variable"), "{env:?}:\n{sites}");

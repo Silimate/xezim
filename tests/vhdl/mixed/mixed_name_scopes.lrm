@@ -1,0 +1,4 @@
+Worked out from IEEE 1800-2023 §23.8, §23.9 (a name is looked up in the scopes
+around it, from the innermost outwards, then around the instance) and IEEE
+1076-2008 §15.4.2 (a basic identifier has no case): Count is Data_In + 1 and
+Data_Out is not Data_In.

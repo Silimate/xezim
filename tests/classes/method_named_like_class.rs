@@ -163,12 +163,20 @@ module top;
     extern task run();
     extern static function int twice(int k);
   endclass
+  class sum;
+    int n;
+    extern function int sum(int k);
+    extern static function int half(int k);
+  endclass
+  function int sum::sum(int k); n += k; return n; endfunction
+  function int sum::half(int k); return k / 2; endfunction
   task mon::mon(); n++; $display("mon %0d", n); endtask
   task mon::run(); mon(); fork mon(); join mon; endtask
   function int mon::twice(int k); return k * 2; endfunction
   initial begin
     cnt a;
     mon m;
+    sum s;
     a = new;
     a.run();
     $display("%0d", cnt::two());
@@ -177,6 +185,9 @@ module top;
     m.run();
     m.mon();
     $display("%0d", mon::twice(4));
+    s = new;
+    void'(s.sum(3));
+    $display("%0d %0d", s.sum(4), sum::half(6));
   end
 endmodule
 "#,
@@ -191,6 +202,7 @@ endmodule
             "mon 3",
             "mon 4",
             "8",
+            "7 3",
         ],
     );
 }
@@ -781,9 +793,19 @@ package p;
       acc::c = 9; $display("%0d", acc::c);
     endtask
   endclass
+  class box;
+    p::acc acc = new;
+    function int get(int k); return acc.get(k); endfunction
+    function void run(int k = acc.get(10)); acc.acc(k); endfunction
+  endclass
 endpackage
 module top;
-  initial begin p::acc o; o = new; o.run(); p::acc::show(8); end
+  initial begin
+    p::acc o;
+    p::box b;
+    o = new; o.run(); p::acc::show(8);
+    b = new; b.run(); $display("%0d", b.get(11));
+  end
 endmodule
 "#,
         &[
@@ -795,6 +817,91 @@ endmodule
             "slow 6 2",
             "9",
             "show 8",
+            "acc 10",
+            "11",
         ],
+    );
+}
+
+/// §8.23: as `a_class_prefix_is_no_call`, in an instance and with a class of
+/// `$unit`: `acc::slow(1)` calls no method or function `acc`.
+#[test]
+fn a_class_prefix_in_an_instance_is_no_call() {
+    check(
+        r#"
+package p;
+  class acc;
+    static int c;
+    static task slow(int k); #2; c += k; $display("slow %0d", c); endtask
+  endclass
+endpackage
+class uni;
+  static int c;
+  function void uni(int k = 7); $display("method uni %0d", k); endfunction
+  static task slow(int k); #2; c += k; $display("uni slow %0d", c); endtask
+  task run(); uni::slow(1); fork uni::slow(1); join endtask
+endclass
+module sub;
+  import p::*;
+  class oth;
+    function void uni(int k = 7); $display("oth uni %0d", k); endfunction
+    function void acc(int k = 7); $display("oth acc %0d", k); endfunction
+    task run();
+      acc::slow(1); fork acc::slow(2); join
+      uni::slow(3); fork uni::slow(3); join
+      uni(5);
+    endtask
+  endclass
+  initial begin
+    oth o;
+    uni w;
+    w = new; w.run();
+    o = new; o.run();
+    acc::slow(3); fork acc::slow(5); join
+    uni::slow(4);
+  end
+endmodule
+module top;
+  function automatic int acc(int k = 6); $display("top acc %0d", k); return k; endfunction
+  sub u();
+endmodule
+"#,
+        &[
+            "uni slow 1",
+            "uni slow 2",
+            "slow 1",
+            "slow 3",
+            "uni slow 5",
+            "uni slow 8",
+            "oth uni 5",
+            "slow 6",
+            "slow 11",
+            "uni slow 12",
+        ],
+    );
+}
+
+/// §8.3, §23.9: in an initializer and in a default, a member of the class and
+/// an earlier formal hide an instance of the parent that has their name.
+#[test]
+fn members_and_formals_hide_instances_of_the_parent() {
+    check(
+        r#"
+module sub;
+  class cfg_t; int depth = 7; endclass
+  class c;
+    cfg_t cfg = new;
+    int d = cfg.depth;
+    function void show(cfg_t q, int k = q.depth, int m = cfg.depth);
+      $display("%0d %0d %0d", d, k, m);
+    endfunction
+  endclass
+  initial begin c o; cfg_t x; x = new; x.depth = 9; o = new; o.show(x); end
+endmodule
+module other; int depth = 3; endmodule
+module mid; other cfg(); other q(); sub u(); endmodule
+module top; mid m(); endmodule
+"#,
+        &["7 9 7"],
     );
 }

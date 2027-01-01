@@ -1,6 +1,6 @@
-//! IEEE 1800-2023 §8.23, §8.25: a member access asks whether its receiver is a
-//! typedef of some class. Names that no class declares that way are told apart
-//! without asking each class of the design.
+//! IEEE 1800-2023 §8.23, §8.25, §7.4.2: a member access asks whether its
+//! receiver is a typedef or a static array of some class. Names that no class
+//! declares that way are told apart without asking each class of the design.
 //! `Simulator::class_table_scans()` counts the lookups that do ask each one.
 
 fn run(src: &str) -> (Vec<String>, u64) {
@@ -47,6 +47,69 @@ fn receivers_are_not_looked_for_in_every_class() {
 fn a_typedef_of_another_class_does_not_capture_a_receiver() {
     let other = "class other; typedef item peer; endclass\n";
     assert_eq!(run(&readers(4, other)).0, ["T|26"]);
+}
+
+/// `rounds` calls of a method that reads members of objects in a queue; the
+/// `with` clause keeps it interpreted.
+fn elements(rounds: usize) -> String {
+    format!(
+        r#"
+class item; int v; endclass
+class user;
+  item q[$];
+  function new();
+    for (int i = 0; i < 4; i++) begin
+      item t = new;
+      t.v = i;
+      q.push_back(t);
+    end
+  endfunction
+  function int sum(int k);
+    int one[$];
+    one = q.find_index(x) with (x.v == 1);
+    return q[k % 4].v + q[one[0]].v;
+  endfunction
+endclass
+module top;
+  user u = new;
+  int total;
+  initial begin
+    for (int k = 0; k < {rounds}; k++) total += u.sum(k);
+    $display("T|%0d", total);
+  end
+endmodule
+"#
+    )
+}
+
+#[test]
+fn elements_are_not_looked_for_in_every_class() {
+    let (lines, few) = run(&elements(4));
+    assert_eq!(lines, ["T|10"]);
+    let (lines, many) = run(&elements(60));
+    assert_eq!(lines, ["T|150"]);
+    assert_eq!(few, many, "scans grew with the number of reads");
+}
+
+/// §6.8, §7.2.2: an element of a static array that nothing has written reads
+/// the default values of its members, through the class and in a method.
+#[test]
+fn unwritten_elements_of_a_static_array_are_found() {
+    let src = r#"
+typedef struct { int v; logic [3:0] x; } row_t;
+class store;
+  static row_t rows [3];
+  function string show(int i); return $sformatf("%0d %b", rows[i].v, rows[i].x); endfunction
+endclass
+module top;
+  initial begin
+    automatic store s = new;
+    store::rows[1].v = 3;
+    $display("T|%0d %b %0d %b", store::rows[1].v, store::rows[1].x, store::rows[2].v, store::rows[2].x);
+    $display("T|%s %s", s.show(1), s.show(0));
+  end
+endmodule"#;
+    assert_eq!(run(src).0, ["T|3 xxxx 0 xxxx", "T|3 xxxx 0 xxxx"]);
 }
 
 /// §8.25: a class that `layer #(big)` adds while the simulation runs has the

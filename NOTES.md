@@ -10,6 +10,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A pulse over a `#0` is no longer lost: after `@(posedge clk); #0; c = 1; #0;
+  c = 0;` neither `@(posedge c)` nor `@(negedge c)` resumed (§4.4.2.3, §9.4.2).
 * The edge that a process freed by `wait (x)` makes with a blocking write is
   seen before its non-blocking updates, also when an edge made `x` true:
   after `wait (x); clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read

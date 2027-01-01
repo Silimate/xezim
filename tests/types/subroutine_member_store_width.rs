@@ -133,6 +133,9 @@ module top;
     l = -(s.h = 16'hffff); $display("%0d", l);
     l = same((s.h = 16'hfff0)); $display("%0d", l);
     s.w = (s.b = 8'h81); $display("%0d", s.w);
+    s.w = (s.d = 64'h98_7654_3210); $display("%h %h", s.w, s.d);
+    s.b = (s.h = 8'h80) >> 2; $display("%h %h", s.b, s.h);
+    s.b = (s.b = 8'h80) >> 2; $display("%h", s.b);
   endfunction
   always @(posedge tick) begin values(); contexts(); end
   initial begin
@@ -160,6 +163,9 @@ endmodule
             "1",
             "-16",
             "-127",
+            "9876543210 0000009876543210",
+            "20 0080",
+            "20",
         ],
     );
 }

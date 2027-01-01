@@ -316,7 +316,7 @@ impl Simulator {
         // LRM §9.2.3 — `final` procedures run after the event loop terminates
         // but BEFORE any trace flush. May not contain time-consuming
         // statements (no `#`, `@`, `wait`). We honor that by running each
-        // body through `run_process_stmts` with `finished` momentarily
+        // body through `run_process_to_wait` with `finished` momentarily
         // cleared; if a final block tries to suspend it will simply terminate
         // when the runtime next checks `finished`.
         let finals = std::mem::take(&mut self.module.final_blocks);
@@ -358,7 +358,7 @@ impl Simulator {
                 if let Some(l) = label {
                     self.process_m_label.insert(pid, l);
                 }
-                self.run_process_stmts(pid, &ProcCont::from_vec(stmts.into_vec()));
+                self.run_process_to_wait(pid, &ProcCont::from_vec(stmts.into_vec()));
                 // IEEE 1800-2023 §9.2.3: "$finish ... from within a final
                 // procedure shall cause the simulation to end immediately."
                 if self.finished {
@@ -2739,18 +2739,11 @@ impl Simulator {
                     // sampled-value calls in its body; registered with the
                     // edge blocks' (`register_sampled_watches`).
                     if Self::stmt_has_sampled_call(&body) {
-                        if let Some((ec, cid)) = resolved.iter().find_map(|s| match s.edge {
-                            EdgeKind::Posedge => Some((1u8, s.signal_id)),
-                            EdgeKind::Negedge => Some((2u8, s.signal_id)),
-                            _ => None,
-                        }) {
-                            self.proc_sampled_blocks.push((
-                                body.clone(),
-                                ab.scope.clone(),
-                                ec,
-                                cid,
-                            ));
-                        }
+                        self.proc_sampled_blocks.push((
+                            body.clone(),
+                            ab.scope.clone(),
+                            resolved.clone(),
+                        ));
                     }
                     // This body already leaves the edge path for the process path
                     // (§9.2.2: edges arriving mid-flight are missed). A compiled process

@@ -187,28 +187,31 @@ impl Simulator {
         self.watch_lists.by_events = by_events;
     }
 
+    /// Run `f`, which evaluates the operand or the gate of watch `i`, where
+    /// the call itself is evaluated: in its scope, and for the assertion that
+    /// clocks it. A sampled-value call inside (`$past(m[$past(i)])`) finds its
+    /// clock and its history by these (§16.9.3).
+    pub(super) fn in_watch_context<T>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let w = &mut self.sampled_watches[i];
+        let (site, scope) = (w.site, w.scope.take());
+        let prev_site = std::mem::replace(&mut self.active_sva_site, site);
+        let prev_scope = self.activation_scope.replace(scope);
+        let result = f(self);
+        self.active_sva_site = prev_site;
+        self.sampled_watches[i].scope = self.activation_scope.replace(prev_scope);
+        result
+    }
+
     /// Take the sample of watch `i`, whose clock has edged.
     fn sample_watch(&mut self, i: usize) {
         self.watch_counts[0] += 1;
         let replaced = self.enter_samples(i);
-        // §16.9.3: a sampled-value call in the operand (`$past(m[$past(i)])`)
-        // takes its clock from the same assertion, so evaluate the operand in
-        // that assertion's context, as its body is.
-        let site = self.sampled_watches[i].site;
-        let prev_site = self.active_sva_site;
-        let prev_scope = site.map(|s| {
-            self.active_sva_site = Some(s);
-            self.activation_scope
-                .replace(Some(self.sva_sites[s].scope.clone()))
-        });
         let gated = self.sampled_watches[i].gate.is_some();
         let deferred_gate = self.sampled_watches[i].action_gate && gated;
-        let qualifies = deferred_gate || !gated || self.watch_sample(i, true).is_true();
-        let sample = qualifies.then(|| self.watch_sample(i, false));
-        if let Some(scope) = prev_scope {
-            self.active_sva_site = prev_site;
-            *self.activation_scope.borrow_mut() = scope;
-        }
+        let sample = self.in_watch_context(i, |sim| {
+            let qualifies = deferred_gate || !gated || sim.watch_sample(i, true).is_true();
+            qualifies.then(|| sim.watch_sample(i, false))
+        });
         self.leave_samples(replaced);
         let Some(sample) = sample else {
             return;
@@ -236,7 +239,8 @@ impl Simulator {
                 continue;
             };
             let gate = self.sampled_watches[i].gate.clone();
-            if gate.as_ref().is_none_or(|g| self.eval_expr(g).is_true()) {
+            let open = |g: &Expression| self.in_watch_context(i, |sim| sim.eval_expr(g).is_true());
+            if gate.as_ref().is_none_or(open) {
                 self.push_watch_sample(i, time, sample);
             }
         }
@@ -254,7 +258,7 @@ impl Simulator {
             }
             let e = w.expr.clone();
             let replaced = self.enter_samples(i);
-            let sample = self.eval_expr(&e);
+            let sample = self.in_watch_context(i, |sim| sim.eval_expr(&e));
             self.leave_samples(replaced);
             let w = &mut self.sampled_watches[i];
             if w.hist[0] != sample {

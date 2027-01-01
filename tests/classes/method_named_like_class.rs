@@ -677,3 +677,117 @@ endmodule
         ],
     );
 }
+
+/// §23.9, §8.3: each instance has its own class `mon`, here in a module, an
+/// interface and a generate block below the top.
+#[test]
+fn classes_of_an_instance() {
+    check(
+        r#"
+module sub #(int D = 0);
+  class mon;
+    int n;
+    function new(string s = "built"); $display("new %s", s); endfunction
+    extern virtual task mon(int k = 1);
+    task slow(); #1 mon(2); fork mon(3); join this.mon(4); mon::mon(5); endtask
+    task run(); mon(); mon; slow(); endtask
+  endclass
+  task mon::mon(int k = 1); n += k; $display("mon %0d: %0d", D, n); endtask
+  class der extends mon;
+    function new(); super.new("der"); endfunction
+    task run(); mon(6); super.mon(7); #1 mon(8); endtask
+  endclass
+  initial begin
+    mon m;
+    der d;
+    #D m = new("a"); m.run();
+    d = new; d.run();
+  end
+endmodule
+interface ifc;
+  if (1) begin : g
+    class get;
+      rand bit [7:0] a;
+      int v = get(5);
+      constraint c { a == get(3); }
+      function new(int k = 9); $display("new %0d", k); endfunction
+      function int get(int k); return k * 2; endfunction
+      function void post_randomize(); $display("%0d %0d %0d", a, v, get(4)); endfunction
+    endclass
+    initial begin get o; #200 o = new(1); void'(o.randomize() with { a > get(1); }); end
+  end
+endinterface
+module top;
+  sub u();
+  sub #(100) v();
+  ifc i();
+endmodule
+"#,
+        &[
+            "new a",
+            "mon 0: 1",
+            "mon 0: 2",
+            "mon 0: 4",
+            "mon 0: 7",
+            "mon 0: 11",
+            "mon 0: 16",
+            "new der",
+            "mon 0: 6",
+            "mon 0: 13",
+            "mon 0: 21",
+            "new a",
+            "mon 100: 1",
+            "mon 100: 2",
+            "mon 100: 4",
+            "mon 100: 7",
+            "mon 100: 11",
+            "mon 100: 16",
+            "new der",
+            "mon 100: 6",
+            "mon 100: 13",
+            "mon 100: 21",
+            "new 1",
+            "6 10 8",
+        ],
+    );
+}
+
+/// §8.23: before `::` stands the class, also where its own method has the name.
+#[test]
+fn same_named_classes_of_two_packages() {
+    check(
+        r#"
+package q;
+  class acc; int z; endclass
+endpackage
+package p;
+  class acc;
+    static int c;
+    function void acc(int k = 7); c++; $display("acc %0d", k); endfunction
+    static function void show(int k = 7); $display("show %0d", k); endfunction
+    static task slow(int k); #1 $display("slow %0d %0d", k, c); endtask
+    static function int get(int k = 7); return k; endfunction
+    task run();
+      acc::show(1); acc(2); this.acc(3);
+      $display("%0d", acc::get(4));
+      acc::slow(5); fork acc::slow(6); join
+      acc::c = 9; $display("%0d", acc::c);
+    endtask
+  endclass
+endpackage
+module top;
+  initial begin p::acc o; o = new; o.run(); p::acc::show(8); end
+endmodule
+"#,
+        &[
+            "show 1",
+            "acc 2",
+            "acc 3",
+            "4",
+            "slow 5 2",
+            "slow 6 2",
+            "9",
+            "show 8",
+        ],
+    );
+}

@@ -17,7 +17,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   package, and for a method named like a covergroup or an interface class. A
   static call `c::m()` from a task that waits no longer also calls a function
   or method named `c` (§8.23), and `c::m()` is accepted beside an out-of-block
-  `task c::c();` (§8.24)
+  `task c::c();` (§8.24). With the matching xezim-core this also holds for
+  classes of modules, interfaces and programs below the top, and for a class
+  that two packages declare
 * A macro of the command line (`+define+`, `-D`) keeps its value over a
   `` `define `` in the source, in library files too. One with another text is
   reported once, with its file, line and both texts. `` `undef `` removes the

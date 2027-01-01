@@ -873,13 +873,16 @@ impl Simulator {
         // (§4.7), but the reference simulator wakes the LAST-armed waiter
         // first — and this campaign matches the reference's observable
         // ordering so differential runs stay comparable. Registration order
-        // is FIFO; reverse to LIFO at the single hand-off point.
-        triggered_conts.reverse();
+        // is FIFO; reverse to LIFO at the single hand-off point, unless
+        // `XEZIM_WAKE_ORDER=fifo` keeps it.
+        if !self.wake_fifo {
+            triggered_conts.reverse();
+        }
         // §4.4/§10.3: a continuous assignment's update is its own active
         // event, so a net it drives changes — and wakes its waiters — only
         // after every waiter of its source has been scheduled. Order the
-        // wakeups by scheduling depth (`build_sig_wake_rank`), keeping LIFO
-        // within a depth.
+        // wakeups by scheduling depth (`build_sig_wake_rank`), keeping
+        // that order within a depth.
         if !ranks.is_empty() {
             self.order_wakeups_by_rank(&mut triggered_conts, ranks);
         }

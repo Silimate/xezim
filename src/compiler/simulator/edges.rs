@@ -796,7 +796,7 @@ impl Simulator {
         }
     }
 
-    /// Stable sort of one drain's wakeups (already LIFO) by `ranks`, their
+    /// Stable sort of one drain's wakeups (already in wake order) by `ranks`, their
     /// registration-order wake ranks. Out of line: most drains wake depth-0
     /// waiters only and never get here.
     #[cold]
@@ -807,7 +807,9 @@ impl Simulator {
         mut ranks: Vec<u8>,
     ) {
         if ranks.len() > 1 && ranks.iter().any(|&r| r != ranks[0]) {
-            ranks.reverse();
+            if !self.wake_fifo {
+                ranks.reverse();
+            }
             let mut keyed: Vec<(u8, (usize, ProcCont))> =
                 ranks.iter().copied().zip(conts.drain(..)).collect();
             keyed.sort_by_key(|k| k.0);

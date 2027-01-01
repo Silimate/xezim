@@ -4839,6 +4839,8 @@ pub struct Simulator {
     /// `XEZIM_WAITER_INDEX_SHADOW=1`: examine every waiter anyway and stop
     /// on one the index would have skipped although its signal moved.
     waiter_index_shadow: bool,
+    /// `XEZIM_WAKE_ORDER=fifo`: a drain wakes the first-parked waiter first.
+    wake_fifo: bool,
     /// Processes parked on a class-field named event (`@m_event` inside a
     /// method on `this`). Woken directly by `fire_instance_event` when the
     /// matching `->m_event` runs; see `InstanceEventWaiter`.

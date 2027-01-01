@@ -91,6 +91,18 @@ pub(super) fn time0_arm_all_roots_first() -> bool {
         })
 }
 
+/// `XEZIM_WAKE_ORDER=fifo`: processes that wait for the same event resume in
+/// the order they began to wait, not the last one first (§4.7 allows both).
+static WAKE_FIFO: AtomicBool = AtomicBool::new(false);
+
+pub fn set_wake_fifo(enabled: bool) {
+    WAKE_FIFO.store(enabled, Ordering::Relaxed);
+}
+
+pub(super) fn wake_fifo() -> bool {
+    WAKE_FIFO.load(Ordering::Relaxed)
+}
+
 /// `--always-rerun-late-inputs`: a level-sensitive `always` block that reads a
 /// variable and then overwrites it runs again when another of its inputs
 /// changes later in the same settle (§9.4.2.2, §4.7).

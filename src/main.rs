@@ -3967,6 +3967,15 @@ fn run_main() -> i32 {
             );
         }
     }
+    match env::var("XEZIM_WAKE_ORDER").as_deref() {
+        Err(_) | Ok("") => {}
+        Ok("fifo") => xezim::compiler::simulator::set_wake_fifo(true),
+        Ok("lifo") => xezim::compiler::simulator::set_wake_fifo(false),
+        Ok(v) => {
+            eprintln!("Error: XEZIM_WAKE_ORDER={}: want fifo or lifo", v);
+            std::process::exit(1);
+        }
+    }
     // `--code-coverage-constant` wins over XEZIM_CODE_COVERAGE_CONSTANT.
     let keep_constant = match code_cov_keep {
         Some(k) => k,

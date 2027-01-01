@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `XEZIM_WAKE_ORDER=fifo` resumes processes that wait for the same event with
+  `@` in the order they began to wait, `lifo` the last one first. With `lifo`
+  two processes in a `forever @(posedge clk)` change places on every edge. §4.7
+  allows any order, but testbenches rely on a steady one. The default is `lifo`.
 * The edge that a process freed by `wait (x)` makes with a blocking write is
   seen before its non-blocking updates, also when an edge made `x` true:
   after `wait (x); clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read

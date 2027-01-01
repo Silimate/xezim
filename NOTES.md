@@ -10,6 +10,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A select of a packed class property in a compiled method takes the bits that
+  its declared ranges give (§7.4.1, §7.4.5, §8.11): a row, a bit, a
+  part-select or a run of rows, whatever the ranges and the number of packed
+  dimensions, through `this`, by its plain name or through another handle,
+  also in a struct member and in an element of an unpacked array or a queue.
+  `this.v[r]` on `logic [3:0][31:0] v` gave bit `r` of the whole value, and
+  `this.v[r][k]` then selected from that one bit: bit 0 or x. An index outside
+  a 2-state property reads 0 in such a method (§11.5.1). A select whose
+  ranges are not known when the method is compiled (a class with parameters,
+  elements of a signed named type) is left to the interpreter.
 * A call inside a class to a method that is named like a class (`mon();` in
   class `mon`, inherited from it, or in another class) runs the method (§23.9).
   It built a new object of that class and dropped it, without a message. The

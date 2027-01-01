@@ -4196,6 +4196,9 @@ impl Simulator {
                             })
                             .collect();
                         facts.instance_field_ranges.insert(class.clone(), ranges);
+                        facts
+                            .instance_field_dims
+                            .insert(class.clone(), self.class_prop_select_dims(class));
                         facts.instance_field_widths.insert(class.clone(), widths);
                         if let Some(cd) = self.module.classes.get(class.as_str()) {
                             let mut chain = vec![std::sync::Arc::clone(cd)];
@@ -4917,6 +4920,11 @@ impl Simulator {
                                 } else if let Some((width, ..)) =
                                     self.class_prop_packed_shape(handle, p)
                                     && width > 1
+                                    && super::bytecode::signed_named_packed_elem_depth(
+                                        &cd.property_types[p],
+                                        &self.module.typedef_types,
+                                    )
+                                    .is_none()
                                 {
                                     compiler.indexed_fields.insert(p.clone(), width);
                                 }

@@ -1463,6 +1463,100 @@ impl Simulator {
         }
     }
 
+    /// §7.4.1: the packed dimensions that place a select of each property of
+    /// `class_name` (`MethodAdmission::instance_field_dims`). Left out is what
+    /// a select cannot be placed in from the dimensions alone: a property of
+    /// a class with parameters (§8.25), and a packed array whose elements are
+    /// of a signed named type, since a select of one is signed.
+    pub(super) fn class_prop_select_dims(
+        &self,
+        class_name: &str,
+    ) -> HashMap<String, super::bytecode::FieldDims> {
+        let mut out = HashMap::default();
+        for (prop, (owner, cd)) in self.prop_owners(class_name).iter() {
+            let Some(sig) = cd.properties.get(prop) else {
+                continue;
+            };
+            let parameters = self.class_parameter_scopes(owner).iter().any(|scope| {
+                let class = self.module.classes.get(*scope);
+                class.is_some_and(|c| !c.param_order.is_empty() || !c.param_defaults.is_empty())
+            });
+            if parameters
+                || sig.is_real
+                || cd.static_properties.contains(prop)
+                || cd.string_properties.contains(prop)
+                || cd.array_of_coll_properties.contains_key(prop)
+                || cd.prop_coll_shapes.contains_key(prop)
+            {
+                continue;
+            }
+            let unpacked = if let Some((dims, _)) = cd.array_nd_properties.get(prop) {
+                dims.len()
+            } else {
+                usize::from(
+                    cd.array_properties.contains_key(prop)
+                        || cd.queue_properties.contains_key(prop)
+                        || cd.assoc_properties.contains_key(prop),
+                )
+            };
+            if let Some(dt) = self.class_prop_decl_type(cd, prop)
+                && (unpacked != 0 || !self.type_is_unpacked_collection(dt))
+            {
+                self.type_select_dims(dt, prop.clone(), unpacked, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The entry of `class_prop_select_dims` for a value of the type `dt`
+    /// named `path`, and those of its members when it is a structure.
+    fn type_select_dims(
+        &self,
+        dt: &DataType,
+        path: String,
+        unpacked: usize,
+        out: &mut HashMap<String, super::bytecode::FieldDims>,
+    ) {
+        let params = &self.module.parameters;
+        let width = |dt: &DataType| {
+            crate::elaborate::resolve_type_width(dt, Some(params), Some(&self.module.typedefs))
+        };
+        let total = width(dt);
+        if super::bytecode::signed_named_packed_elem_depth(dt, &self.module.typedef_types).is_none()
+            && let Some(dims) = self.packed_dims_in(dt, params, false, 1)
+            && dims
+                .iter()
+                .try_fold(1u64, |n, &(l, r)| n.checked_mul(l.abs_diff(r) + 1))
+                == Some(u64::from(total))
+        {
+            let two_state =
+                crate::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types);
+            let field = super::bytecode::FieldDims {
+                unpacked,
+                packed: dims,
+                two_state,
+            };
+            out.insert(path.clone(), field);
+        }
+        let DataType::Struct(su) = self.resolve_dt_ref(dt) else {
+            return;
+        };
+        // An element of an unpacked array of structures is not a path.
+        if unpacked != 0 || !su.dimensions.is_empty() || width(&DataType::Struct(su.clone())) != total
+        {
+            return;
+        }
+        for m in &su.members {
+            if self.type_is_unpacked_collection(&m.data_type) {
+                continue;
+            }
+            for d in m.declarators.iter().filter(|d| d.dimensions.is_empty()) {
+                let path = format!("{path}.{}", d.name.name);
+                self.type_select_dims(&m.data_type, path, 0, out);
+            }
+        }
+    }
+
     /// `class_prop_width_impl`'s answer when it cannot depend on the instance
     /// (the class tables are fixed at run time): `Some(answer)`, or `None`
     /// for a type-parameter-typed property or a packed range sized by a

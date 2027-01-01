@@ -100,6 +100,17 @@ const MAX_INLINE_DEPTH: usize = 8;
 /// treats UNTYPED receivers with the conservative name-global writeback rule.
 const UNTYPED: &str = "\u{0}";
 
+/// The dimensions of a class property or of a member of its struct property.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FieldDims {
+    /// The number of indices that select an element of an unpacked array or
+    /// a queue.
+    pub unpacked: usize,
+    /// The packed dimensions, outermost first.
+    pub packed: Vec<(i64, i64)>,
+    pub two_state: bool,
+}
+
 /// Immutable admission facts shared by all method compiles in one design.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MethodAdmission {
@@ -132,6 +143,9 @@ pub(crate) struct MethodAdmission {
     /// range whose width is fixed per specialization. A field missing here
     /// has a range the compiler does not place.
     pub instance_field_ranges: HashMap<String, HashMap<String, Option<(i64, i64)>>>,
+    /// §7.4.1: how a select of each integral instance field is placed, per
+    /// declared class. A member of a struct field is under its path (`s.m`).
+    pub instance_field_dims: HashMap<String, HashMap<String, FieldDims>>,
     /// Declared width of each UNPACKED-STRUCT instance-property member cell
     /// (`p.<member>`) per declared class, for the struct-member fast path
     /// (`p.a` read/write loads a `ClassMemberRef::struct_cell`). Only

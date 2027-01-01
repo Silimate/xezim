@@ -461,7 +461,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// of a 2-state member of a struct formal, so that an index outside the
     /// range reads 0 and not x. False for a select with no member (`q[i]`).
     pub(super) fn selects_two_state_member(&self, e: &Expression) -> bool {
-        if self.selects_two_state_formal_member(e) {
+        if self.selects_two_state_formal_member(e) || self.selects_two_state_class_field(e) {
             return true;
         }
         let Some((hier, true)) = Self::select_chain_root(e) else {

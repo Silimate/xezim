@@ -1045,18 +1045,21 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let n = &h.path[0].name.name;
-        if self.local_var_regs.contains_key(n)
-            || self.local_array_regs.contains_key(n)
-            || self.local_var_array.contains_key(n)
-            || self.local_coll_names.contains(n)
-            || self.method_frame_formal_names.contains(n)
-        {
+        if self.names_method_local(n) {
             return None;
         }
         Some((
             *self.indexed_fields.get(n)?,
             *self.class_foreach_bounds.get(n)?.first()?,
         ))
+    }
+
+    fn names_method_local(&self, n: &str) -> bool {
+        self.local_var_regs.contains_key(n)
+            || self.local_array_regs.contains_key(n)
+            || self.local_var_array.contains_key(n)
+            || self.local_coll_names.contains(n)
+            || self.method_frame_formal_names.contains(n)
     }
 
     pub(super) fn packed_elem_width_of(&self, hier: &HierarchicalIdentifier) -> Option<u32> {
@@ -1404,6 +1407,9 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(h) = &cur.kind else {
             return self.member_sel_dim(base);
         };
+        if self.class_field_dims(base).is_some() {
+            return self.member_sel_dim(base);
+        }
         if self.local_array_elem(h).is_some() {
             let (dims, labelled) = self.local_array_elem_dims(h)?;
             return dims.get(layers.checked_sub(1)?).filter(|_| labelled).copied();
@@ -1448,6 +1454,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// rather than bits, and when the chain's types are not known here,
     /// which leaves the zero-based reading in place.
     fn member_sel_dim(&self, base: &Expression) -> Option<(i64, i64)> {
+        if let Some(Some(dims)) = self.class_field_dims(base) {
+            return <&[_; 1]>::try_from(dims).ok().map(|&[dim]| dim);
+        }
         if let Some(range) = self.class_member_range(base) {
             return range.flatten();
         }
@@ -1493,6 +1502,90 @@ impl<'a> BytecodeCompiler<'a> {
                 })
                 .copied(),
         )
+    }
+
+    /// §7.4.1, §8.11: when `e` reads a property of an object, a member of a
+    /// struct property, or an element of either (`this.v`, `v[r]`, `h.s.m`),
+    /// the packed dimensions left on that value; the inner None when they are
+    /// not on file. The outer None: `e` is not such a read, or it still is an
+    /// unpacked array.
+    #[allow(clippy::option_option)]
+    fn class_field_dims(&self, e: &Expression) -> Option<Option<&[(i64, i64)]>> {
+        let (layers, field) = self.class_field(e)?;
+        let Some(field) = field else {
+            return Some(None);
+        };
+        Some(field.packed.get(layers.checked_sub(field.unpacked)?..))
+    }
+
+    /// §11.5.1: whether `e` selects packed elements or bits of a 2-state
+    /// property, so that an index outside the range reads 0 and not x.
+    pub(super) fn selects_two_state_class_field(&self, e: &Expression) -> bool {
+        let base = match &e.kind {
+            ExprKind::Index { expr, .. } => expr,
+            ExprKind::RangeSelect(select) => &select.expr,
+            _ => return false,
+        };
+        self.class_field(base).is_some_and(|(layers, field)| {
+            field.is_some_and(|field| field.two_state && layers >= field.unpacked)
+        })
+    }
+
+    /// The property that `class_field_dims` looks up for `e`, if it is on
+    /// file, with the number of indices that `e` puts on it.
+    fn class_field(&self, e: &Expression) -> Option<(usize, Option<&FieldDims>)> {
+        if !self.method_mode {
+            return None;
+        }
+        let (mut cur, mut layers) = (e, 0usize);
+        while let ExprKind::Index { expr, .. } = &cur.kind {
+            cur = expr;
+            layers += 1;
+        }
+        let mut path = Vec::new();
+        let class = loop {
+            match &cur.kind {
+                ExprKind::MemberAccess(m) if !m.scoped => {
+                    path.push(m.member.name.as_str());
+                    if let Some(c) = self.method_handle_chain_class(&m.expr) {
+                        break Some(c).filter(|c| c != UNTYPED)?;
+                    }
+                    cur = &m.expr;
+                }
+                ExprKind::Ident(h)
+                    if h.root.is_none()
+                        && !h.module_scoped
+                        && h.path.iter().all(|s| s.selects.is_empty()) =>
+                {
+                    // `h.v` is one dotted name in a class below the top.
+                    if h.path.len() > 1
+                        && let Some(c) = self.method_handle_chain_class(&Self::dotted_head_expr(h))
+                    {
+                        path.push(h.path.last()?.name.name.as_str());
+                        break Some(c).filter(|c| c != UNTYPED)?;
+                    }
+                    let n = h.path.first()?.name.name.as_str();
+                    let class = self.method_class.as_ref()?;
+                    if !self.inlining_stack.is_empty()
+                        || !(self.bare_member_names.contains(n)
+                            || self.class_shadow_names.contains(n))
+                        || self.names_method_local(n)
+                        || self
+                            .handle_member_type_map(class)
+                            .is_some_and(|handles| handles.contains_key(n))
+                    {
+                        return None;
+                    }
+                    path.extend(h.path.iter().rev().map(|s| s.name.name.as_str()));
+                    break class.clone();
+                }
+                _ => return None,
+            }
+        };
+        path.reverse();
+        let facts = self.method_admission.as_ref()?;
+        let fields = facts.instance_field_dims.get(&class);
+        Some((layers, fields.and_then(|f| f.get(&path.join(".")))))
     }
 
     /// §23.6, §25.5: the signal that a select chain through an element of an
@@ -1555,6 +1648,9 @@ impl<'a> BytecodeCompiler<'a> {
     /// not a module variable whose declared type is as wide as its signal,
     /// and for a step the types do not resolve.
     pub(crate) fn member_chain_dims(&self, e: &Expression) -> Option<Vec<(i64, i64)>> {
+        if let Some(dims) = self.class_field_dims(e) {
+            return dims.map(<[_]>::to_vec);
+        }
         let (dims, elem) = self.member_chain_shape(e)?;
         elem.is_none().then_some(dims)
     }
@@ -1597,7 +1693,11 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => break false,
             }
         };
-        if let Some(range) = self.class_member_range(e) {
+        let range = self.class_member_range(e);
+        if let Some(dims) = self.class_field_dims(e) {
+            return dims.is_none() && range.flatten().is_none();
+        }
+        if let Some(range) = range {
             return below && range.is_none();
         }
         below

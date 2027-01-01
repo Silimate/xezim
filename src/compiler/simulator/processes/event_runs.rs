@@ -73,6 +73,11 @@ impl Simulator {
             *self.name_resolve_hint.borrow_mut() = saved_hint;
             return;
         }
+        // §4.5: the rest of this slot's Active region comes before its edges
+        // and updates, so with any of it left only the batches go back to the
+        // queue: `run_events_until` runs it and then does both. Time 0 commits
+        // its updates first, as it always did: its edge check scans every
+        // signal, so the edges are not lost.
         if self.slot_unrun() {
             self.requeue_slot_batches();
         } else {
@@ -170,6 +175,18 @@ impl Simulator {
     /// region and the edges to `run_events_until`, which runs them first.
     pub(in crate::compiler::simulator) fn slot_unrun(&self) -> bool {
         self.active_unrun() || (self.time > 0 && !self.inactive_queue.is_empty())
+    }
+
+    /// Whether this time slot's NBA region has anything to do.
+    fn nba_region_pending(&self) -> bool {
+        !self.nba_fast.is_empty()
+            || !self.nba_queue.is_empty()
+            // §15.5.2: a bare `->>` (deferred trigger) must flush with the NBA
+            // region even when no NBA DATA is queued.
+            || !self.pending_nba_triggers.is_empty()
+            || !self.packed_nba.is_empty()
+            || !self.pending_nba_instance_triggers.is_empty()
+            || self.delayed_nba_due()
     }
 
     /// A scheduler is starting nested inside a process that an enclosing
@@ -424,39 +441,41 @@ impl Simulator {
                 self.check_edges();
                 continue;
             }
-            // §38.36.2 cbNBASynch: the Pre-NBA region.
-            if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_NBA_SYNCH) != 0 {
-                self.vpi_nba_synch();
-            }
-            if !self.nba_fast.is_empty()
-            || !self.nba_queue.is_empty()
-            // §15.5.2: a bare `->>` (deferred trigger) must flush with the NBA
-            // region even when no NBA DATA is queued.
-            || !self.pending_nba_triggers.is_empty()
-                || !self.packed_nba.is_empty()
-            || !self.pending_nba_instance_triggers.is_empty()
-            || self.delayed_nba_due()
-            {
+            let nba_synch =
+                self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_NBA_SYNCH) != 0 && self.vpi_nba_synch_due();
+            if self.time > 0 && (nba_synch || self.nba_region_pending()) {
                 // §4.5: the edges of the Active region, and the waits (§9.7.4)
                 // and `#0` continuations they free, come before the NBA
                 // region, a delayed net's (§10.3.3) too. Time 0 keeps its
                 // order, as in `run_one_tick`.
-                if self.time > 0 {
-                    if self.dirty_any {
-                        self.settle_combinatorial();
-                    }
-                    self.check_edges();
-                    if self.promote_true_ungated_waiters() {
-                        let prev = self.in_edge_cont;
-                        self.in_edge_cont = true;
-                        self.drain_condition_waiters(true, false);
-                        self.in_edge_cont = prev;
-                    }
-                    self.drain_pre_nba_regions();
-                    if self.event_queue.next_time() == Some(self.time) {
-                        continue;
-                    }
+                if self.dirty_any {
+                    self.settle_combinatorial();
                 }
+                self.check_edges();
+                if self.promote_true_ungated_waiters() {
+                    let prev = self.in_edge_cont;
+                    self.in_edge_cont = true;
+                    self.drain_condition_waiters(true, false);
+                    self.in_edge_cont = prev;
+                }
+                self.drain_pre_nba_regions();
+                if self.finished {
+                    break;
+                }
+                if self.event_queue.next_time() == Some(self.time) {
+                    continue;
+                }
+            }
+            // §38.36.2 cbNBASynch: the Pre-NBA region, after all of these. The
+            // edge check below sees what the routine writes.
+            if nba_synch {
+                self.vpi_nba_synch();
+                if self.finished {
+                    break;
+                }
+                vpi_fired = true;
+            }
+            if self.nba_region_pending() {
                 self.apply_nba();
             }
             if self.dirty_any {

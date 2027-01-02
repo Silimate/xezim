@@ -4206,15 +4206,18 @@ fn run_main() -> i32 {
         source_files = sv_sources;
         // A VPI library (a cocotb testbench) drives the VHDL top's ports.
         vhdl_options.expose_ports = !vpi_libs.is_empty();
+        // Files and libraries are in the same order, so each file takes the
+        // first entry left under its name: one named twice can go to two
+        // libraries.
+        let mut libraries = std::mem::take(&mut compat.vhdl_file_libs);
         xezim_core::vhdl::configure_with(
             vhdl_sources
                 .into_iter()
                 .map(|path| {
-                    let library = compat
-                        .vhdl_file_libs
-                        .iter()
-                        .find(|(p, _)| *p == path)
-                        .map_or_else(|| "work".to_string(), |(_, l)| l.clone());
+                    let library = match libraries.iter().position(|(p, _)| *p == path) {
+                        Some(at) => libraries.remove(at).1,
+                        None => "work".to_string(),
+                    };
                     xezim_core::vhdl::VhdlFile { path, library }
                 })
                 .collect(),

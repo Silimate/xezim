@@ -1419,7 +1419,6 @@ impl<'a> BytecodeCompiler<'a> {
                 let ew = self
                     .local_select_elem_width(base)
                     .or_else(|| self.part_select_elem(base).map(|(_, w)| w))
-                    .or_else(|| self.class_row_width(base))
                     .unwrap_or(1);
                 match kind {
                     RangeKind::Constant => {

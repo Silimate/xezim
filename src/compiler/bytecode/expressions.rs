@@ -2442,7 +2442,11 @@ impl<'a> BytecodeCompiler<'a> {
                         // slices (128 bits), not bits 1..0. Scale the bounds by
                         // the registered element width; a plain vector has no
                         // entry and keeps the historical bit-range meaning.
-                        if let ExprKind::Ident(h) = &expr.kind {
+                        // A class property's own dimensions place it below.
+                        let class_dims = self.class_field_dims(expr).is_some();
+                        if let ExprKind::Ident(h) = &expr.kind
+                            && !class_dims
+                        {
                             if let Some(ew) = self.packed_elem_width_of(h).filter(|&w| w > 1) {
                                 let dim = self.packed_outer_dim(h);
                                 let lsb_l = Self::packed_elem_lsb(dim, l as i64, ew);
@@ -2462,7 +2466,7 @@ impl<'a> BytecodeCompiler<'a> {
                         // (`a[0][5:0]` on `logic [3:0][5:0][7:0] a` is 48
                         // bits), so the mapped slots scale by their width.
                         let elem = match &expr.kind {
-                            ExprKind::Ident(_) => None,
+                            ExprKind::Ident(_) if !class_dims => None,
                             _ => self.part_select_elem(expr),
                         };
                         let (mut phys_l, mut phys_r) = (l as i64, r as i64);
@@ -2518,7 +2522,8 @@ impl<'a> BytecodeCompiler<'a> {
                     let elems = matches!(&expr.kind, ExprKind::Ident(h)
                         if self.packed_elem_width_of(h).is_some_and(|w| w > 1))
                         || matches!(&expr.kind, ExprKind::Index { .. }
-                            if self.part_select_elem(expr).is_some());
+                            if self.part_select_elem(expr).is_some())
+                        || self.member_chain_dims(expr).is_some_and(|d| d.len() > 1);
                     let plain = !elems
                         && matches!(
                             &expr.kind,

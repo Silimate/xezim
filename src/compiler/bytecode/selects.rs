@@ -1512,10 +1512,13 @@ impl<'a> BytecodeCompiler<'a> {
     /// struct property, or an element of either (`this.v`, `v[r]`, `h.s.m`),
     /// the packed dimensions left on that value; the inner None when a select
     /// needs them and they are not known. The outer None: `e` is not such a
-    /// read, its bits count from 0, or it still is an unpacked array.
+    /// read, its bits count from 0, or it still is an unpacked array. A signal
+    /// of an interface is looked up in the same way (`vif_signal_dims`).
     #[allow(clippy::option_option)]
     pub(super) fn class_field_dims(&self, e: &Expression) -> Option<Option<&[(i64, i64)]>> {
-        let (layers, field) = self.class_field(e)?;
+        let Some((layers, field)) = self.class_field(e) else {
+            return self.vif_signal_dims(e);
+        };
         let layers = layers.checked_sub(field.unpacked)?;
         // §8.25: in a method of the class that declares it, the type that a
         // type parameter stands for is known.
@@ -1537,15 +1540,6 @@ impl<'a> BytecodeCompiler<'a> {
         Self::dims_width(self.class_field_dims(e)??)
     }
 
-    /// §7.4.3: the width of one of the rows that a part-select of `e` takes
-    /// (`v[2:1]` on `logic [3:0][7:0] v`), None when it takes bits.
-    pub(super) fn class_row_width(&self, e: &Expression) -> Option<u32> {
-        match self.class_field_dims(e)?? {
-            [_, row @ ..] if !row.is_empty() => Self::dims_width(row),
-            _ => None,
-        }
-    }
-
     fn dims_width(dims: &[(i64, i64)]) -> Option<u32> {
         dims.iter().try_fold(1u32, |w, &(l, r)| {
             w.checked_mul(u32::try_from(l.abs_diff(r)).ok()?.checked_add(1)?)
@@ -1555,7 +1549,16 @@ impl<'a> BytecodeCompiler<'a> {
     /// §11.8.1: the sign of what `e` takes from a property of an object: the
     /// declared one of a whole value, and none for a select of its bits.
     pub(super) fn class_select_signed(&self, e: &Expression) -> Option<bool> {
-        let (layers, field) = self.class_field(e)?;
+        let Some((layers, field)) = self.class_field(e) else {
+            // §25.9: an element of an interface's array has the array's sign.
+            return match &e.kind {
+                ExprKind::Index { .. } => match self.vif_expr_plan(e) {
+                    Some(plan) => Some(plan.signed),
+                    None => self.vif_signal_dims(e)?.map(|_| false),
+                },
+                _ => None,
+            };
+        };
         field.packed.as_ref()?;
         (layers >= field.unpacked).then_some(layers == field.unpacked && field.signed)
     }
@@ -1633,16 +1636,15 @@ impl<'a> BytecodeCompiler<'a> {
         Some((layers, fields.get(&path.join("."))?))
     }
 
-    /// §25.9, §7.4.1: whether `e` reads, through a virtual interface property
-    /// (`vif.rows`, `this.vif.mem[i]`), a signal whose bits do not count from
-    /// 0 in every instance that the property can name. The compiled read has
-    /// the signal's value, but not its ranges.
-    fn vif_range_unresolved(&self, e: &Expression) -> bool {
-        let Some(facts) = self.method_admission.as_ref() else {
-            return false;
-        };
+    /// §25.9, §7.4.1: `class_field_dims` for a signal read through a virtual
+    /// interface property (`vif.rows`, `this.vif.mem[i]`). The property may
+    /// name any instance of the interface, so the dimensions are known when
+    /// they are the same in all of them.
+    #[allow(clippy::option_option)]
+    fn vif_signal_dims(&self, e: &Expression) -> Option<Option<&[(i64, i64)]>> {
+        let facts = self.method_admission.as_ref()?;
         if facts.vif_types.is_empty() {
-            return false;
+            return None;
         }
         let (mut cur, mut layers) = (e, 0usize);
         while let ExprKind::Index { expr, .. } = &cur.kind {
@@ -1674,21 +1676,57 @@ impl<'a> BytecodeCompiler<'a> {
                     let class = self.method_class.clone();
                     (class.filter(|_| !self.names_method_local(n)), n)
                 }
-                _ => return false,
+                _ => return None,
             };
             let iface = class.and_then(|c| facts.vif_types.get(&c)?.get(prop));
-            // §25.9: any instance of the interface may be bound at run time.
             if let Some(paths) = iface.and_then(|i| facts.vif_instances.get(i)) {
-                return paths.iter().any(|path| {
-                    let name = format!("{path}{leaf}");
-                    layers >= usize::from(self.arrays.contains_key(&name))
-                        && (self.packed_full_dims)
-                            .and_then(|t| t.get(name.as_str()))
-                            .is_some_and(|d| !matches!(d.as_slice(), [(l, 0)] if *l >= 0))
-                });
+                let mut all = paths
+                    .iter()
+                    .map(|p| self.signal_dims(&format!("{p}{leaf}"), layers));
+                let first = all.next()?;
+                return if all.all(|dims| dims == first) {
+                    first
+                } else {
+                    Some(None)
+                };
             }
         }
-        false
+        None
+    }
+
+    /// The dimensions left on the signal `name` after `layers` indices, as
+    /// `class_field_dims` gives them for a property.
+    #[allow(clippy::option_option)]
+    fn signal_dims(&self, name: &str, layers: usize) -> Option<Option<&[(i64, i64)]>> {
+        let dims = self.packed_full_dims?.get(name)?.as_slice();
+        if matches!(dims, [(l, 0)] if *l >= 0) {
+            return None;
+        }
+        // §7.4.2: only the indices of one unpacked dimension are told apart.
+        let nested = self.arrays_2d.is_some_and(|m| m.contains_key(name))
+            || self.multi_dim_arrays.is_some_and(|m| m.contains(name));
+        if nested {
+            return Some(None);
+        }
+        let array = self.arrays.get(name);
+        let left = layers.checked_sub(usize::from(array.is_some()))?;
+        let width = match array {
+            Some(&(_, _, w)) => Some(w),
+            None => (self.signal_name_to_id.get(name))
+                .and_then(|&id| self.signal_widths.get(id).copied()),
+        };
+        // §7.4.1: an element of a signed named type is signed, which the
+        // dimensions do not say; without the declaration that is not known.
+        let placed = self.typedef_types.is_some_and(|types| {
+            self.var_decl_types
+                .and_then(|decls| super::declared_type_of(name, decls, types))
+                .is_some_and(|dt| super::signed_named_packed_elem_depth(dt, types).is_none())
+        });
+        Some(if placed && width == Self::dims_width(dims) {
+            dims.get(left..)
+        } else {
+            None
+        })
     }
 
     /// §23.6, §25.5: the signal that a select chain through an element of an
@@ -1807,9 +1845,6 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some(dims) = self.class_field_dims(e) {
             return dims.is_none() && range.flatten().is_none();
         }
-        if self.vif_range_unresolved(e) {
-            return true;
-        }
         if let Some(range) = range {
             return below && range.is_none();
         }
@@ -1823,14 +1858,10 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// §7.4.3: whether a part-select of `e` takes elements that the part-select
-    /// below does not scale: `e` has more than one packed dimension, and it is
-    /// no name whose element width is known (`v[2:1]`, `v[0][2:1]`).
+    /// below does not scale: `e` has more than one packed dimension, and the
+    /// width of its elements is not known there.
     pub(super) fn member_elem_range(&self, e: &Expression) -> bool {
-        self.member_chain_dims(e).is_some_and(|d| d.len() > 1)
-            && match &e.kind {
-                ExprKind::Ident(h) => self.packed_elem_width_of(h).is_none(),
-                _ => self.part_select_elem(e).is_none(),
-            }
+        self.member_chain_dims(e).is_some_and(|d| d.len() > 1) && self.part_select_elem(e).is_none()
     }
 
     /// The packed dimensions left on the value the member-select chain `e`
@@ -2420,6 +2451,11 @@ impl<'a> BytecodeCompiler<'a> {
     /// single bits (the last dimension) or the layout is not on file; those
     /// keep their bit-level paths.
     pub(super) fn part_select_elem(&self, base: &Expression) -> Option<((i64, i64), u32)> {
+        // §8.11: a property of an object has the dimensions of its own class.
+        if let Some(dims) = self.class_field_dims(base) {
+            let (dim, row) = dims?.split_first()?;
+            return (!row.is_empty()).then_some((*dim, Self::dims_width(row)?));
+        }
         let mut cur = base;
         let mut layers = 0usize;
         while let ExprKind::Index { expr: inner, .. } = &cur.kind {

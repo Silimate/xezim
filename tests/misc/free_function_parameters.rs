@@ -134,20 +134,23 @@ fn a_function_reads_the_parameters_of_the_top_module() {
 }
 
 /// Integer and one-vector parameters of every width and sign are constants of
-/// the compiled function. The bit-select makes the sum unsigned, so the `byte`
-/// -3 counts as 253 (§11.8.2).
+/// the compiled function, here one that can't be inlined because it calls
+/// itself. The bit-select makes the sum unsigned, so the `byte` -3 counts as
+/// 253 (§11.8.2).
 #[test]
-fn a_function_that_reads_integral_parameters_compiles() {
+fn a_recursive_function_that_reads_integral_parameters_compiles() {
     let src = r#"
 module top #(parameter int P = 5, parameter logic signed [7:0] SX = 8'sb1000_0x1z);
   localparam bit [0:7] ASC = 8'h1e;
   localparam bit [99:0] WIDE = {4'h9, 64'h0123_4567_89ab_cdef, 32'hdead_beef};
   localparam byte B = -3;
   int v; logic [99:0] w; logic signed [15:0] sx; logic k;
-  function automatic void plain(int i);
-    v = P + B + ASC[i]; w = WIDE; sx = SX;
+  function automatic int deep(int i);
+    if (i == 3) return P + B + ASC[i];
+    w = WIDE; sx = SX;
+    return deep(i + 1);
   endfunction
-  always @(k) plain(3);
+  always @(k) v = deep(0);
   initial begin
     #1 k = 1;
     #1 $display("CHECK v=%0d w=%h sx=%b", v, w, sx);
@@ -164,4 +167,10 @@ endmodule
         );
         assert!(!sites.contains("free_fn_pkg_variable"), "{env:?}:\n{sites}");
     }
+    // Without tiers the function compiles at its first call.
+    let (_, sites) = run(src, &[("XEZIM_METHOD_TIER", "0")]);
+    assert!(
+        sites.contains("runs-compiled scope=__free_fn__.deep"),
+        "{sites}"
+    );
 }

@@ -469,10 +469,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   part-select, in a `return`, in an assignment to an element or a part of a
   variable, and with a `string` argument (§6.24.1, §11.4.12, §11.5.1, §13.4.1,
   §13.5.1). Such a statement ran in the interpreter, which could run a call in
-  the base of a part-select more than once. Inside an argument of another call
-  this holds only for one call beside constants and local variables: elsewhere
-  the order of the calls would change (§11.3.5). The checks of a VHDL design
-  have this form.
+  the base of a part-select more than once. Inside an argument of another call,
+  and in the body of a function called from such a place, this holds only for
+  one call beside constants and local variables: elsewhere the order of the
+  calls would change (§11.3.5). The checks of a VHDL design have this form.
 * A store to a constant part-select of a local or a function's result
   (`out[92:1] = in[91:0];`) is compiled at any width (§11.5.1). One of more
   than 64 bits left the whole statement that calls the function to the

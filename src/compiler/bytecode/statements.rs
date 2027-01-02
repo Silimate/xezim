@@ -995,10 +995,10 @@ impl<'a> BytecodeCompiler<'a> {
                         return false;
                     };
                     self.pattern_ctx = self.inline_ret_ty.clone();
-                    let operand = self.operand_calls_in_order(e);
+                    let operand = self.operand_calls_in_order(e, &[]);
                     let saved_impure = self.admit_effects(false, operand);
                     let v = self.compile_expr(e, w);
-                    (self.impure_inline_ok, self.impure_string_ok) = saved_impure;
+                    self.restore_effects(saved_impure);
                     let Some(v) = v else {
                         return false;
                     };
@@ -1415,10 +1415,10 @@ impl<'a> BytecodeCompiler<'a> {
                     let plain = matches!(lvalue.kind, ExprKind::Ident(_))
                         && Self::calls_evaluated_once(rvalue);
                     let operand =
-                        !Self::expr_has_effect(lvalue) && self.operand_calls_in_order(rvalue);
+                        !Self::expr_has_effect(lvalue) && self.operand_calls_in_order(rvalue, &[]);
                     let saved_impure = self.admit_effects(plain, operand);
                     let v = self.compile_assign_rhs(rvalue, rctx);
-                    (self.impure_inline_ok, self.impure_string_ok) = saved_impure;
+                    self.restore_effects(saved_impure);
                     v
                 };
                 self.pattern_ctx = None;
@@ -1661,10 +1661,10 @@ impl<'a> BytecodeCompiler<'a> {
                     return false;
                 }
                 let plain = Self::calls_evaluated_once(condition);
-                let operand = self.operand_calls_in_order(condition);
+                let operand = self.operand_calls_in_order(condition, &[]);
                 let saved_impure = self.admit_effects(plain, operand);
                 let cond = self.compile_expr(condition, 0);
-                (self.impure_inline_ok, self.impure_string_ok) = saved_impure;
+                self.restore_effects(saved_impure);
                 if let Some(cond_reg) = cond {
                     let branch_idx = self.insns.len();
                     self.emit(Insn::BranchIfFalse(cond_reg, 0)); // placeholder target

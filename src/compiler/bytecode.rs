@@ -1239,6 +1239,10 @@ pub struct BytecodeCompiler<'a> {
     impure_inline_ok: bool,
     /// `impure_inline_ok` for a function with a `string` input (§13.5.1).
     impure_string_ok: bool,
+    /// The call being inlined, or one around it, is of a kind that otherwise
+    /// runs in the interpreter as a whole (`admit_effects`), so its body may
+    /// not show in which order the calls in an operand run (§11.3.5).
+    hide_call_order: bool,
     /// Declared type of each register-backed local that an AST fallback may
     /// carry (see `FbLocal`), keyed by its register. A local bound without an
     /// entry (an unsupported type, a process-frame import) makes any fallback
@@ -1720,6 +1724,7 @@ impl<'a> BytecodeCompiler<'a> {
             loop_static_cells: Vec::new(),
             impure_inline_ok: false,
             impure_string_ok: false,
+            hide_call_order: false,
             local_kinds: HashMap::default(),
             inline_foreign: 0,
             reg_var_loop_depth: 0,

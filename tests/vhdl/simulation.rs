@@ -811,3 +811,10 @@ fn array_in_procedure() {
 fn name_visibility() {
     check("name_visibility");
 }
+
+/// §10.6.2, §5.3.3: an assignment to a field of a record variable replaces the
+/// whole field. Its upper bits kept the value copied from the signal before.
+#[test]
+fn record_field_width() {
+    check("record_field_width");
+}

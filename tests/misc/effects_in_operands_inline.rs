@@ -197,17 +197,17 @@ endmodule
 
 /// §11.3.5, §13.5: the order of the operands of an expression is open. In an
 /// argument the interpreter's order is not that of compiled code for a
-/// concatenation with several calls or reads, a cast on the right of an
-/// operator and an array element beside a call. Such a statement is left to
-/// the interpreter and prints what it did, and so is a call of `st`, whose
-/// body calls a method (`w.len()`). One call beside literals compiles, and runs
-/// once also in the base of a part-select (§11.5.1), where the interpreter
-/// repeated it.
+/// concatenation with several calls or reads and an array element beside a
+/// call. Such a statement is left to the interpreter and prints what it did,
+/// and so is a call of `st`, whose body calls a method (`w.len()`). One call
+/// beside literals compiles, and runs once also in the base of a part-select
+/// (§11.5.1), where the interpreter repeated it. Calls that stand only under
+/// casts and operators compile everywhere, from left to right (§6.24.1).
 ///
 /// Verilator prints the same lines, except where the order is open and it goes
-/// from left to right: trace 12 for "two parts", 45 for "cast on the right",
-/// 786 for "inner call" and 41 for "one string", and the variable read after
-/// the call in "part and read" (773) and "element read" (248). Both are right.
+/// from left to right: trace 12 for "two parts", 786 for "inner call" and 41 for
+/// "one string", and the variable read after the call in "part and read" (773)
+/// and "element read" (248). Both are right.
 #[test]
 fn calls_in_arguments_keep_their_order() {
     let src = r#"
@@ -245,7 +245,7 @@ endmodule
             [
                 "CHECK two parts 259 trace=00000021 calls=3 i=1",
                 "CHECK part and read 770 trace=00000003 calls=2 i=4",
-                "CHECK cast on the right 2 trace=00000054 calls=3 i=1",
+                "CHECK cast on the right 2 trace=00000045 calls=3 i=1",
                 "CHECK inner call 2401 trace=00000687 calls=5 i=1",
                 "CHECK element read 250 trace=00000005 calls=2 i=6",
                 "CHECK one part 266 trace=00000009 calls=2 i=1",
@@ -258,7 +258,7 @@ endmodule
             "{env:?}"
         );
         let left = sites.matches("reason=Expr_Call_impure").count();
-        assert_eq!(left, 7, "{env:?}: interpreted calls:\n{sites}");
+        assert_eq!(left, 6, "{env:?}: interpreted calls:\n{sites}");
     }
 }
 
@@ -441,7 +441,7 @@ endmodule
 }
 
 /// §6.20, §11.3.5: a parameter of the module beside a call with effects counts
-/// like a variable of the module. So `int'(lone(4))` stays with the interpreter;
+/// like a variable of the module. So `{lone(4)}` stays with the interpreter;
 /// the other three are whole right-hand sides or operands that always inlined.
 #[test]
 fn a_call_beside_a_module_parameter_keeps_its_value() {
@@ -456,7 +456,7 @@ fn a_call_beside_a_module_parameter_keeps_its_value() {
   always @(posedge k) begin
     r0 = lone(2) + 1;
     h = glue(1);
-    r1 = int'(lone(4));
+    r1 = {lone(4)};
     r2 = both(0);
   end
   always @(negedge k) $display("CHECK %0d %h %0d %0d %0d", r0, h, r1, r2, calls);

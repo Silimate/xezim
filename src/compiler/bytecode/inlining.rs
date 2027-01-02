@@ -3893,11 +3893,10 @@ impl<'a> BytecodeCompiler<'a> {
     /// §11.3.5, §13.4: every call in `e` is evaluated exactly once, and from
     /// left to right, as the calls of a compiled statement run that fall back
     /// one by one. Beside the forms of `calls_evaluated_once`: the parts of a
-    /// concatenation, the operand of a cast and the base of an indexed
-    /// part-select. An argument of a call must not show an order, which the
-    /// standard leaves open and the interpreter takes differently there: no
-    /// callee in it has an effect, or there is one call beside operands that it
-    /// cannot change.
+    /// concatenation and the base of an indexed part-select. An argument of a
+    /// call must not show an order, which the standard leaves open and the
+    /// interpreter takes differently there: no callee in it has an effect, or
+    /// there is one call beside operands that it cannot change.
     pub(super) fn operand_calls_in_order(&self, e: &Expression, own: &[&str]) -> bool {
         match &e.kind {
             ExprKind::Call(c) => c.args.iter().all(|a| {

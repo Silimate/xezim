@@ -8,6 +8,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased
 
+- **Correctness** — In a clocked block, `x * k` with a constant k of more than
+  64 bits uses all of its bits (§11.4.3). `70'h20_0000_0000_0000_0001` counted
+  as 1, so its square was the number itself.
 - **Correctness** — Resolve consecutive assertion clocks and initialize
   property locals on their semantic leading clocks. Sample static locals
   in procedural assertions (§16.13.3, §16.13.7, §16.14.6.1).

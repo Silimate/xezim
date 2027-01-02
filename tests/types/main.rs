@@ -227,6 +227,7 @@ mod valparam_spec_cycle;
 mod value_param_specialization;
 mod vcd_param_as_wire;
 mod wide_arithmetic_past_128_bits;
+mod wide_constant_operands;
 mod wide_enum_values;
 mod wide_reductions;
 mod wide_signed_arith_and_power;

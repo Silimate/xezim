@@ -1022,6 +1022,14 @@ impl Simulator {
             && (due(&self.vpi_cb.nba) || due(&self.vpi_cb.rw))
     }
 
+    /// Is a cbNBASynch due in this time slot?
+    pub(super) fn vpi_nba_synch_due(&self) -> bool {
+        self.vpi_cb
+            .nba
+            .first()
+            .is_some_and(|&(t, _)| t <= self.time)
+    }
+
     /// §16.5.1, §4.4.2: the Observed region of a delta a VPI routine opened.
     /// cocotb's Clock writes the clock from cbReadWriteSynch; the concurrent
     /// assertions tick in that slot, with its Preponed samples

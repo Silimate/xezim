@@ -65,15 +65,30 @@ impl Simulator {
         &mut self,
         mut done: impl FnMut(&mut Self) -> bool,
     ) {
-        self.requeue_slot_batches();
         let saved_hint = self.name_resolve_hint.borrow().clone();
-        if !self.in_edge_block {
-            self.apply_nba();
-        }
         self.settle_combinatorial();
-        self.check_edges();
-        let _ = self.drain_edge_cascade(self.cascade_limit);
-        self.snapshot_edge_signals();
+        // §9.6.1, §9.7.4: a wait that is over already does not block, so the
+        // rest of this time slot is still the caller's.
+        if self.finished || done(self) {
+            *self.name_resolve_hint.borrow_mut() = saved_hint;
+            return;
+        }
+        // §4.5: the rest of this slot's Active region comes before its edges
+        // and updates, so with any of it left only the batches go back to the
+        // queue: `run_events_until` runs it and then does both. Time 0 commits
+        // its updates first, as it always did: its edge check scans every
+        // signal, so the edges are not lost.
+        if self.slot_unrun() {
+            self.requeue_slot_batches();
+        } else {
+            if !self.in_edge_block && self.time == 0 {
+                self.apply_nba();
+                self.settle_combinatorial();
+            }
+            self.check_edges();
+            let _ = self.drain_edge_cascade(self.cascade_limit);
+            self.snapshot_edge_signals();
+        }
         let mut stalled = 0u32;
         let mut idle_flushed = false;
         loop {
@@ -99,8 +114,9 @@ impl Simulator {
             .flatten()
             .min();
             let t = match next {
+                // §4.4.2.3: `#0` continuations belong to this time slot.
+                _ if !self.inactive_queue.is_empty() => self.time,
                 Some(t) => t,
-                None if !self.inactive_queue.is_empty() => self.time,
                 // Nothing scheduled: finish this time slot's own work (an
                 // NBA, a waiter it frees) once, then look again.
                 None if !idle_flushed => {
@@ -139,6 +155,38 @@ impl Simulator {
             }
         }
         *self.name_resolve_hint.borrow_mut() = saved_hint;
+    }
+
+    /// Whether the Active region of this time slot has processes or clocks
+    /// that have yet to run: in a batch or still in the queue. Time 0 keeps
+    /// its order, so only a batch counts there.
+    fn active_unrun(&self) -> bool {
+        self.slot_batches.iter().any(|(_, b)| !b.is_empty())
+            || (self.time > 0
+                && (self.event_queue.next_time() == Some(self.time)
+                    || self
+                        .clock_generators
+                        .iter()
+                        .any(|c| c.next_toggle_time == self.time)))
+    }
+
+    /// As `active_unrun`, `#0` continuations included. All of these come
+    /// before this slot's NBA region (§4.5), so a nested scheduler leaves the
+    /// region and the edges to `run_events_until`, which runs them first.
+    pub(in crate::compiler::simulator) fn slot_unrun(&self) -> bool {
+        self.active_unrun() || (self.time > 0 && !self.inactive_queue.is_empty())
+    }
+
+    /// Whether this time slot's NBA region has anything to do.
+    fn nba_region_pending(&self) -> bool {
+        !self.nba_fast.is_empty()
+            || !self.nba_queue.is_empty()
+            // §15.5.2: a bare `->>` (deferred trigger) must flush with the NBA
+            // region even when no NBA DATA is queued.
+            || !self.pending_nba_triggers.is_empty()
+            || !self.packed_nba.is_empty()
+            || !self.pending_nba_instance_triggers.is_empty()
+            || self.delayed_nba_due()
     }
 
     /// A scheduler is starting nested inside a process that an enclosing
@@ -204,7 +252,14 @@ impl Simulator {
         let saved_return = self.return_flag;
         // §4.4.2.3: `#0` continuations parked by earlier same-batch
         // processes must resume in THIS time slot, not drift to a later nt.
-        self.promote_inactive_to_active();
+        // Active work comes first (the loop promotes after it), and so do the
+        // edges the caller made.
+        if !self.active_unrun() && self.promote_inactive_to_active() && self.time > 0 {
+            if self.dirty_any {
+                self.settle_combinatorial();
+            }
+            self.check_edges();
+        }
         // §4.4.2.4: this is a nested event loop — it advances `self.time`
         // across whole time slots on its own. It used to run NONE of the
         // postponed region for them, so every slot consumed inside a `#delay`
@@ -372,26 +427,55 @@ impl Simulator {
             // §4.4.2.2, §4.9.1: the updates explicit zero delays hold, which
             // run last in the Active region, before `#0` continuations.
             self.drain_late_updates();
+            // §9.7.4: a `wait` these processes made true resumes before the
+            // `#0` continuations, as in `run_one_tick`.
+            if self.time > 0 {
+                self.drain_condition_waiters(true, false);
+            }
             if self.promote_inactive_to_active() && self.event_queue.next_time() == Some(self.time)
             {
                 if self.dirty_any {
                     self.settle_combinatorial();
                 }
+                // Before the `#0` continuations, as in `run_one_tick`.
+                self.check_edges();
                 continue;
             }
-            // §38.36.2 cbNBASynch: the Pre-NBA region.
-            if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_NBA_SYNCH) != 0 {
-                self.vpi_nba_synch();
+            let nba_synch =
+                self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_NBA_SYNCH) != 0 && self.vpi_nba_synch_due();
+            if self.time > 0 && (nba_synch || self.nba_region_pending()) {
+                // §4.5: the edges of the Active region, and the waits (§9.7.4)
+                // and `#0` continuations they free, come before the NBA
+                // region, a delayed net's (§10.3.3) too. Time 0 keeps its
+                // order, as in `run_one_tick`.
+                if self.dirty_any {
+                    self.settle_combinatorial();
+                }
+                self.check_edges();
+                if self.promote_true_ungated_waiters() {
+                    let prev = self.in_edge_cont;
+                    self.in_edge_cont = true;
+                    self.drain_condition_waiters(true, false);
+                    self.in_edge_cont = prev;
+                }
+                self.drain_pre_nba_regions();
+                if self.finished {
+                    break;
+                }
+                if self.event_queue.next_time() == Some(self.time) {
+                    continue;
+                }
             }
-            if !self.nba_fast.is_empty()
-            || !self.nba_queue.is_empty()
-            // §15.5.2: a bare `->>` (deferred trigger) must flush with the NBA
-            // region even when no NBA DATA is queued.
-            || !self.pending_nba_triggers.is_empty()
-                || !self.packed_nba.is_empty()
-            || !self.pending_nba_instance_triggers.is_empty()
-            || self.delayed_nba_due()
-            {
+            // §38.36.2 cbNBASynch: the Pre-NBA region, after all of these. The
+            // edge check below sees what the routine writes.
+            if nba_synch {
+                self.vpi_nba_synch();
+                if self.finished {
+                    break;
+                }
+                vpi_fired = true;
+            }
+            if self.nba_region_pending() {
                 self.apply_nba();
             }
             if self.dirty_any {

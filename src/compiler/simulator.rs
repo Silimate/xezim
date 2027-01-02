@@ -412,10 +412,11 @@ thread_local! {}
 // a27d: a constant part-select store to a local compiles at any width (§11.5.1).
 // a283: a function of the top module reads the module's integral parameters as constants (§6.20).
 // a284: a call with effects inlines in casts, concatenations, part-select bases and returns (§13.4).
+// a285: a block that runs out of registers uses those of its finished statements again.
 // a287: a select of a class property is placed by its packed dimensions (§7.4.1, §8.11).
 // a288: upstream's compiled-method changes, a283 and a287 together.
-// a28c: a284 and a288 together.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a28c;
+// a293: a284, a285 and a288 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a293;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -1035,9 +1036,10 @@ macro_rules! write_sig {
 // §11.5.1: a constant part-select store to a local compiles at any width (s4a).
 // §6.20: a function of the top module reads the module's integral parameters as constants (s50).
 // §13.4: a call with effects inlines in casts, concatenations, part-select bases and returns (s51).
+// A block that runs out of registers uses those of its finished statements again (s52).
 // s54: upstream's prepared blocks and s50 together.
-// s58: s51 and s54 together.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs58";
+// s5c: s51, s52 and s54 together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs5c";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.

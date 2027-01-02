@@ -246,6 +246,22 @@ pub(crate) struct FnFacts {
 /// counter and falls back before an ID would overflow this representation.
 pub type RegId = u16;
 
+/// From this many registers on, a block that ran out of them uses those of its
+/// finished statements again (`leaves_no_register`).
+pub(super) const REUSE_REGISTERS_FROM: u32 = 1 << 10;
+
+/// `XEZIM_REG_REUSE_FROM`: every block uses registers again from here on.
+/// Without it, only a block that ran out of them does (`compile_stmt`): the
+/// peephole passes, the two-state code and the arming of single array elements
+/// look for a value that stays in a register of its own.
+fn reuse_registers_always_from() -> Option<u32> {
+    static FROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let from = std::env::var("XEZIM_REG_REUSE_FROM").ok();
+        from.and_then(|v| v.parse().ok())
+    })
+}
+
 /// Unpacked two-dimensional bounds and the width of one element.
 type Array2dShape = ((i64, i64), (i64, i64), u32);
 
@@ -884,9 +900,21 @@ fn with_dotted<R>(scope: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
     })
 }
 
+#[derive(Clone)]
 pub struct BytecodeCompiler<'a> {
     insns: Vec<Insn>,
     next_reg: u32,
+    /// The registers in use before `next_reg` was last set back for reuse.
+    peak_reg: u32,
+    /// The number of registers from which finished statements give theirs
+    /// back; `None` until the block has run out of registers.
+    reuse_from: Option<u32>,
+    /// Set by the first allocation that finds no register left.
+    ran_out: bool,
+    /// Inside `compile_stmt`, so that the next call is not the block's own.
+    in_block: bool,
+    /// The fallback sites of a block's first try, printed when it stands.
+    held_trace: Vec<String>,
     register_overflow: bool,
     /// §11.5.1, §11.6.1: set when `infer_lhs_width` met a part-select
     /// target whose bounds it could not fold. The assignment's context width
@@ -1709,6 +1737,11 @@ impl<'a> BytecodeCompiler<'a> {
         Self {
             insns: Vec::with_capacity(64),
             next_reg: 0,
+            peak_reg: 0,
+            reuse_from: reuse_registers_always_from(),
+            ran_out: false,
+            in_block: false,
+            held_trace: Vec::new(),
             register_overflow: false,
             lhs_width_unresolved: std::cell::Cell::new(false),
             members_as_int: std::cell::Cell::new(false),
@@ -2349,6 +2382,7 @@ impl<'a> BytecodeCompiler<'a> {
     fn alloc_reg(&mut self) -> RegId {
         let Ok(r) = RegId::try_from(self.next_reg) else {
             self.register_overflow = true;
+            self.ran_out = true;
             return 0;
         };
         self.next_reg += 1;
@@ -2476,6 +2510,7 @@ impl<'a> BytecodeCompiler<'a> {
         // width-defining) and before `compact_nops` (which removes the `Nop`s
         // this pass leaves behind).
         let signal_widths = self.signal_widths;
+        self.next_reg = self.next_reg.max(self.peak_reg);
         let num_regs = (self.next_reg as usize).min(u16::MAX as usize + 1);
         Self::elide_redundant_resizes(&mut self.insns, signal_widths, self.signal_real, num_regs);
         Self::fold_fill_const_resize(&mut self.insns);

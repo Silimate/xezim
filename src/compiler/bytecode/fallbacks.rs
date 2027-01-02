@@ -121,7 +121,7 @@ impl<'a> BytecodeCompiler<'a> {
             let names: Vec<&str> = locals.iter().map(|l| l.name.as_ref()).collect();
             format!(" carries={}", names.join(","))
         };
-        eprintln!(
+        let line = format!(
             "[FALLBACK] {} reason={} bytes={}..{} scope={}{}",
             what,
             reason,
@@ -130,6 +130,12 @@ impl<'a> BytecodeCompiler<'a> {
             self.scope_hint.as_deref().unwrap_or("-"),
             carries
         );
+        // The first try at a block may be given up (`compile_stmt`).
+        if self.in_block {
+            self.held_trace.push(line);
+        } else {
+            eprintln!("{line}");
+        }
     }
 
     pub(super) fn emit_fallback(&mut self, stmt: &Statement) -> bool {

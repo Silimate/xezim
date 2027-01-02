@@ -73,6 +73,70 @@ fn work_library_of_design_units() {
     );
 }
 
+/// §13.2: `--work=<lib>` in a `-f` file applies to the VHDL files after it,
+/// as on the command line: the library in effect there reaches the files that
+/// the `-f` file names first, and its last one the files after it. They all
+/// went to `work`, so a `library mylib;` clause found nothing.
+#[test]
+fn work_library_of_files_in_an_args_file() {
+    let (_, text) = xezim(
+        &[
+            "--work=outer",
+            "-f",
+            "work_library.f",
+            "designs/clock_report.vhd",
+        ],
+        &[("XEZIM_VHDL_DUMP", "1")],
+    );
+    for unit in [
+        "designs/guarded_blocks.vhd [outer]: entity guarded_blocks",
+        "designs/condition_selects.vhd [mylib]: entity condition_selects",
+        "designs/clock_report.vhd [mylib]: entity clock_report",
+    ] {
+        assert!(text.contains(unit), "{unit}: {text}");
+    }
+    assert!(!text.contains("unrecognized option"), "{text}");
+}
+
+/// §13.2: a file named twice is analysed into the library in effect at each
+/// place. Both went to the first one's.
+#[test]
+fn a_file_named_twice_goes_to_two_libraries() {
+    for args in [
+        &[
+            "-f",
+            "named_twice.f",
+            "--work=mylib",
+            "designs/clock_report.vhd",
+        ][..],
+        &[
+            "designs/clock_report.vhd",
+            "--work=mylib",
+            "designs/clock_report.vhd",
+        ],
+    ] {
+        let (_, text) = xezim(args, &[("XEZIM_VHDL_DUMP", "1")]);
+        for library in ["work", "mylib"] {
+            let unit = format!("designs/clock_report.vhd [{library}]: entity clock_report");
+            assert!(text.contains(&unit), "{args:?}: {unit}: {text}");
+        }
+    }
+}
+
+/// §13.2: `--work=<lib>` in a `-f` file without VHDL files has nothing to
+/// name, so the run does not need `--ena-vhd`.
+#[test]
+fn work_library_in_an_args_file_without_vhdl() {
+    let out = Command::new(env!("CARGO_BIN_EXE_xezim"))
+        .current_dir(dir())
+        .args(["--no-cache", "-f", "work_library_sv.f"])
+        .output()
+        .expect("run xezim");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text.contains("no VHDL here"), "{out:?}");
+}
+
 /// IEEE 1076-2008 §15.4: explicit VHDL entity names are case-insensitive,
 /// unlike the lowered SystemVerilog name.
 #[test]

@@ -52,6 +52,11 @@ pub(crate) struct CompatArgs {
     /// among the design files (src/dpi_sources.rs), split on whitespace.
     pub dpi_cflags: Vec<String>,
     pub dpi_ldflags: Vec<String>,
+    /// The last `--work=<lib>`, on the command line or in an args file: the
+    /// design library of the VHDL files that follow (default `work`).
+    pub vhdl_work: Option<String>,
+    /// The VHDL files with the library each goes to.
+    pub vhdl_file_libs: Vec<(String, String)>,
     /// Last valid seed in argument order and whether it came from a plusarg.
     pub rng_seed: Option<(String, bool)>,
     // silimate: `-sv` was given, so `--verilog-2005-initializers` stays off
@@ -64,6 +69,27 @@ impl CompatArgs {
             && (seed.eq_ignore_ascii_case("random") || seed.parse::<u64>().is_ok())
         {
             self.rng_seed = Some((seed.to_owned(), true));
+        }
+    }
+
+    /// `--work=<lib>` (IEEE 1076-2008 §13.2). `Ok(false)`: another option.
+    pub fn vhdl_work_option(&mut self, arg: &str) -> Result<bool, String> {
+        let Some(library) = arg.strip_prefix("--work=") else {
+            return Ok(false);
+        };
+        if library.is_empty() {
+            return Err("--work= requires a VHDL library name".to_string());
+        }
+        self.vhdl_work = Some(library.to_ascii_lowercase());
+        Ok(true)
+    }
+
+    /// Keep the library in effect for the source file `path`.
+    pub fn note_vhdl_file(&mut self, path: &str) {
+        if xezim_core::vhdl::is_vhdl_path(path) {
+            let library = self.vhdl_work.as_deref().unwrap_or("work");
+            self.vhdl_file_libs
+                .push((path.to_string(), library.to_string()));
         }
     }
 }

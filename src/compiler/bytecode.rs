@@ -1369,6 +1369,10 @@ pub struct BytecodeCompiler<'a> {
     typedef_types: Option<&'a HashMap<String, crate::ast::types::DataType>>,
     /// Lexical class aliases are not all hoisted into the module table.
     local_typedef_types: HashMap<String, crate::ast::types::DataType>,
+    /// §8.25: whether the code serves only objects with the receiver's type
+    /// arguments. All classes without parameters of their own that extend one
+    /// declaring class share its code, whatever arguments they pass to it.
+    pub own_type_args: bool,
     /// Runtime-bound class type parameters must not capture module typedefs.
     unresolved_type_names: HashSet<String>,
     /// Register-backed local -> packed element width, for `local[i]`
@@ -1766,6 +1770,7 @@ impl<'a> BytecodeCompiler<'a> {
             typedef_elems: None,
             typedef_types: None,
             local_typedef_types: HashMap::default(),
+            own_type_args: false,
             unresolved_type_names: HashSet::default(),
             local_var_elem: std::collections::HashMap::new(),
             local_var_struct: HashMap::default(),

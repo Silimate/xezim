@@ -24,8 +24,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   a queue of queues whose type is a packed array (`this.q[i][j]`) read 0. A
   signal of a virtual interface is read in the same way (`vif.rows[1][k]`). A
   select whose ranges are not known when the method is compiled (a range with
-  a class parameter) is left to the interpreter, and so is an element of a
-  multidimensional unpacked array through `this` or a handle, which read x.
+  a class parameter, or a type parameter that derived classes set differently)
+  is left to the interpreter, and so is an element of a multidimensional
+  unpacked array through `this` or a handle, which read x.
 * A cbNBASynch callback runs after the edges of its time are seen and before
   the non-blocking updates, also when one of several processes of that time
   waits in a `foreach` over several dimensions or in a task that C calls. It ran

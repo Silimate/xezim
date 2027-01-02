@@ -4747,6 +4747,9 @@ impl Simulator {
                         );
                     }
                     compiler.set_local_typedef_types(local_typedef_types);
+                    // The cache key has the receiver's specialization; 0 stands
+                    // for every receiver without one of its own (§8.25).
+                    compiler.own_type_args = spec_id != 0;
                     compiler.set_unresolved_type_names(unresolved_type_names);
                     if handle != 0 && self.class_chain_has_value_params(cname) {
                         let owners = self.prop_owners(cname);

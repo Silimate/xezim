@@ -1521,8 +1521,10 @@ impl<'a> BytecodeCompiler<'a> {
         };
         let layers = layers.checked_sub(field.unpacked)?;
         // §8.25: in a method of the class that declares it, the type that a
-        // type parameter stands for is known.
-        if let Some(name) = &field.type_param
+        // type parameter stands for is known, unless the code also serves
+        // objects that were given another type (`own_type_args`).
+        if self.own_type_args
+            && let Some(name) = &field.type_param
             && name.rsplit_once("::").map(|(class, _)| class) == self.method_class.as_deref()
             && let (Some(dt), Some(types)) =
                 (self.local_typedef_types.get(name), self.typedef_types)

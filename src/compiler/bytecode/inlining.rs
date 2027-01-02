@@ -3585,12 +3585,13 @@ impl<'a> BytecodeCompiler<'a> {
     /// the parts of a concatenation, the operand of a cast and the base of an
     /// indexed part-select. An argument of a call must not show an order, which
     /// the standard leaves open and the interpreter takes differently there: no
-    /// callee in it has an effect, or one call stands beside literals.
+    /// callee in it has an effect, or there is one call beside operands that it
+    /// cannot change.
     pub(super) fn operand_calls_in_order(&self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Call(c) => c.args.iter().all(|a| {
                 self.operand_calls_in_order(a)
-                    && (!self.callee_has_effect(a) || Self::is_lone_call(a))
+                    && (!self.callee_has_effect(a) || self.is_lone_call(a))
             }),
             ExprKind::Paren(x) => self.operand_calls_in_order(x),
             ExprKind::Unary { operand, .. } => self.operand_calls_in_order(operand),
@@ -3623,37 +3624,86 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    /// One call, alone or beside literals only.
-    fn is_lone_call(e: &Expression) -> bool {
-        fn literal(e: &Expression) -> bool {
-            match &e.kind {
-                ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-                ExprKind::Paren(x) => literal(x),
-                ExprKind::Unary { operand, .. } => literal(operand),
-                ExprKind::SystemCall(c) if is_cast(&c.name) => c.args.last().is_some_and(literal),
-                _ => false,
-            }
-        }
+    /// One call with effects, alone or beside operands that no call changes
+    /// (`is_steady`).
+    fn is_lone_call(&self, e: &Expression) -> bool {
         match &e.kind {
-            ExprKind::Call(_) => true,
-            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => Self::is_lone_call(x),
+            // §13.5.2: it must not write a variable of the caller either.
+            ExprKind::Call(c) => self.input_callee(&c.func).is_some(),
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.is_lone_call(x),
             ExprKind::Binary { left, right, .. } => {
-                (Self::is_lone_call(left) && literal(right))
-                    || (literal(left) && Self::is_lone_call(right))
+                (self.is_lone_call(left) && self.is_steady(right))
+                    || (self.is_steady(left) && self.is_lone_call(right))
             }
             // The selected vector is read after its index.
             ExprKind::RangeSelect(sel) => {
-                matches!(sel.expr.kind, ExprKind::Ident(_)) && Self::is_lone_call(&sel.left)
+                matches!(sel.expr.kind, ExprKind::Ident(_)) && self.is_lone_call(&sel.left)
             }
             ExprKind::Concatenation(parts) => {
-                parts.iter().filter(|p| !literal(p)).count() == 1
-                    && parts.iter().any(Self::is_lone_call)
+                let mut calls = parts.iter().filter(|p| !self.is_steady(p));
+                calls.next().is_some_and(|p| self.is_lone_call(p)) && calls.next().is_none()
             }
             ExprKind::SystemCall(c) if is_cast(&c.name) => {
-                c.args.last().is_some_and(Self::is_lone_call)
+                c.args.last().is_some_and(|a| self.is_lone_call(a))
             }
             _ => false,
         }
+    }
+
+    /// Whether `e` reads only constants and variables of the routine that is
+    /// being inlined, which live in registers, so that no callee changes it.
+    fn is_steady(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
+            ExprKind::Ident(h) => {
+                h.root.is_none()
+                    && matches!(h.path.as_slice(), [v] if v.selects.is_empty()
+                        && self.local_var_regs.contains_key(&v.name.name))
+            }
+            ExprKind::Paren(x) => self.is_steady(x),
+            ExprKind::Unary { operand, .. } => !Self::expr_has_effect(e) && self.is_steady(operand),
+            ExprKind::Binary { left, right, .. } => self.is_steady(left) && self.is_steady(right),
+            ExprKind::Index { expr, index } => self.is_steady(expr) && self.is_steady(index),
+            ExprKind::RangeSelect(sel) => {
+                self.is_steady(&sel.expr) && self.is_steady(&sel.left) && self.is_steady(&sel.right)
+            }
+            ExprKind::Concatenation(parts) => parts.iter().all(|p| self.is_steady(p)),
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.last().is_some_and(|a| self.is_steady(a))
+            }
+            ExprKind::Call(c) => {
+                self.callee_is_pure(&c.func, false) && c.args.iter().all(|a| self.is_steady(a))
+            }
+            _ => false,
+        }
+    }
+
+    /// The function that `func` names, when all its arguments are inputs.
+    fn input_callee(&self, func: &Expression) -> Option<(String, &FunctionDeclaration)> {
+        let ExprKind::Ident(h) = &func.kind else {
+            return None;
+        };
+        if h.root.is_some() || h.path.iter().any(|s| !s.selects.is_empty()) {
+            return None;
+        }
+        let name = match h.path.as_slice() {
+            [f] => self.scoped_callee_name(f.name.name.clone())?,
+            [p, f] => self.package_callee_name(&p.name.name, &f.name.name)?,
+            _ => return None,
+        };
+        let fd = self.functions?.get(&name)?;
+        let inputs = fd.ports.iter().all(|p| p.direction == PortDirection::Input);
+        inputs.then_some((name, fd))
+    }
+
+    /// Whether the function that `func` names changes nothing; without
+    /// `state_reads`, also whether it reads nothing but its arguments.
+    fn callee_is_pure(&self, func: &Expression, state_reads: bool) -> bool {
+        self.input_callee(func).is_some_and(|(name, fd)| {
+            let reads = state_reads && self.callee_ext_reads_ok(&name);
+            self.deferred_functions.and_then(|d| d.get(&name)).is_none()
+                && self.fn_is_pure_in_ext(fd, &name, reads)
+        })
     }
 
     /// Whether evaluating `e` can change anything, with the body of each
@@ -3661,25 +3711,8 @@ impl<'a> BytecodeCompiler<'a> {
     fn callee_has_effect(&self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Call(c) => {
-                let name = match &c.func.kind {
-                    ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
-                        match h.path.as_slice() {
-                            [f] => self.scoped_callee_name(f.name.name.clone()),
-                            [p, f] if h.root.is_none() => {
-                                self.package_callee_name(&p.name.name, &f.name.name)
-                            }
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                let pure = name.is_some_and(|name| {
-                    self.functions.and_then(|f| f.get(&name)).is_some_and(|fd| {
-                        self.deferred_functions.and_then(|d| d.get(&name)).is_none()
-                            && self.fn_is_pure_in_ext(fd, &name, self.callee_ext_reads_ok(&name))
-                    })
-                });
-                !pure || c.args.iter().any(|a| self.callee_has_effect(a))
+                !self.callee_is_pure(&c.func, true)
+                    || c.args.iter().any(|a| self.callee_has_effect(a))
             }
             ExprKind::Paren(x) => self.callee_has_effect(x),
             ExprKind::Unary { op, operand } => {

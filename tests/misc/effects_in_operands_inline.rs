@@ -412,3 +412,30 @@ endmodule
         assert_eq!(left, 16, "{env:?}: interpreted calls:\n{sites}");
     }
 }
+
+/// §13.5.2, §11.3.5: a function that changes only its own `ref` formals was
+/// inlined in every place before, from left to right. It still is, with a
+/// second call or a read of the variable beside it.
+#[test]
+fn a_function_with_a_ref_formal_inlines_everywhere() {
+    let src = r#"
+module top;
+  logic k = 0; int r [0:3];
+  function automatic int inc(ref int s); s = s * 5 + 3; return s; endfunction
+  function automatic int twice(ref int s); return inc(s) - 8'(inc(s)); endfunction
+  function automatic int read(int a); int v; v = a; return v + 8'(inc(v)); endfunction
+  function automatic int part(int a); int v; v = a; return inc(v) + v[7:0]; endfunction
+  function automatic int nested(int a); int v; v = a; return twice(v) + v; endfunction
+  always @(posedge k) begin
+    r[0] = read(1); r[1] = part(1); r[2] = nested(1); r[3] = int'(read(2));
+    $display("CHECK %0d %0d %0d %0d", r[0], r[1], r[2], r[3]);
+  end
+  initial begin #1 k = 1; #1 $finish; end
+endmodule
+"#;
+    for env in MODES {
+        let (checks, sites) = run(src, env);
+        assert_eq!(checks, ["CHECK 9 16 8 15"], "{env:?}");
+        assert!(!sites.contains("Expr_Call_impure"), "{env:?}:\n{sites}");
+    }
+}

@@ -511,3 +511,4 @@ mod clocking_output_skew_scopes;
 mod vif_arrays_and_nonblocking;
 mod struct_member_read_deps;
 mod woken_with_waiting_foreach;
+mod wake_order;

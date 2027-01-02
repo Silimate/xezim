@@ -588,6 +588,7 @@ impl Simulator {
     /// written (see `event_waiters`).
     pub(super) fn examine_event_waiter(
         &mut self,
+        seq: u64,
         waiter: &mut EventWaiter,
         triggered_conts: &mut Vec<(usize, ProcCont)>,
         ranks: &mut Vec<u8>,
@@ -665,7 +666,7 @@ impl Simulator {
             }
         }
         if deferred_ix != usize::MAX {
-            self.hold_clocking_guard(waiter, deferred_ix);
+            self.hold_clocking_guard(seq, waiter, deferred_ix);
             if let Some(h) = saved_hint {
                 *self.name_resolve_hint.borrow_mut() = h;
             }
@@ -674,6 +675,16 @@ impl Simulator {
         if triggered && waiter.remaining_events > 1 {
             waiter.remaining_events -= 1;
             triggered = false;
+            // §9.4.2: `repeat (2) @(e);` is two waits, so the process takes
+            // its new place in its turn among those this event wakes.
+            if self.wake_fifo {
+                let turn = (RENEW_PID, ProcCont::renew_waiter(seq));
+                if waiter.is_clocking {
+                    self.deferred_clocking_conts.push(turn);
+                } else {
+                    self.push_woken(turn, rank, triggered_conts, ranks);
+                }
+            }
         }
         let keep = if triggered {
             sim_dbg_eprintln!(
@@ -690,15 +701,7 @@ impl Simulator {
                 self.deferred_clocking_conts.push((waiter.pid, cont));
             } else {
                 let cont = std::mem::replace(&mut waiter.continuation, ProcCont::empty());
-                if rank != 0 || !ranks.is_empty() {
-                    if ranks.capacity() == 0 {
-                        *ranks = std::mem::take(&mut self.wake_rank_buf);
-                        ranks.clear();
-                    }
-                    ranks.resize(triggered_conts.len(), 0);
-                    ranks.push(rank);
-                }
-                triggered_conts.push((waiter.pid, cont));
+                self.push_woken((waiter.pid, cont), rank, triggered_conts, ranks);
             }
             false
         } else {
@@ -743,6 +746,28 @@ impl Simulator {
             *self.name_resolve_hint.borrow_mut() = h;
         }
         keep
+    }
+
+    /// Add one process to a drain's list, with its wake rank.
+    #[inline]
+    fn push_woken(
+        &mut self,
+        woken: (usize, ProcCont),
+        rank: u8,
+        triggered_conts: &mut Vec<(usize, ProcCont)>,
+        ranks: &mut Vec<u8>,
+    ) {
+        // Most drains wake processes of rank 0 only and keep no list. The first
+        // other rank starts it, with 0 for the processes before it.
+        if rank != 0 || !ranks.is_empty() {
+            if ranks.capacity() == 0 {
+                *ranks = std::mem::take(&mut self.wake_rank_buf);
+                ranks.clear();
+            }
+            ranks.resize(triggered_conts.len(), 0);
+            ranks.push(rank);
+        }
+        triggered_conts.push(woken);
     }
 
     /// §9.4.2: an operand of `w`'s expression terms moved without an event.
@@ -796,7 +821,7 @@ impl Simulator {
         }
     }
 
-    /// Stable sort of one drain's wakeups (already LIFO) by `ranks`, their
+    /// Stable sort of one drain's wakeups (already in wake order) by `ranks`, their
     /// registration-order wake ranks. Out of line: most drains wake depth-0
     /// waiters only and never get here.
     #[cold]
@@ -807,7 +832,11 @@ impl Simulator {
         mut ranks: Vec<u8>,
     ) {
         if ranks.len() > 1 && ranks.iter().any(|&r| r != ranks[0]) {
-            ranks.reverse();
+            // `ranks` is in the order of registration. With `lifo` the caller
+            // has turned `conts` around, so turn `ranks` around as well.
+            if !self.wake_fifo {
+                ranks.reverse();
+            }
             let mut keyed: Vec<(u8, (usize, ProcCont))> =
                 ranks.iter().copied().zip(conts.drain(..)).collect();
             keyed.sort_by_key(|k| k.0);

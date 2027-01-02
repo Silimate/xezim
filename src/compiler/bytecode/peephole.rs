@@ -807,6 +807,15 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// The number in `k`, if 64 bits hold it. `to_u64` alone drops what is
+    /// above bit 63, and `70'h20_0000_0000_0000_0001` counted as 1 in the
+    /// rewrites of `x * 1`, `x * 2^k`, `x / 2^k` and `x % 2^k` (§11.4.3).
+    fn small_const(k: &Value) -> Option<u64> {
+        let high =
+            k.width > 64 && k.range_select(k.width as usize - 1, 64).is_nonzero() != Some(false);
+        k.to_u64().filter(|_| !high)
+    }
+
     /// Instructions whose register traffic this file's rewrites do not
     /// model: interpreter escapes, formatting, string ops, and the fused
     /// pair form that only exists after every rewrite has run.
@@ -1725,7 +1734,7 @@ impl<'a> BytecodeCompiler<'a> {
                         let src_2state = known_2state.contains(src);
                         if let Some(vw) = vw {
                             let k_zero = k.is_nonzero() == Some(false);
-                            let k_one = k.to_u64() == Some(1);
+                            let k_one = Self::small_const(k) == Some(1);
                             if src_2state
                                 && src_unsigned
                                 && k.width <= vw
@@ -2843,7 +2852,7 @@ impl<'a> BytecodeCompiler<'a> {
                         let addsub = matches!(insns[i], Insn::Add(..) | Insn::Sub(..));
                         let k_int = !k.is_real && !k.is_signed && !k.has_xz();
                         let k_zero = k_int && k.is_nonzero() == Some(false);
-                        let k_one = k_int && k.to_u64() == Some(1);
+                        let k_one = k_int && Self::small_const(k) == Some(1);
                         // §11.8.1 sign-preservation: folding `signed_x + 0` to
                         // `Move` retains the source's signedness, but the result
                         // of a signed+unsigned op is unsigned, so prove the
@@ -2902,7 +2911,7 @@ impl<'a> BytecodeCompiler<'a> {
                         let addsub = matches!(insns[i], Insn::Add(..) | Insn::Sub(..));
                         let k_int = !k.is_real && !k.is_signed && !k.has_xz();
                         let k_zero = k_int && k.is_nonzero() == Some(false);
-                        let k_one = k_int && k.to_u64() == Some(1);
+                        let k_one = k_int && Self::small_const(k) == Some(1);
                         // §11.8.1 sign-preservation: `signed_x - unsigned_0` has
                         // an unsigned result, so prove the variable operand (not
                         // just `k`) is unsigned before folding to `Move`.
@@ -2964,7 +2973,7 @@ impl<'a> BytecodeCompiler<'a> {
                         let addsub = matches!(insns[i], Insn::Add(..) | Insn::Sub(..));
                         let k_int = !k.is_real && !k.is_signed && !k.has_xz();
                         let k_zero = k_int && k.is_nonzero() == Some(false);
-                        let k_one = k_int && k.to_u64() == Some(1);
+                        let k_one = k_int && Self::small_const(k) == Some(1);
                         // §11.8.1 sign-preservation: `signed_x * unsigned_1` has
                         // an unsigned result, so prove the variable operand is
                         // unsigned before folding `x * 1` to `Move`.
@@ -3780,7 +3789,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // sign flag is irrelevant to the reduction's correctness. The
                 // magnitude's width/sign checks below are what keep it safe.
                 Insn::LoadConst(_, kv) if !kv.has_xz() && !kv.is_real => {
-                    let v = kv.to_u64();
+                    let v = Self::small_const(kv);
                     if v.map_or(true, |x| x < 1 || !x.is_power_of_two()) {
                         continue;
                     }

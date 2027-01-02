@@ -101,8 +101,10 @@ endmodule
 "#;
 
 /// Worked out by hand from the order of the calls. Verilator prints the same,
-/// but for the x digits, which it doesn't have. (For that comparison the `z`
-/// has to be a 1: it makes Verilator drive `d` as a tri-state net.)
+/// but for the x digits, which it doesn't have. For that comparison the `z`
+/// has to be a 1, because it makes Verilator drive `d` as a tri-state net, and
+/// the blocks have to wait for `posedge k or negedge k`, because Verilator runs
+/// `always @(k)` once at time 0.
 const EXPECTED: &[&str] = &[
     "CHECK fail if.vhd:5: 0 not in 1 to 9",
     "CHECK x=0 n5=1 b=ef q=0406d5a5 sg=106 z=215 m=6f d=0123456789abcd00 i=0 calls=114 fails=1 last=if.vhd",

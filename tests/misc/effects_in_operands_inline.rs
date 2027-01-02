@@ -252,3 +252,54 @@ endmodule
         assert_eq!(left, 5, "{env:?}: interpreted calls:\n{sites}");
     }
 }
+
+/// §11.3.5, §13.5.1, §13.5.2: no callee can change a formal or a local of the
+/// function that calls it, so one call beside them compiles inside an argument
+/// too. A variable of the module, or a local that the call writes through an
+/// output argument, still leaves the statement to the interpreter.
+#[test]
+fn a_call_beside_locals_in_an_argument_inlines() {
+    let src = r#"
+module top;
+  int n, i, x; logic k = 0;
+  function automatic int up(int z); n++; i = i + z; return z; endfunction
+  function automatic int set(output int z); n++; z = 50; return 6; endfunction
+  function automatic int f(int a); n++; return a + 1; endfunction
+  function automatic int sum(int a, int c);
+    int y; y = c + 1; return f(up(2) * a + y);
+  endfunction
+  function automatic int pair(int a, int c); return f({8'(a), 8'(up(c))}); endfunction
+  function automatic int part(int a, logic [31:0] w); return f(w[a * 4 +: 4] + up(1)); endfunction
+  function automatic int shared(int a); return f(up(a) + i); endfunction
+  function automatic int written(int c);
+    int y; y = c; return f(set(y) + y);
+  endfunction
+  task show(string s); $display("CHECK %s %0d calls=%0d i=%0d", s, x, n, i); n = 0; i = 1; endtask
+  always @(posedge k) begin
+    n = 0; i = 1;
+    x = sum(3, 4); show("local");
+    x = pair(3, 4); show("formal");
+    x = part(2, 32'h87654321); show("part of a formal");
+    x = shared(3); show("module variable");
+    x = written(4); show("output argument");
+  end
+  initial begin #1 k = 1; #2 $finish; end
+endmodule
+"#;
+    for env in MODES {
+        let (checks, sites) = run(src, env);
+        assert_eq!(
+            checks,
+            [
+                "CHECK local 12 calls=2 i=3",
+                "CHECK formal 773 calls=2 i=5",
+                "CHECK part of a formal 5 calls=2 i=2",
+                "CHECK module variable 8 calls=2 i=4",
+                "CHECK output argument 57 calls=2 i=1",
+            ],
+            "{env:?}"
+        );
+        let left = sites.matches("reason=Expr_Call_impure").count();
+        assert_eq!(left, 2, "{env:?}: interpreted calls:\n{sites}");
+    }
+}

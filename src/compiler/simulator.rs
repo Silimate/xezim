@@ -393,7 +393,8 @@ thread_local! {}
 // a275: a function lowered from VHDL compiles unless it works on an array sized at run time.
 // a27d: a constant part-select store to a local compiles at any width (§11.5.1).
 // a283: a function of the top module reads the module's integral parameters as constants (§6.20).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a283;
+// a287: a select of a class property is placed by its packed dimensions (§7.4.1, §8.11).
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a287;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the

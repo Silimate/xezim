@@ -4196,6 +4196,9 @@ impl Simulator {
                             })
                             .collect();
                         facts.instance_field_ranges.insert(class.clone(), ranges);
+                        facts
+                            .instance_field_dims
+                            .insert(class.clone(), self.class_prop_select_dims(class));
                         facts.instance_field_widths.insert(class.clone(), widths);
                         if let Some(cd) = self.module.classes.get(class.as_str()) {
                             let mut chain = vec![std::sync::Arc::clone(cd)];
@@ -4744,6 +4747,9 @@ impl Simulator {
                         );
                     }
                     compiler.set_local_typedef_types(local_typedef_types);
+                    // The cache key has the receiver's specialization; 0 stands
+                    // for every receiver without one of its own (§8.25).
+                    compiler.own_type_args = spec_id != 0;
                     compiler.set_unresolved_type_names(unresolved_type_names);
                     if handle != 0 && self.class_chain_has_value_params(cname) {
                         let owners = self.prop_owners(cname);
@@ -4917,6 +4923,15 @@ impl Simulator {
                                 } else if let Some((width, ..)) =
                                     self.class_prop_packed_shape(handle, p)
                                     && width > 1
+                                    // §7.4.1, §11.8.1: an element of a signed named
+                                    // type is signed, and `indexed_fields` keeps only
+                                    // a width. `class_field` selects it instead, with
+                                    // its sign.
+                                    && super::bytecode::signed_named_packed_elem_depth(
+                                        &cd.property_types[p],
+                                        &self.module.typedef_types,
+                                    )
+                                    .is_none()
                                 {
                                     compiler.indexed_fields.insert(p.clone(), width);
                                 }

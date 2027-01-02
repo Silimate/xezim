@@ -14,6 +14,23 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   as it does on the command line, and the one in effect on the command line
   reaches the files that a `-f` file names (IEEE 1076-2008 §13.2). It was
   ignored there and the files went to library `work`.
+* A select of a packed class property in a compiled method takes the bits that
+  its declared ranges give (§7.4.1, §7.4.5, §8.11): a row, a bit, a
+  part-select or a run of rows, whatever the ranges and the number of packed
+  dimensions, through `this`, by its plain name or through another handle,
+  also in a struct member and in an element of an unpacked array or a queue.
+  `this.v[r]` on `logic [3:0][31:0] v` gave bit `r` of the whole value, and
+  `this.v[r][k]` then selected from that one bit: bit 0 or x. An index outside
+  a 2-state property reads 0 in such a method (§11.5.1). As an operand the
+  select has the width and the sign of what it takes (§11.6.1, §11.8.1):
+  `(this.v[1] + this.v[2]) >> 1` kept a carry out of the row, and
+  `{this.v[1], this.v[2]}` was as wide as two whole properties. An element of
+  a queue of queues whose type is a packed array (`this.q[i][j]`) read 0. A
+  signal of a virtual interface is read in the same way (`vif.rows[1][k]`). A
+  select whose ranges are not known when the method is compiled (a range with
+  a class parameter, or a type parameter that derived classes set differently)
+  is left to the interpreter, and so is an element of a multidimensional
+  unpacked array through `this` or a handle, which read x.
 * A signed operand with a right shift, `/`, `%` or `**` in it is computed at
   the width of a wider signed operand beside it, also where the target is
   narrower (§11.6.1). `int r = (b >> 1) + l` with a `byte` b of -37 and a

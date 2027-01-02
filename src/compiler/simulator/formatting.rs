@@ -1463,6 +1463,142 @@ impl Simulator {
         }
     }
 
+    /// §7.4.1: the packed dimensions that place a select of each property of
+    /// `class_name` (`MethodAdmission::instance_field_dims`). Listed without
+    /// dimensions is what a select cannot be placed in from them alone: a
+    /// range that names a class parameter (§8.25) and a static property. A
+    /// property whose bits count from 0 is then left out, unless it has more
+    /// than one unpacked dimension: it needs none.
+    pub(super) fn class_prop_select_dims(
+        &self,
+        class_name: &str,
+    ) -> HashMap<String, super::bytecode::FieldDims> {
+        let mut out = HashMap::default();
+        // §8.13: inherited properties too, each from the class declaring it.
+        for (prop, (owner, cd)) in self.prop_owners(class_name).iter() {
+            let Some(sig) = cd.properties.get(prop) else {
+                continue;
+            };
+            // §6.12, §6.16: neither has packed dimensions.
+            if sig.is_real || cd.string_properties.contains(prop) {
+                continue;
+            }
+            // §7.4.5: all unpacked indices come before the packed ones. A
+            // fixed array of queues (`a[2][$]`) lists only the fixed ones.
+            let unpacked = if let Some((dims, ..)) = cd.array_of_coll_properties.get(prop) {
+                dims.len() + 1
+            } else if let Some((dims, _)) = cd.array_nd_properties.get(prop) {
+                dims.len()
+                // Other nests, such as a queue of queues (§7.10).
+            } else if let Some(shape) = cd.prop_coll_shapes.get(prop) {
+                shape.dims.len()
+            } else {
+                usize::from(
+                    cd.array_properties.contains_key(prop)
+                        || cd.queue_properties.contains_key(prop)
+                        || cd.assoc_properties.contains_key(prop),
+                )
+            };
+            // A typedef of an array or queue hides how many indices it takes.
+            if let Some(dt) = self.class_prop_decl_type(cd, prop)
+                && (unpacked != 0 || !self.type_is_unpacked_collection(dt))
+            {
+                // §8.25, §23.9: a parameter of the class or of a scope around
+                // it hides the design's constant of that name.
+                let parameters = self.class_parameter_scopes(owner).iter().any(|scope| {
+                    let class = self.module.classes.get(*scope);
+                    class.is_some_and(|c| !c.param_order.is_empty() || !c.param_defaults.is_empty())
+                });
+                let fixed = !parameters || self.class_prop_width_fixed(class_name, prop).is_some();
+                let place = fixed
+                    && !cd.static_properties.contains(prop)
+                    && !cd.array_of_coll_properties.contains_key(prop)
+                    && !cd.prop_coll_shapes.contains_key(prop);
+                self.type_select_dims(dt, prop.clone(), unpacked, place, &mut out);
+                // §6.20.3: the receiver's specialization says what type it is.
+                if let DataType::TypeReference {
+                    name, dimensions, ..
+                } = dt
+                    && dimensions.is_empty()
+                    && !name.has_scope()
+                    && cd.type_param_names.contains(&name.name.name)
+                {
+                    let field = super::bytecode::FieldDims {
+                        unpacked,
+                        packed: None,
+                        two_state: false,
+                        signed: false,
+                        signed_elem: None,
+                        type_param: Some(format!("{owner}::{}", name.name.name)),
+                    };
+                    out.insert(prop.clone(), field);
+                }
+            }
+        }
+        out
+    }
+
+    /// The entry of `class_prop_select_dims` for a value of the type `dt`
+    /// named `path`, and those of its members when it is a structure. `place`:
+    /// its dimensions are the same in every object.
+    fn type_select_dims(
+        &self,
+        dt: &DataType,
+        path: String,
+        unpacked: usize,
+        place: bool,
+        out: &mut HashMap<String, super::bytecode::FieldDims>,
+    ) {
+        let params = &self.module.parameters;
+        let width = |dt: &DataType| {
+            crate::elaborate::resolve_type_width(dt, Some(params), Some(&self.module.typedefs))
+        };
+        let types = &self.module.typedef_types;
+        let total = width(dt);
+        let bits = |dims: &Vec<(i64, i64)>| {
+            dims.iter()
+                .try_fold(1u64, |n, &(l, r)| n.checked_mul(l.abs_diff(r) + 1))
+        };
+        // §6.18: a range that did not resolve shows as another total width.
+        let packed = self
+            .packed_dims_in(dt, params, false, 1)
+            .filter(|dims| place && bits(dims) == Some(u64::from(total)));
+        // Known, or needed and not known; the rest stays out.
+        if packed.is_some() || unpacked > 1 || super::bytecode::select_needs_dims(dt, types) {
+            let field = super::bytecode::FieldDims {
+                unpacked,
+                packed,
+                two_state: crate::elaborate::is_type_two_state_resolved(dt, types),
+                signed: crate::elaborate::is_type_signed_resolved(dt, types),
+                signed_elem: super::bytecode::signed_named_packed_elem_depth(dt, types),
+                type_param: None,
+            };
+            out.insert(path.clone(), field);
+        }
+        let DataType::Struct(su) = self.resolve_dt_ref(dt) else {
+            return;
+        };
+        // An element of an unpacked array of structures is not a path.
+        if unpacked != 0 || !su.dimensions.is_empty() || width(&DataType::Struct(su.clone())) != total
+        {
+            return;
+        }
+        // §7.2: each member is a path of its own.
+        for m in &su.members {
+            // No packed select starts at an array or a queue.
+            if self.type_is_unpacked_collection(&m.data_type) {
+                continue;
+            }
+            // §7.2.1: the walk over a chain counts no indices inside the path,
+            // so the members of an array's elements are listed, not placed.
+            for d in &m.declarators {
+                let path = format!("{path}.{}", d.name.name);
+                let unpacked = d.dimensions.len();
+                self.type_select_dims(&m.data_type, path, unpacked, place && unpacked == 0, out);
+            }
+        }
+    }
+
     /// `class_prop_width_impl`'s answer when it cannot depend on the instance
     /// (the class tables are fixed at run time): `Some(answer)`, or `None`
     /// for a type-parameter-typed property or a packed range sized by a

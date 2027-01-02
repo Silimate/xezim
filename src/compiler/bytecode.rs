@@ -100,6 +100,24 @@ const MAX_INLINE_DEPTH: usize = 8;
 /// treats UNTYPED receivers with the conservative name-global writeback rule.
 const UNTYPED: &str = "\u{0}";
 
+/// The dimensions of a class property or of a member of its struct property.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FieldDims {
+    /// The number of indices that select an element of an unpacked array or
+    /// a queue.
+    pub unpacked: usize,
+    /// The packed dimensions, outermost first. None when they are not fixed
+    /// for the class (§8.25) or do not place a select alone.
+    pub packed: Option<Vec<(i64, i64)>>,
+    pub two_state: bool,
+    pub signed: bool,
+    /// The number of packed indices that select an element of a signed named
+    /// type (`signed_named_packed_elem_depth`).
+    pub signed_elem: Option<usize>,
+    /// The type parameter that is the property's type, as `class::name`.
+    pub type_param: Option<String>,
+}
+
 /// Immutable admission facts shared by all method compiles in one design.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MethodAdmission {
@@ -132,6 +150,9 @@ pub(crate) struct MethodAdmission {
     /// range whose width is fixed per specialization. A field missing here
     /// has a range the compiler does not place.
     pub instance_field_ranges: HashMap<String, HashMap<String, Option<(i64, i64)>>>,
+    /// §7.4.1: how a select of each integral instance field is placed, per
+    /// declared class. A member of a struct field is under its path (`s.m`).
+    pub instance_field_dims: HashMap<String, HashMap<String, FieldDims>>,
     /// Declared width of each UNPACKED-STRUCT instance-property member cell
     /// (`p.<member>`) per declared class, for the struct-member fast path
     /// (`p.a` read/write loads a `ClassMemberRef::struct_cell`). Only
@@ -1350,6 +1371,10 @@ pub struct BytecodeCompiler<'a> {
     typedef_types: Option<&'a HashMap<String, crate::ast::types::DataType>>,
     /// Lexical class aliases are not all hoisted into the module table.
     local_typedef_types: HashMap<String, crate::ast::types::DataType>,
+    /// §8.25: whether the code serves only objects with the receiver's type
+    /// arguments. All classes without parameters of their own that extend one
+    /// declaring class share its code, whatever arguments they pass to it.
+    pub own_type_args: bool,
     /// Runtime-bound class type parameters must not capture module typedefs.
     unresolved_type_names: HashSet<String>,
     /// Register-backed local -> packed element width, for `local[i]`
@@ -1748,6 +1773,7 @@ impl<'a> BytecodeCompiler<'a> {
             typedef_elems: None,
             typedef_types: None,
             local_typedef_types: HashMap::default(),
+            own_type_args: false,
             unresolved_type_names: HashSet::default(),
             local_var_elem: std::collections::HashMap::new(),
             local_var_struct: HashMap::default(),
@@ -2556,6 +2582,50 @@ pub(crate) fn declared_type_of<'a>(
         .iter()
         .find(|m| m.declarators.iter().any(|d| d.name.name == member))
         .map(|m| &m.data_type)
+}
+
+/// §7.4.1, §11.5.1: whether a select of a value of the type `dt` is not one of
+/// bits that count from 0: more than one packed dimension, or a single range
+/// other than `[n:0]`. A type whose name is not in `types` counts as one bit.
+pub(crate) fn select_needs_dims(
+    dt: &crate::ast::types::DataType,
+    types: &HashMap<String, crate::ast::types::DataType>,
+) -> bool {
+    use crate::ast::types::{DataType as D, PackedDimension};
+    let bound = |e| crate::compiler::elaborate::const_eval_i64_with_params(e, None);
+    let (mut cur, mut dims) = (dt, Vec::new());
+    // §6.18: a typedef's own dimensions come after those of its user. The bound
+    // ends the walk over typedefs that name each other; the answer is then yes,
+    // which costs speed and no value.
+    for _ in 0..64 {
+        match cur {
+            D::TypeReference {
+                name, dimensions, ..
+            } => {
+                dims.extend(dimensions);
+                // A name that is not on file adds no dimensions of its own.
+                match crate::compiler::elaborate::lookup_scoped_type(name, types) {
+                    Some(next) => cur = next,
+                    None => return !dims.is_empty(),
+                }
+            }
+            D::IntegerVector { dimensions, .. } | D::Implicit { dimensions, .. } => {
+                dims.extend(dimensions);
+                // One range that ends at 0 numbers the bits as the value does.
+                return match dims.as_slice() {
+                    [] => false,
+                    [PackedDimension::Range { left, right, .. }] => {
+                        bound(right) != Some(0) || bound(left).is_some_and(|l| l < 0)
+                    }
+                    _ => true,
+                };
+            }
+            D::Enum(e) => return !dims.is_empty() || !e.dimensions.is_empty(),
+            D::Struct(su) => return !dims.is_empty() || !su.dimensions.is_empty(),
+            _ => return !dims.is_empty(),
+        }
+    }
+    true
 }
 
 /// §7.4.1: the number of selects at which a packed array declared as

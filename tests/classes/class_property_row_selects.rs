@@ -12,6 +12,8 @@
 //! width and sign decide the result of the operator around them (§11.6.1,
 //! §11.8.1), signals of a virtual interface (§25.9), classes with parameters
 //! (§8.25), static properties, and elements of nested arrays and queues.
+//! `class_property_row_type_args.sv` has methods that several derived classes
+//! share, each with its own type for the base class's type parameter (§8.25).
 
 use std::process::Command;
 
@@ -33,6 +35,7 @@ fn passes(env: &[(&str, &str)]) {
     for (name, checks) in [
         ("class_property_row_selects", 17408),
         ("class_property_row_operands", 1376),
+        ("class_property_row_type_args", 15120),
     ] {
         let (stdout, _) = run(name, env);
         assert!(

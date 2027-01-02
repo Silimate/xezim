@@ -582,6 +582,11 @@ enum MemberSizes {
     Target,
     /// A member has its own width and sign as the target and as an operand.
     All,
+    /// Inside a select of an `All` statement that has an index with an operand
+    /// of unknown width (see `enter_select`): as `Target`.
+    Index,
+    /// As `Index`, where no operand of an index has a known width.
+    UnsizedIndex,
     /// A member counts as an `int` as the target.
     Int,
 }

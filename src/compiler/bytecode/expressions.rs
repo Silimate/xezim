@@ -189,7 +189,11 @@ impl<'a> BytecodeCompiler<'a> {
         let call_start =
             matches!(expr.kind, ExprKind::Call(_)).then(|| (self.insns.len(), self.next_reg));
         let start = self.insns.len();
-        let Some(result) = self.compile_expr_inner(expr, ctx_width, unsigned_context) else {
+        // §11.5.1: the indexes of a select are sized apart from what is around it.
+        let sizes = self.enter_select(expr);
+        let compiled = self.compile_expr_inner(expr, ctx_width, unsigned_context);
+        self.member_sizes.set(sizes);
+        let Some(result) = compiled else {
             if let Some((start, first_reg)) = call_start {
                 self.truncate_insns(start);
                 self.next_reg = first_reg;

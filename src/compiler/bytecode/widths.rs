@@ -411,9 +411,11 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// Whether `e` has no operator, also inside casts, braces and arguments.
-    /// An index doesn't count: it is computed on its own. A kind of expression
-    /// that isn't listed here counts as an operator, and so does an assignment
-    /// used as a value (`a = (b = c)`, §11.4.1).
+    /// An index doesn't count: it doesn't take the width of the target
+    /// (§11.5.1), and without an operator around it members count as
+    /// `MemberSizes::Target` in it. A kind of expression that isn't listed here
+    /// counts as an operator, and so does an assignment used as a value
+    /// (`a = (b = c)`, §11.4.1).
     fn has_no_operator(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Number(_)
@@ -441,9 +443,10 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// Whether the width and sign of every operand in `e` are known, so that the
     /// operators around them compute the same at any context width (§11.6.1,
-    /// §11.8.1). An index doesn't count: it is computed on its own. An
-    /// assignment used as a value (§11.4.1) and a kind of expression that isn't
-    /// listed here count as unknown.
+    /// §11.8.1). An index doesn't count: its operands don't change the width of
+    /// the select. They can be unknown, so `enter_select` looks at them when the
+    /// select is compiled. An assignment used as a value (§11.4.1) and a kind of
+    /// expression that isn't listed here count as unknown.
     fn operands_known(&mut self, e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Number(_)
@@ -492,6 +495,63 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { expr: base, .. } => self.select_known(e, base),
             ExprKind::RangeSelect(r) => self.select_known(e, &r.expr),
             _ => false,
+        }
+    }
+
+    /// §11.5.1, §11.6.1: sets how the indexes of `e`, an operand or a target
+    /// that is about to be compiled, size their members, and returns the setting
+    /// to restore after it. In an `All` statement only the operands outside an
+    /// index are known. An index may have others (`mem[(c.i + s.k) >> 1]` with a
+    /// class property `c.i`), and the width of the member alone would cut their
+    /// sum. So there a member is unknown too, as in other statements. A select
+    /// inside such an index is looked at anew.
+    pub(super) fn enter_select(&mut self, e: &Expression) -> MemberSizes {
+        let outer = self.member_sizes.get();
+        if matches!(
+            outer,
+            MemberSizes::All | MemberSizes::Index | MemberSizes::UnsizedIndex
+        ) {
+            let indexes = Self::indexes_of(e);
+            // Nothing to size: a plain operand of an index stays as it is there.
+            if indexes.is_empty() {
+                return outer;
+            }
+            // `operands_known` finds the members only with their own widths.
+            self.member_sizes.set(MemberSizes::All);
+            if !indexes.iter().all(|x| self.operands_known(x)) {
+                self.member_sizes.set(MemberSizes::UnsizedIndex);
+                // An operand with a known width sizes its index.
+                if indexes.iter().any(|x| self.expr_max_width(x) > 0) {
+                    self.member_sizes.set(MemberSizes::Index);
+                }
+            }
+        }
+        outer
+    }
+
+    /// The indexes and the bases of part-selects in the chain `e`. The other
+    /// bound of a part-select is a constant (§11.5.1).
+    fn indexes_of(mut e: &Expression) -> Vec<&Expression> {
+        let mut indexes = Vec::new();
+        loop {
+            e = match &e.kind {
+                ExprKind::Paren(x) => x,
+                ExprKind::MemberAccess(m) => &m.expr,
+                ExprKind::Index { expr, index } => {
+                    indexes.push(&**index);
+                    expr
+                }
+                ExprKind::RangeSelect(r) => {
+                    indexes.push(&r.left);
+                    &r.expr
+                }
+                // §23.6: `a[i].b` can be one name with its indexes in the path.
+                ExprKind::Ident(h) => {
+                    indexes.extend(h.path.iter().flat_map(|s| &s.selects));
+                    return indexes;
+                }
+                _ => return indexes,
+            }
         }
     }
 
@@ -1495,6 +1555,17 @@ impl<'a> BytecodeCompiler<'a> {
         self.local_var_reg_of(hier).map(|(_, w)| w)
     }
 
+    /// §11.4.12: the width of `parts` side by side. An unknown part adds 0 to
+    /// it. Where no other operand of an index has a known width, the rest would
+    /// cut that part (`mem[{c.f(), 1'b0} >> 1]`), so the whole is unknown too.
+    fn parts_width(&self, parts: &[Expression]) -> u32 {
+        let widths = || parts.iter().map(|p| self.expr_max_width(p));
+        if self.member_sizes.get() == MemberSizes::UnsizedIndex && widths().any(|w| w == 0) {
+            return 0;
+        }
+        widths().sum()
+    }
+
     pub(super) fn expr_max_width(&self, expr: &Expression) -> u32 {
         if let Some((width, _)) = self.fixed_element(expr) {
             return width;
@@ -1669,7 +1740,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.expr_max_width(then_expr)
                     .max(self.expr_max_width(else_expr))
             }
-            ExprKind::Concatenation(parts) => parts.iter().map(|p| self.expr_max_width(p)).sum(),
+            ExprKind::Concatenation(parts) => self.parts_width(parts),
             ExprKind::RangeSelect(bx_range_select3) => {let (base, left, right, kind) = (&bx_range_select3.expr, &bx_range_select3.left, &bx_range_select3.right, &bx_range_select3.kind);
                 // §7.4.3: a select of whole elements is that many elements wide.
                 // A register-backed local's own shape comes first: the
@@ -1813,8 +1884,7 @@ impl<'a> BytecodeCompiler<'a> {
             },
             ExprKind::Replication(bx_replication) => {let (count, exprs) = (&bx_replication.count, &bx_replication.exprs);
                 let n = self.eval_const_self(count).unwrap_or(0);
-                let inner: u32 = exprs.iter().map(|e| self.expr_max_width(e)).sum();
-                n * inner
+                n * self.parts_width(exprs)
             }
             // `base.member` in MemberAccess spelling — the same packed-struct
             // member width as the dotted-Ident form above.

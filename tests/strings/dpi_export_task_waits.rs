@@ -612,3 +612,90 @@ ENTRY from_c() {
         expect_all(&text, form, stack, &["R|wf t=0 g=0 sink=1", "R|wfend g=1"]);
     }
 }
+
+/// §9.6.1, §9.7.4, §4.5: a `wait fork` without children and a `wait` whose net
+/// follows in the same time step do not block, so the exported task returns
+/// before the non-blocking updates of that time, and so do the processes that
+/// the same edge woke, whether they began to wait before or after its caller.
+#[test]
+fn exported_task_wait_that_is_over_at_once_keeps_the_time_slot() {
+    let sv = r#"
+module top;
+  bit clk, x;
+  wire nx;
+  int q;
+  assign nx = x;
+  IMPORT go();
+  export "DPI-C" task work;
+  task work();
+    WAIT
+  endtask
+  always @(posedge clk) q <= q + 1;
+  initial begin @(posedge clk); $display("first %0d at %0t", q, $time); end
+  initial begin @(posedge clk); go(); $display("caller %0d at %0t", q, $time); end
+  initial begin @(posedge clk); $display("last %0d at %0t", q, $time); end
+  initial begin #5 clk = 1; #20 $finish; end
+endmodule
+"#;
+    let c = "extern int work(void);\nENTRY go(void) { work(); DONE }\n";
+    for (tag, wait) in [
+        ("over_fork", "wait fork;"),
+        ("over_net", "x = 1; wait (nx);"),
+    ] {
+        let sv = sv.replace("WAIT", wait);
+        for (form, stack) in forms_and_stacks(&[Import::Task, Import::Function]) {
+            let text = run_as(tag, form, stack, &sv, c);
+            expect_all(
+                &text,
+                form,
+                stack,
+                &["first 0 at 5", "caller 0 at 5", "last 0 at 5"],
+            );
+        }
+    }
+}
+
+/// §4.4.2.3, §35.8: what a `#0` continuation does belongs to the time slot in
+/// which the exported task began to wait, so the task returns in it, whether
+/// or not that slot has other work and a later event is scheduled.
+#[test]
+fn exported_task_wait_sees_a_zero_delay_of_its_time_slot() {
+    let c = "extern int work(void);\nENTRY go(void) { work(); DONE }\n";
+    for (wait, process) in [
+        ("wait (x);", "#5; #0 x = 1;"),
+        ("wait (nx);", "#5; #0; #0 x = 1;"),
+        ("@(posedge x);", "#5; #0 x = 1;"),
+        ("@(ev);", "#5; #0 x = 1; -> ev;"),
+        ("fork begin #0; x = 1; end join_none wait fork;", ""),
+    ] {
+        for other in ["", "initial begin #5; d <= 1; end"] {
+            for clock in ["", "always #10 clk = !clk;"] {
+                let sv = r#"
+module top;
+  bit clk, x, d;
+  event ev;
+  wire nx = x;
+  IMPORT go();
+  export "DPI-C" task work;
+  task work();
+    WAIT
+  endtask
+  initial begin PROCESS end
+  initial begin #5; go(); $display("returned at %0t x=%b", $time, x); end
+  OTHER
+  CLOCK
+  initial #43 $finish;
+endmodule
+"#
+                .replace("WAIT", wait)
+                .replace("PROCESS", process)
+                .replace("OTHER", other)
+                .replace("CLOCK", clock);
+                for (form, stack) in forms_and_stacks(&[Import::Task, Import::Function]) {
+                    let text = run_as("zero_delay_slot", form, stack, &sv, c);
+                    expect_all(&text, form, stack, &["returned at 5 x=1"]);
+                }
+            }
+        }
+    }
+}

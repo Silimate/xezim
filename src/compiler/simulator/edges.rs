@@ -588,6 +588,7 @@ impl Simulator {
     /// written (see `event_waiters`).
     pub(super) fn examine_event_waiter(
         &mut self,
+        seq: u64,
         waiter: &mut EventWaiter,
         triggered_conts: &mut Vec<(usize, ProcCont)>,
         ranks: &mut Vec<u8>,
@@ -665,7 +666,7 @@ impl Simulator {
             }
         }
         if deferred_ix != usize::MAX {
-            self.hold_clocking_guard(waiter, deferred_ix);
+            self.hold_clocking_guard(seq, waiter, deferred_ix);
             if let Some(h) = saved_hint {
                 *self.name_resolve_hint.borrow_mut() = h;
             }
@@ -674,6 +675,16 @@ impl Simulator {
         if triggered && waiter.remaining_events > 1 {
             waiter.remaining_events -= 1;
             triggered = false;
+            // §9.4.2: `repeat (2) @(e);` is two waits, so the process takes
+            // its new place in its turn among those this event wakes.
+            if self.wake_fifo {
+                let turn = (RENEW_PID, ProcCont::renew_waiter(seq));
+                if waiter.is_clocking {
+                    self.deferred_clocking_conts.push(turn);
+                } else {
+                    self.push_woken(turn, rank, triggered_conts, ranks);
+                }
+            }
         }
         let keep = if triggered {
             sim_dbg_eprintln!(
@@ -690,15 +701,7 @@ impl Simulator {
                 self.deferred_clocking_conts.push((waiter.pid, cont));
             } else {
                 let cont = std::mem::replace(&mut waiter.continuation, ProcCont::empty());
-                if rank != 0 || !ranks.is_empty() {
-                    if ranks.capacity() == 0 {
-                        *ranks = std::mem::take(&mut self.wake_rank_buf);
-                        ranks.clear();
-                    }
-                    ranks.resize(triggered_conts.len(), 0);
-                    ranks.push(rank);
-                }
-                triggered_conts.push((waiter.pid, cont));
+                self.push_woken((waiter.pid, cont), rank, triggered_conts, ranks);
             }
             false
         } else {
@@ -743,6 +746,28 @@ impl Simulator {
             *self.name_resolve_hint.borrow_mut() = h;
         }
         keep
+    }
+
+    /// Add one process to a drain's list, with its wake rank.
+    #[inline]
+    fn push_woken(
+        &mut self,
+        woken: (usize, ProcCont),
+        rank: u8,
+        triggered_conts: &mut Vec<(usize, ProcCont)>,
+        ranks: &mut Vec<u8>,
+    ) {
+        // Most drains wake processes of rank 0 only and keep no list. The first
+        // other rank starts it, with 0 for the processes before it.
+        if rank != 0 || !ranks.is_empty() {
+            if ranks.capacity() == 0 {
+                *ranks = std::mem::take(&mut self.wake_rank_buf);
+                ranks.clear();
+            }
+            ranks.resize(triggered_conts.len(), 0);
+            ranks.push(rank);
+        }
+        triggered_conts.push(woken);
     }
 
     /// §9.4.2: an operand of `w`'s expression terms moved without an event.
@@ -796,7 +821,7 @@ impl Simulator {
         }
     }
 
-    /// Stable sort of one drain's wakeups (already LIFO) by `ranks`, their
+    /// Stable sort of one drain's wakeups (already in wake order) by `ranks`, their
     /// registration-order wake ranks. Out of line: most drains wake depth-0
     /// waiters only and never get here.
     #[cold]
@@ -807,7 +832,11 @@ impl Simulator {
         mut ranks: Vec<u8>,
     ) {
         if ranks.len() > 1 && ranks.iter().any(|&r| r != ranks[0]) {
-            ranks.reverse();
+            // `ranks` is in the order of registration. With `lifo` the caller
+            // has turned `conts` around, so turn `ranks` around as well.
+            if !self.wake_fifo {
+                ranks.reverse();
+            }
             let mut keyed: Vec<(u8, (usize, ProcCont))> =
                 ranks.iter().copied().zip(conts.drain(..)).collect();
             keyed.sort_by_key(|k| k.0);
@@ -3068,28 +3097,12 @@ impl Simulator {
             let mut settle_guard = 0u32;
             let mut settle_state = 0;
             loop {
-                let mut conts = self.drain_triggered_event_waiters();
+                let conts = self.drain_triggered_event_waiters();
                 if conts.is_empty() {
                     self.recycle_conts(conts);
                     break;
                 }
-                for (pid, stmts) in conts.drain(..) {
-                    if self.finished {
-                        break;
-                    }
-                    self.run_scheduled_process(pid, &stmts);
-                    if !self.is_pid_suspended(pid) {
-                        self.child_finished(pid);
-                    }
-                    // A continuation that ended on a break/return leaves its
-                    // control flags set; everything downstream of this edge
-                    // pass (edge blocks' fallback exec, SVA actions) runs
-                    // through exec_statement, which no-ops while they're up.
-                    self.break_flag = false;
-                    self.continue_flag = false;
-                    self.return_flag = false;
-                }
-                self.recycle_conts(conts);
+                self.run_woken(conts);
                 settle_guard += 1;
                 if self.finished
                     || (settle_guard > 10_000
@@ -4653,6 +4666,46 @@ impl Simulator {
         self.edge_sequential_work = sequential_blocks;
     }
 
+    /// Resume the processes one drain woke, in order. Until its turn each
+    /// stays where a scheduler nested in an earlier one finds it
+    /// (`requeue_slot_batches`): a `#delay` in a `foreach` over several
+    /// dimensions advances time on its own, and the others resume in this time
+    /// slot all the same (§4.4.2.2). Returns false when the run finished
+    /// before all of them had their turn.
+    pub(super) fn run_woken(&mut self, conts: Vec<(usize, ProcCont)>) -> bool {
+        if conts.is_empty() {
+            self.recycle_conts(conts);
+            return true;
+        }
+        self.slot_batches.push((self.time, conts.into()));
+        let depth = self.slot_batches.len();
+        while !self.finished {
+            let Some((pid, stmts)) = self
+                .slot_batches
+                .get_mut(depth - 1)
+                .and_then(|(_, b)| b.pop_front())
+            else {
+                break;
+            };
+            self.run_scheduled_process(pid, &stmts);
+            if !self.is_pid_suspended(pid) {
+                self.child_finished(pid);
+            }
+            // A continuation that ended on a break/return leaves its
+            // control flags set; everything downstream of this edge
+            // pass (edge blocks' fallback exec, SVA actions) runs
+            // through exec_statement, which no-ops while they're up.
+            self.break_flag = false;
+            self.continue_flag = false;
+            self.return_flag = false;
+        }
+        self.slot_batches.truncate(depth);
+        let rest = self.slot_batches.pop().map(|(_, b)| b).unwrap_or_default();
+        let all = rest.is_empty();
+        self.recycle_conts(rest.into());
+        all
+    }
+
     /// The end of an edge pass: run the event-waiter continuations it woke,
     /// then any waiter those (or the pass's blocks) woke in turn.
     fn run_edge_pass_conts(
@@ -4684,26 +4737,20 @@ impl Simulator {
         // post-#0 write executed — losing exactly the event this exists for.
         let __prev_edge_cont = self.in_edge_cont;
         self.in_edge_cont = true;
-        let mut triggered_conts = triggered_conts;
-        for (pid, stmts) in triggered_conts.drain(..) {
-            if self.finished {
-                break;
-            }
-            if active_region {
-                // Inline execution — see tests/nba_leak_waiter_active_region.rs
-                self.run_scheduled_process(pid, &stmts);
-                if !self.is_pid_suspended(pid) {
-                    self.child_finished(pid);
+        if active_region {
+            // Inline execution — see tests/nba_leak_waiter_active_region.rs
+            self.run_woken(triggered_conts);
+        } else {
+            let mut triggered_conts = triggered_conts;
+            for (pid, stmts) in triggered_conts.drain(..) {
+                if self.finished {
+                    break;
                 }
-                self.break_flag = false;
-                self.continue_flag = false;
-                self.return_flag = false;
-            } else {
                 // Legacy: schedule for next event_loop iter
                 self.event_queue.schedule(self.time, pid, stmts);
             }
+            self.recycle_conts(triggered_conts);
         }
-        self.recycle_conts(triggered_conts);
         if waiters_first || active_region {
             // Waiters whose trigger was produced DURING this pass — by the
             // blocks just executed (`-> ev` inside an always_ff) or, in
@@ -4718,24 +4765,12 @@ impl Simulator {
             let mut settle_guard = 0u32;
             let mut settle_state = 0;
             loop {
-                let mut conts = self.drain_triggered_event_waiters();
+                let conts = self.drain_triggered_event_waiters();
                 if conts.is_empty() {
                     self.recycle_conts(conts);
                     break;
                 }
-                for (pid, stmts) in conts.drain(..) {
-                    if self.finished {
-                        break;
-                    }
-                    self.run_scheduled_process(pid, &stmts);
-                    if !self.is_pid_suspended(pid) {
-                        self.child_finished(pid);
-                    }
-                    self.break_flag = false;
-                    self.continue_flag = false;
-                    self.return_flag = false;
-                }
-                self.recycle_conts(conts);
+                self.run_woken(conts);
                 settle_guard += 1;
                 if self.finished
                     || (settle_guard > 10_000

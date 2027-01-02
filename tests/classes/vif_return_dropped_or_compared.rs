@@ -18,6 +18,7 @@ const EXPECTED: &[&str] = &[
     "T|property 2",
     "T|static 2",
     "T|scoped 2",
+    "T|no parentheses 2 2",
     "T|null 1",
     "T|output 2",
 ];

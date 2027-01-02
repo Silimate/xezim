@@ -311,3 +311,97 @@ endmodule
         assert_eq!(left, 2, "{env:?}: interpreted calls:\n{sites}");
     }
 }
+
+/// §11.3.5, §13.4: the log of the calls in each form of operand, for a call
+/// from a compiled block and for one from an `initial` block, which is
+/// interpreted. The standard leaves the order open, so what counts is that the
+/// block, which stores to an array element, doesn't change it, nor the value
+/// of an element that a call writes. A function with one call, or with calls
+/// that run in one order everywhere, is inlined.
+#[test]
+fn a_function_logs_the_same_order_from_every_caller() {
+    let src = r#"
+module top;
+  int n, i; int log; logic k = 0; logic [15:0] r [0:18]; logic [7:0] m [0:3];
+  function automatic int t(int z); n++; log = log * 10 + z; return z; endfunction
+  function automatic int up(int z); n++; log = log * 10 + z; m[1] = 9; return z; endfunction
+  function automatic logic [15:0] two(); return {8'(t(1)), 8'(t(2))}; endfunction
+  function automatic logic [15:0] local_var(); logic [15:0] y; y = {8'(t(1)), 8'(t(2))}; return y; endfunction
+  function automatic logic [15:0] own_name(); own_name = {8'(t(1)), 8'(t(2))}; endfunction
+  function automatic logic [15:0] repeated(); return {2{4'(t(1)), 4'(t(2))}}; endfunction
+  function automatic logic [15:0] around(); return 16'({4'(t(1)), 8'(t(2))}); endfunction
+  function automatic logic [15:0] condition(); if ({4'(t(1)), 4'(t(2))} > 8'd17) return 7; return 8; endfunction
+  function automatic logic [15:0] selector(); case ({4'(t(1)), 4'(t(2))}) 8'h12: return 7; default: return 8; endcase endfunction
+  function automatic logic [15:0] beside(); return {8'(t(1)), i[7:0]}; endfunction
+  function automatic logic [15:0] right(); return t(4) ^ 16'(t(5)); endfunction
+  function automatic logic [15:0] inner(); logic [15:0] y; y = two(); return y + 1; endfunction
+  function automatic logic [15:0] outer(); return two(); endfunction
+  function automatic logic [15:0] text(string s); return {8'(t(s.len())), 8'(t(2))}; endfunction
+  function automatic logic [15:0] plain(); return t(4) + t(5); endfunction
+  function automatic logic [15:0] one(logic [7:0] a); return {8'(t(3)), a}; endfunction
+  function automatic logic [15:0] one_local(logic [7:0] a); logic [15:0] y; y = {a, 8'(t(3))}; return y; endfunction
+  function automatic logic [15:0] base(logic [15:0] a); return a[4'(t(4)) +: 8]; endfunction
+  function automatic logic [15:0] cast(logic [7:0] a); return 16'(t(3)) + a; endfunction
+  function automatic logic [15:0] element(); return up(1) + m[1]; endfunction
+  function automatic logic [15:0] chain(logic [7:0] a); logic [15:0] y; y = one(a); return {8'(one_local(1)), y[7:0]}; endfunction
+  task show(string c, string s, logic [15:0] v); $display("CHECK %s %s %h log=%0d", c, s, v, log); n = 0; log = 0; i = 9; m[1] = 3; endtask
+  `define ALL(C) n = 0; log = 0; i = 9; \
+    r[0] = two(); show(C, "two", r[0]); r[1] = local_var(); show(C, "local", r[1]); \
+    r[2] = own_name(); show(C, "own name", r[2]); r[3] = repeated(); show(C, "replication", r[3]); \
+    r[4] = around(); show(C, "cast around", r[4]); r[5] = condition(); show(C, "condition", r[5]); \
+    r[6] = selector(); show(C, "case", r[6]); r[7] = beside(); show(C, "variable", r[7]); \
+    r[8] = right(); show(C, "cast on the right", r[8]); r[9] = inner(); show(C, "nested", r[9]); \
+    r[10] = outer(); show(C, "returned", r[10]); r[11] = text("abc"); show(C, "string", r[11]);
+  `define ONE(C) \
+    r[12] = plain(); show(C, "operator", r[12]); r[13] = one(5); show(C, "one", r[13]); \
+    r[14] = one_local(5); show(C, "one, local", r[14]); r[15] = base(16'h1234); show(C, "base", r[15]); \
+    r[16] = cast(5); show(C, "one cast", r[16]); r[17] = chain(5); show(C, "chain", r[17]); \
+    r[18] = element(); show(C, "element", r[18]);
+  always @(posedge k) begin `ALL("B") end
+  always @(posedge k) begin m[1] = 3; `ONE("B") end
+  initial begin #1 k = 1; #2 `ALL("I") `ONE("I") $finish; end
+endmodule
+"#;
+    for env in MODES {
+        let (checks, sites) = run(src, env);
+        let from = |caller: &str| {
+            let mark = format!("CHECK {caller} ");
+            checks
+                .iter()
+                .filter_map(|l| l.strip_prefix(&mark).map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(from("B"), from("I"), "{env:?}");
+        // With its own code from the start, a function runs its calls from
+        // left to right for every caller.
+        if *env != [("XEZIM_METHOD_TIER", "0")] {
+            assert_eq!(
+                from("B"),
+                [
+                    "two 0102 log=21",
+                    "local 0102 log=21",
+                    "own name 0102 log=21",
+                    "replication 1212 log=21",
+                    "cast around 0102 log=21",
+                    "condition 0007 log=21",
+                    "case 0007 log=21",
+                    "variable 0109 log=1",
+                    "cast on the right 0001 log=54",
+                    "nested 0103 log=21",
+                    "returned 0102 log=21",
+                    "string 0302 log=23",
+                    "operator 0009 log=45",
+                    "one 0305 log=3",
+                    "one, local 0503 log=3",
+                    "base 0023 log=4",
+                    "one cast 0008 log=3",
+                    "chain 0305 log=33",
+                    "element 0004 log=1",
+                ],
+                "{env:?}"
+            );
+        }
+        let left = sites.matches("reason=Expr_Call_impure").count();
+        assert_eq!(left, 13, "{env:?}: interpreted calls:\n{sites}");
+    }
+}

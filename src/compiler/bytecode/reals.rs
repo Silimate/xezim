@@ -19,6 +19,7 @@ impl<'a> BytecodeCompiler<'a> {
             || !self.inlining_stack.is_empty()
             || self.local_var_regs.contains_key(name)
             || !self.class_shadow_names.contains(name)
+            || self.hidden_params.contains(name)
         {
             return false;
         }

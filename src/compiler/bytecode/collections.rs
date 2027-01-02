@@ -900,6 +900,42 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    /// §8.9, §8.25: whether `member`, read through the handle `base`, is a static property
+    /// with one cell for each specialization: the declared class or a base of it has
+    /// parameters, or isn't known. Not for `this`, whose specialization is the running one.
+    pub(super) fn reads_specialized_static(
+        &self,
+        base: &crate::ast::expr::Expression,
+        member: &str,
+    ) -> bool {
+        let is_this = match &base.kind {
+            ExprKind::This => true,
+            ExprKind::Ident(h) => h.path.len() == 1 && h.path[0].name.name == "this",
+            _ => false,
+        };
+        if is_this
+            || !self.static_member_names.contains(member)
+            || !self.method_handle_chain_ok(base)
+            || self.method_instance_field_ok(base, member)
+        {
+            return false;
+        }
+        let mut class = self.method_handle_chain_class(base);
+        for _ in 0..64 {
+            let Some(name) = class else {
+                return false;
+            };
+            let Some(cd) = self.classes.and_then(|classes| classes.get(&name)) else {
+                return true;
+            };
+            if !cd.param_order.is_empty() {
+                return true;
+            }
+            class = cd.extends.clone();
+        }
+        true
+    }
+
     /// class-perf Step 9e: the STATIC CLASS a handle chain rooted at
     /// `this` / a handle local / a bare member evaluates to — TYPED
     /// admission for DISPATCH receivers (`obj.meth()`) and collection
@@ -919,16 +955,22 @@ impl<'a> BytecodeCompiler<'a> {
     /// method needs no object, so this is the legal dispatch for a call
     /// through a null handle (which has no dynamic class to dispatch on).
     /// `None` when no class on the declared chain declares `method` static.
+    /// §8.25: below a base that depends on class parameters, the class that
+    /// has it: the call goes on from there with the object's own base.
     pub(super) fn declared_static_target(&self, rc: &str, method: &str) -> Option<String> {
         let adm = self.method_admission.as_ref()?;
         let mut cur = rc.split('#').next().unwrap_or(rc).to_string();
+        let mut open = None;
         for _ in 0..64 {
             if adm
                 .static_methods
                 .get(&cur)
                 .is_some_and(|m| m.contains(method))
             {
-                return Some(cur);
+                return Some(open.unwrap_or(cur));
+            }
+            if open.is_none() && adm.open_bases.contains(&cur) {
+                open = Some(cur.clone());
             }
             cur = adm.class_parents.get(&cur)?.clone();
         }
@@ -955,6 +997,79 @@ impl<'a> BytecodeCompiler<'a> {
                 ..
             } => self.yields_handle(then_expr) || self.yields_handle(else_expr),
             _ => self.method_handle_chain_class(expr).is_some() || self.is_class_signal(expr),
+        }
+    }
+
+    /// §11.6.1, §13.5: the widths that the formals of `method`, called on
+    /// class `class`, give their actuals; None when the class isn't known.
+    pub(super) fn callee_actual_widths(&self, class: &str, method: &str) -> Option<Vec<u32>> {
+        let adm = self.method_admission.as_ref()?;
+        let mut cur = class.split('#').next().unwrap_or(class);
+        for _ in 0..64 {
+            let declared = adm.actual_widths.get(cur)?;
+            if let Some(widths) = declared.get(method) {
+                return Some(widths.clone());
+            }
+            match adm.class_parents.get(cur) {
+                Some(parent) => cur = parent,
+                None => return Some(Vec::new()),
+            }
+        }
+        None
+    }
+
+    /// The context width of the actual `a` of formal `i`, from `widths` of
+    /// `callee_actual_widths`. An operator whose formal's width only the
+    /// receiver's specialization tells is left to the interpreter: None.
+    pub(super) fn actual_ctx_in(
+        &mut self,
+        widths: Option<&Vec<u32>>,
+        i: usize,
+        a: &crate::ast::expr::Expression,
+    ) -> Option<u32> {
+        let width = widths.map_or(OPEN_WIDTH, |w| w.get(i).copied().unwrap_or(0));
+        if width != OPEN_WIDTH {
+            return Some(width);
+        }
+        if crate::compiler::simulator::Simulator::actual_takes_context(a) {
+            self.bail("open_formal_width");
+            return None;
+        }
+        Some(0)
+    }
+
+    /// Compile the actual `a` at the width `ctx` that its formal gives it
+    /// (§13.5). `'1` fills that width (§5.7.1); a register holds it as one
+    /// bit until it is resized.
+    pub(super) fn compile_actual(
+        &mut self,
+        a: &crate::ast::expr::Expression,
+        ctx: u32,
+    ) -> Option<RegId> {
+        let r = self.compile_expr(a, ctx)?;
+        if ctx == 0 || !Self::is_fill(a) {
+            return Some(r);
+        }
+        let filled = self.alloc_reg();
+        self.emit(Insn::MoveResize(filled, r, ctx));
+        Some(filled)
+    }
+
+    /// Whether `e` is, or may select, an unbased unsized literal other than
+    /// `'0`, whose value the width doesn't change.
+    fn is_fill(e: &crate::ast::expr::Expression) -> bool {
+        use crate::ast::expr::{ExprKind, NumberLiteral};
+        match &e.kind {
+            ExprKind::Paren(x) => Self::is_fill(x),
+            ExprKind::Number(n) => {
+                matches!(**n, NumberLiteral::UnbasedUnsized(c) if c != '0')
+            }
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => Self::is_fill(then_expr) || Self::is_fill(else_expr),
+            _ => false,
         }
     }
 

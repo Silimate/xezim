@@ -25,6 +25,7 @@ impl Simulator {
             current_spec: self.current_spec.clone(),
             spec_scope_stack: self.spec_scope_stack.clone(),
             cg_this: self.cg_this,
+            static_open: self.static_open,
             return_value: self.return_value.clone(),
             break_flag: self.break_flag,
             continue_flag: self.continue_flag,
@@ -93,6 +94,7 @@ impl Simulator {
             && self.current_spec.is_none()
             && self.spec_scope_stack.is_empty()
             && self.cg_this.is_none()
+            && self.static_open.is_none()
             && self.return_value.is_none()
             && !self.break_flag
             && !self.continue_flag
@@ -134,6 +136,7 @@ impl Simulator {
             current_spec: self.current_spec.take(),
             spec_scope_stack: std::mem::take(&mut self.spec_scope_stack),
             cg_this: self.cg_this.take(),
+            static_open: self.static_open.take(),
             return_value: self.return_value.take(),
             break_flag: std::mem::replace(&mut self.break_flag, false),
             continue_flag: std::mem::replace(&mut self.continue_flag, false),
@@ -165,6 +168,7 @@ impl Simulator {
         self.current_spec = ctx.current_spec;
         self.spec_scope_stack = ctx.spec_scope_stack;
         self.cg_this = ctx.cg_this;
+        self.static_open = ctx.static_open;
         self.return_value = ctx.return_value;
         self.break_flag = ctx.break_flag;
         self.continue_flag = ctx.continue_flag;

@@ -443,11 +443,12 @@ impl Simulator {
 
     /// Give `compiler` the tables a pattern plan resolves its context type
     /// from: declared variable and parameter types, and typedef unpacked
-    /// dimensions.
+    /// dimensions; and the module, for the widths of formals.
     pub(super) fn set_pattern_type_tables<'a>(
         module: &'a ElaboratedModule,
         compiler: &mut super::bytecode::BytecodeCompiler<'a>,
     ) {
+        compiler.set_module(module);
         compiler.set_var_decl_types(&module.var_decl_types);
         compiler.set_class_declarations(&module.classes);
         compiler.set_pkg_callee_owners(&module.pkg_subr_owner);

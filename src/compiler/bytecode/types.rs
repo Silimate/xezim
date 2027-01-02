@@ -105,30 +105,68 @@ impl<'a> BytecodeCompiler<'a> {
     /// §8.25: neither may a method's own `bit [N-1:0]` whose bound names a
     /// class value parameter the compiler cannot fold; its width would fall
     /// to the 32-bit default instead of the receiver's specialization.
+    /// §7.2.1: a packed structure is as open as its members.
     pub(super) fn class_alias_dynamic_width(&self, dt: &crate::ast::types::DataType) -> bool {
+        self.has_dynamic_width(dt, None, false, &mut Vec::new())
+    }
+
+    /// Whether `key`, a name in the type tables (`C::T`), is a type parameter of a class.
+    fn is_class_type_param(&self, key: &str) -> bool {
+        key.rsplit_once("::").is_some_and(|(class, name)| {
+            let class = self.classes.and_then(|classes| classes.get(class));
+            class.is_some_and(|cd| cd.type_param_names.iter().any(|t| t == name))
+        })
+    }
+
+    /// `class_alias_dynamic_width` for `dt`, written in the type `owner`, or in the method
+    /// without one. `in_struct`: it is that of a member of a structure, where a type parameter
+    /// is open too: `decl_width` takes the members from the design's types, which don't have
+    /// it. `seen` has the typedefs that were looked at.
+    fn has_dynamic_width<'b>(
+        &'b self,
+        dt: &'b crate::ast::types::DataType,
+        owner: Option<&'b str>,
+        in_struct: bool,
+        seen: &mut Vec<&'b String>,
+    ) -> bool {
         use crate::ast::types::{DataType as D, PackedDimension as P};
         let mut cur = dt;
-        let mut owner = None;
-        let mut class_alias = false;
+        let mut owner = owner;
+        let mut class_alias = in_struct && owner.is_some();
         for _ in 0..64 {
+            let in_method = self.method_mode && owner.is_none();
             match cur {
                 D::TypeReference {
                     name, type_args, ..
                 } => {
-                    if !type_args.is_empty() || name.has_specialized_scope() {
+                    if name.has_specialized_scope() {
+                        // `C#(W)::t`, with an argument the compiler cannot fold.
+                        let mut args = name.scopes.iter().flat_map(|scope| &scope.type_args);
+                        return self.method_mode
+                            && args.any(|arg| self.eval_const_expr(arg).is_none());
+                    }
+                    if !type_args.is_empty() {
                         return false;
                     }
                     let Some((key, next)) = self.typedef_type_entry(name, owner) else {
-                        return false;
+                        return in_struct && self.runtime_type_param(name, owner);
                     };
-                    class_alias |= self.local_typedef_types.contains_key(key);
+                    if in_struct && self.is_class_type_param(key) {
+                        return true;
+                    }
+                    if seen.contains(&key) {
+                        return false;
+                    }
+                    seen.push(key);
+                    // The type of a member that a package has is not open.
+                    let is_open = class_alias && !in_struct;
+                    class_alias = is_open || self.local_typedef_types.contains_key(key);
                     cur = next;
                     owner = Some(key);
                 }
                 D::IntegerVector { dimensions, .. } | D::Implicit { dimensions, .. } => {
                     if !class_alias {
-                        return self.method_mode
-                            && owner.is_none()
+                        return in_method
                             && dimensions.iter().any(|dim| match dim {
                                 P::Range { left, right, .. } => {
                                     self.eval_const_expr(left).is_none()
@@ -144,6 +182,13 @@ impl<'a> BytecodeCompiler<'a> {
                         }
                         P::Unsized(_) => true,
                     });
+                }
+                // Elaboration writes a structure with a member of a type parameter in place
+                // of the name of its typedef: a method's own one is looked at too.
+                D::Struct(st) if st.packed && (class_alias || in_method) => {
+                    let mut members = st.members.iter();
+                    return members
+                        .any(|m| self.has_dynamic_width(&m.data_type, owner, true, seen));
                 }
                 _ => return false,
             }
@@ -370,6 +415,31 @@ impl<'a> BytecodeCompiler<'a> {
         value
     }
 
+    /// §13.5, §11.6.1: the width at which the actual of `port` is evaluated,
+    /// a formal of a function that the compiled code calls through the
+    /// interpreter; 0 for a self-determined one. The interpreter's binder
+    /// asks the same functions; the register reaches it as a value, too late
+    /// to widen the operands.
+    pub(super) fn free_actual_width(&self, port: &crate::ast::decl::FunctionPort) -> u32 {
+        self.module
+            .and_then(|m| crate::compiler::simulator::Simulator::free_formal_width(m, port))
+            .unwrap_or(0)
+    }
+
+    /// `free_actual_width` of a formal of an import (§35.5).
+    pub(super) fn import_actual_width(&self, port: &crate::ast::decl::FunctionPort) -> u32 {
+        self.module
+            .and_then(|m| crate::compiler::simulator::Simulator::dpi_formal_ctx_width(m, port))
+            .unwrap_or(0)
+    }
+
+    /// §8.25: whether `dt` is named through a class specialization
+    /// (`box#(8)::vec_t`), whose type `decl_width_in` doesn't resolve.
+    pub(super) fn names_specialized_type(dt: &crate::ast::types::DataType) -> bool {
+        matches!(dt, crate::ast::types::DataType::TypeReference { name, .. }
+            if name.has_specialized_scope())
+    }
+
     /// §13.5: the parser has already copied the type for a bare name
     /// (`input [7:0] a, b`). An implicit type left after a direction or a
     /// new non-ANSI declaration (`input x`) is a separate scalar.
@@ -380,42 +450,8 @@ impl<'a> BytecodeCompiler<'a> {
         &ports[i].data_type
     }
 
-    /// The context width of the actual of formal `i` of a call the compiled
-    /// code delegates to the interpreter (an import, an impure function):
-    /// the formal's width where the interpreter binds at it
-    /// (`Simulator::actual_ctx_fixed`; for an import also a typedef of a
-    /// fixed-width integral type, `Simulator::dpi_typedef_ctx_type`), else 0
-    /// (self-determined).
-    pub(super) fn actual_ctx_width_of(
-        &self,
-        ports: &[crate::ast::decl::FunctionPort],
-        i: usize,
-        callee: &str,
-        import: bool,
-    ) -> u32 {
-        use crate::compiler::simulator::Simulator;
-        let Some(p) = ports.get(i) else {
-            return 0;
-        };
-        if Simulator::actual_ctx_fixed(p) {
-            return self.port_effective_width(ports, i, Some(callee));
-        }
-        match self.typedef_types {
-            Some(tt) if import => Simulator::dpi_typedef_ctx_type(p, tt)
-                .map_or(0, |dt| self.decl_width_in(&dt, Some(callee))),
-            _ => 0,
-        }
-    }
-
-    pub(super) fn port_effective_width(
-        &self,
-        ports: &[crate::ast::decl::FunctionPort],
-        i: usize,
-        scope: Option<&str>,
-    ) -> u32 {
-        self.decl_width_in(Self::port_effective_type(ports, i), scope)
-    }
-
+    /// Declared width of a block-local variable's data type, resolved against
+    /// the module's parameters/typedefs (0 when unknown, meaning "leave as-is").
     pub(super) fn decl_width(&self, dt: &crate::ast::types::DataType) -> u32 {
         self.decl_width_in(dt, None)
     }

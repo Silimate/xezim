@@ -141,6 +141,11 @@ impl Simulator {
     }
 
     pub(super) fn get_expr_type_name(&self, expr: &Expression) -> Option<String> {
+        self.expr_type_name(expr, false)
+    }
+
+    /// `get_expr_type_name`, of a name that is no local when it `is_outside`.
+    pub(super) fn expr_type_name(&self, expr: &Expression, is_outside: bool) -> Option<String> {
         match &expr.kind {
             ExprKind::Ident(hier) => {
                 let name = self.resolve_hier_name(hier);
@@ -189,6 +194,7 @@ impl Simulator {
                     }
                 }
                 if hier.path.len() == 2
+                    && !self.starts_with_class(hier)
                     && hier.path.iter().all(|s| s.selects.is_empty())
                     && self
                         .signal_name_to_id
@@ -250,7 +256,8 @@ impl Simulator {
                         || self
                             .ref_alias_stack
                             .last()
-                            .is_some_and(|m| m.contains_key(&*name)));
+                            .is_some_and(|m| m.contains_key(&*name)))
+                    && !is_outside;
                 if in_any_frame {
                     // The frame overlay first: `var_class_types` is one flat
                     // map, so while another process is suspended in a
@@ -358,7 +365,9 @@ impl Simulator {
                 // Multi-segment path resolution (e.g. `stor.handle`, `ClassName::static_prop`, `obj.field.subfield`)
                 if hier.path.len() >= 2 && hier.path.iter().all(|s| s.selects.is_empty()) {
                     let root = &hier.path[0].name.name;
-                    let curr_type = if let Some(t) = self.var_class_types.get(root) {
+                    let curr_type = if self.starts_with_class(hier) {
+                        Some(root.clone())
+                    } else if let Some(t) = self.var_class_types.get(root) {
                         Some(t.clone())
                     } else if let Some(t) = self.var_typedef_types.get(root) {
                         Some(t.clone())
@@ -1118,7 +1127,7 @@ impl Simulator {
     /// Whether the member and select chain `e` starts at `super` — a walk
     /// without allocation, so the reads that reach [`Self::super_rewrite`]
     /// pay nothing for the chain rewrite.
-    fn chain_root_is_super(e: &Expression) -> bool {
+    pub(super) fn chain_root_is_super(e: &Expression) -> bool {
         let mut cur = e;
         loop {
             match &cur.kind {
@@ -1302,6 +1311,11 @@ impl Simulator {
         // (`pkg::base_c h`), an element of a collection of handles (`q[0]`),
         // a static handle (`Box::slot`) or a member chain have one too,
         // which the type-name lookup does not spell as a class key (#944).
+        let object = |sim: &Self| {
+            sim.eval_handle_expr(&prefix)
+                .or_else(|| sim.static_head_handle(&prefix))
+                .filter(|&h| h != 0)
+        };
         let static_cls: String = if matches!(prefix.kind, ExprKind::This) {
             self.class_context_stack.last().cloned().flatten()?
         } else {
@@ -1322,7 +1336,12 @@ impl Simulator {
                 self.resolve_simple_typedef_class(&tn)
                     .filter(|c| self.module.classes.contains_key(c))
             });
-            named.or_else(|| self.ref_view_class(&prefix))?
+            let class = named.or_else(|| self.ref_view_class(&prefix));
+            let class = class.or_else(|| Some(self.property_spec(&prefix)?.0))?;
+            match self.is_dep_class(&class) {
+                true => self.seen_entry(object(self)?, &prefix, class),
+                false => class,
+            }
         };
         let declarer_from = |start: &str| -> Option<String> {
             let mut cur = Some(start.to_string());
@@ -1341,10 +1360,7 @@ impl Simulator {
             None
         };
         let target = declarer_from(&static_cls)?;
-        let handle = self
-            .eval_handle_expr(&prefix)
-            .or_else(|| self.static_head_handle(&prefix))
-            .filter(|&h| h != 0)?;
+        let handle = object(self)?;
         let inst = self.heap.get(handle)?.as_ref()?;
         let leaf = declarer_from(&inst.class_name)?;
         let tcd = self.module.classes.get(&target)?;
@@ -1690,6 +1706,7 @@ impl Simulator {
                 }
             }
         }
+        let name = &*self.own_class_named_item(name);
         if let Some(&id) = self.signal_name_to_id.get(name) {
             return self.signal_table[id].to_u64().map(|h| h as usize);
         }

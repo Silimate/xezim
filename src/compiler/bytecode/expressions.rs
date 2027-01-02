@@ -3749,6 +3749,15 @@ impl<'a> BytecodeCompiler<'a> {
                     if let Some(dest) = self.compile_member_handle_elem_member(base, &member.name) {
                         return Some(dest);
                     }
+                    // §8.9, §8.25: a static of a class with parameters is the one
+                    // of the handle's specialization, which the interpreter finds.
+                    if self.reads_specialized_static(base, &member.name) {
+                        let dest = self.emit_expr_fallback(expr, ctx_width, "specialized_static");
+                        if dest.is_none() {
+                            self.bail("specialized_static");
+                        }
+                        return dest;
+                    }
                     // Step 6: the base may be a whole chain (`a.b`,
                     // `this.m_parent`, a bare member) — lower it to its
                     // handle register first, then read `member` off that
@@ -4312,7 +4321,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .as_ref()
                             .and_then(|w| w.get(ai).copied())
                             .unwrap_or(0);
-                        match self.compile_expr(a, ctx) {
+                        match self.compile_actual(a, ctx) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;
@@ -4388,6 +4397,17 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
+                    // §11.6.1, §13.5: as for the bare call below.
+                    let on_this = matches!(&base.kind, ExprKind::This)
+                        || matches!(&base.kind, ExprKind::Ident(h)
+                            if h.path.len() == 1 && h.path[0].name.name == "this");
+                    let own_widths = on_this
+                        .then(|| self.method_formal_widths.get(member.name.as_str()).cloned())
+                        .flatten();
+                    let callee_widths = own_widths.or_else(|| {
+                        let class = self.method_handle_chain_class(base)?;
+                        self.callee_actual_widths(&class, member.name.as_str())
+                    });
                     let frame_args = self.call_frame_args(args);
                     for (ai, a) in args.iter().enumerate() {
                         // A frame actual's slot is ignored by the call; it
@@ -4399,7 +4419,8 @@ impl<'a> BytecodeCompiler<'a> {
                             arg_values.push(r);
                             continue;
                         }
-                        match self.compile_expr(a, 0) {
+                        let ctx = self.actual_ctx_in(callee_widths.as_ref(), ai, a);
+                        match ctx.and_then(|ctx| self.compile_actual(a, ctx)) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;
@@ -4445,6 +4466,10 @@ impl<'a> BytecodeCompiler<'a> {
                             .as_deref()
                             .and_then(|rc| self.declared_static_target(rc, member.name.as_str()));
                         let static_target = rc_decl.as_deref().and_then(|rc| {
+                            if on_this {
+                                let targets = &self.static_bare_targets;
+                                return targets.get(member.name.as_str()).cloned();
+                            }
                             self.method_admission.as_ref().and_then(|a| {
                                 a.nonvirtual_targets
                                     .get(rc.split('#').next().unwrap_or(rc))
@@ -4468,7 +4493,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     arg_start,
                                     n,
                                 )
-                                .with_frame_args(frame_args.clone()),
+                                .with_frame_args(frame_args.clone())
+                                .naming_class(!on_this),
                             ));
                             let wb_target = rc_decl.as_deref().unwrap_or(target.as_str());
                             self.emit_arg_slot_writeback(
@@ -4488,7 +4514,8 @@ impl<'a> BytecodeCompiler<'a> {
                                     arg_start,
                                     n,
                                 )
-                                .with_frame_args(frame_args.clone()),
+                                .with_frame_args(frame_args.clone())
+                                .naming_class(!on_this),
                             ));
                             self.emit_arg_slot_writeback(
                                 args,
@@ -4568,8 +4595,16 @@ impl<'a> BytecodeCompiler<'a> {
                         let call_next = self.next_reg;
                         let mut ok = true;
                         let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                        for a in args {
-                            match self.compile_expr(a, 0) {
+                        let callee_widths: Option<Vec<u32>> = self
+                            .method_formal_widths
+                            .get(h.path[0].name.name.as_str())
+                            .cloned();
+                        for (ai, a) in args.iter().enumerate() {
+                            let ctx = callee_widths
+                                .as_ref()
+                                .and_then(|w| w.get(ai).copied())
+                                .unwrap_or(0);
+                            match self.compile_actual(a, ctx) {
                                 Some(r) => arg_values.push(r),
                                 None => {
                                     ok = false;
@@ -4622,7 +4657,7 @@ impl<'a> BytecodeCompiler<'a> {
                     // `a + b` at 9 bits (300); compiling it self-determined
                     // yields 8-bit 44 and the callee compares 44 !== 300.
                     // Mirrors the inline path, which binds with
-                    // `port_effective_width`.  Unknown callee / non-scalar
+                    // `decl_width_in`.  Unknown callee / non-scalar
                     // port = width 0 = the previous self-determined behavior.
                     let callee_widths: Option<Vec<u32>> = self
                         .method_formal_widths
@@ -4646,7 +4681,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .as_ref()
                             .and_then(|w| w.get(ai).copied())
                             .unwrap_or(0);
-                        match self.compile_expr(a, ctx) {
+                        match self.compile_actual(a, ctx) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;
@@ -4766,9 +4801,6 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                    // §13.5.1: a scalar input formal is the actual's context
-                    // width (the inline path binds the same way); unpacked
-                    // formals keep the self-determined compile.
                     let fn_scope = name.rsplit_once('.').map(|(s, _)| s.to_string());
                     let mut ref_locals = Vec::new();
                     for (ai, a) in args.iter().enumerate() {
@@ -4786,14 +4818,8 @@ impl<'a> BytecodeCompiler<'a> {
                         let port_dt = Self::port_effective_type(&fd.ports, ai);
                         let port_is_str = fd.ports[ai].dimensions.is_empty()
                             && self.decl_is_string(port_dt, fn_scope.as_deref());
-                        let ctx = if port_is_str {
-                            0
-                        } else if fd.ports[ai].dimensions.is_empty() {
-                            self.port_effective_width(&fd.ports, ai, fn_scope.as_deref())
-                        } else {
-                            0
-                        };
-                        match self.compile_expr(a, ctx) {
+                        let ctx = self.free_actual_width(&fd.ports[ai]);
+                        match self.compile_actual(a, ctx) {
                             Some(r) => {
                                 if port_is_str && !self.expr_has_string_type_static(a) {
                                     let tr = self.alloc_reg();
@@ -4924,8 +4950,11 @@ impl<'a> BytecodeCompiler<'a> {
                     let call_next = self.next_reg;
                     let mut ok = true;
                     let mut arg_values: Vec<RegId> = Vec::with_capacity(args.len());
-                    for a in args {
-                        match self.compile_expr(a, 0) {
+                    let callee_widths = self
+                        .callee_actual_widths(h.path[0].name.name.as_str(), member.name.as_str());
+                    for (ai, a) in args.iter().enumerate() {
+                        let ctx = self.actual_ctx_in(callee_widths.as_ref(), ai, a);
+                        match ctx.and_then(|ctx| self.compile_actual(a, ctx)) {
                             Some(r) => arg_values.push(r),
                             None => {
                                 ok = false;

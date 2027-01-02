@@ -4,6 +4,12 @@ use super::*;
 
 impl Simulator {
     pub(super) fn eval_call(&mut self, func: &Expression, args: &[Expression]) -> Value {
+        if self.has_open_objects {
+            self.next_static_open = match &func.kind {
+                ExprKind::Ident(h) if h.path.len() == 1 => self.runs_open(),
+                _ => self.args_are_open(std::slice::from_ref(func)),
+            };
+        }
         // For a `C#(params)::method()` static call, make the specialization
         // active across the whole call (so the method body's static accesses
         // key per-spec) — a wrapper here covers all of eval_call_inner's early
@@ -2135,14 +2141,12 @@ impl Simulator {
                         .as_deref()
                         .is_some_and(|rt| decl_base == rt || self.class_is_a(rt, &decl_base));
                     if on_chain {
-                        if let Some(target) =
-                            self.nonvirtual_target_class(&decl_base, &member.name)
-                        {
+                        if let Some(target) = self.nonvirtual_call_start(&decl_base, &member.name) {
                             let target_on_chain = runtime
                                 .as_deref()
                                 .is_some_and(|rt| target == rt || self.class_is_a(rt, &target));
                             if target_on_chain && runtime.as_deref() != Some(target.as_str()) {
-                                return self.exec_method_in_class_hierarchy(
+                                return self.exec_method_of_named_class(
                                     handle,
                                     &target,
                                     &member.name,
@@ -2170,22 +2174,12 @@ impl Simulator {
             // §8.4: a non-virtual method through a null receiver runs on the
             // declared class (see `call_on_null_receiver`); it returned a
             // silent zero here and ran nothing.
-            let recv_var = match &expr.kind {
-                ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() => {
-                    Some(h.path[0].name.name.clone())
-                }
-                _ => None,
-            };
             // Only a receiver that is null: one whose value read as 0 here but
             // that names a live object is left to the paths below.
             if self.eval_handle_expr(expr).unwrap_or(0) == 0
                 && let Some(decl) = self.null_receiver_class(expr)
-                && let Some(v) = self.call_on_null_receiver_of(
-                    recv_var.as_deref(),
-                    &decl,
-                    &member.name,
-                    args,
-                )
+                && let Some(v) =
+                    self.call_on_null_receiver_of(Some(expr), &decl, &member.name, args)
             {
                 return v;
             }
@@ -2219,17 +2213,28 @@ impl Simulator {
                 })
             {
                 let recv = self.method_receiver_expr(hier, len - 1);
+                let method = &path[len - 1].name.name;
+                // §8.25: `recv` is without the arguments of `C #(8)::one`, so
+                // that its value can be another specialization's.
+                if let Some(object) = self.static_handle_object(&path[..len - 1])
+                    && let Some(decl) = self.null_receiver_class(&recv)
+                {
+                    let class = decl.split('#').next().unwrap_or(&decl).trim();
+                    if self.class_has_method(class, method) {
+                        // §8.20: a method that is not virtual is that of the
+                        // class of the handle.
+                        return match self.nonvirtual_target_class(class, method) {
+                            Some(c) => self.exec_method_of_named_class(object, &c, method, args),
+                            None => self.exec_method_call(object, method, args),
+                        };
+                    }
+                }
                 // Null for certain: the receiver's value itself (a chain
                 // through a static property has no handle to walk).
                 if self.eval_handle_expr(&recv).unwrap_or(0) == 0
                     && self.eval_expr(&recv).to_u64() == Some(0)
                     && let Some(decl) = self.null_receiver_class(&recv)
-                    && let Some(v) = self.call_on_null_receiver_of(
-                        (len == 2).then(|| path[0].name.name.as_str()),
-                        &decl,
-                        &path[len - 1].name.name,
-                        args,
-                    )
+                    && let Some(v) = self.call_on_null_receiver_of(Some(&recv), &decl, method, args)
                 {
                     return v;
                 }
@@ -3321,7 +3326,7 @@ impl Simulator {
                         // copy the declared class of the chain so far sees.
                         if self.shadowed_prop_mask != 0 && self.prop_maybe_shadowed(&seg.name.name)
                         {
-                            let view = self.path_view_class(&hier.path[..loop_start + si]);
+                            let view = self.path_view_entry(handle, hier, loop_start + si);
                             handle = self
                                 .member_handle_viewed(handle, &seg.name.name, view.as_deref())
                                 .unwrap_or(0);
@@ -3449,9 +3454,13 @@ impl Simulator {
                                 }
                             }
                             // §8.4: a non-virtual method of the declared class.
-                            if let Some(v) =
-                                self.call_on_null_receiver(&decl_full, method_name, args)
-                            {
+                            let recv = self.method_receiver_expr(hier, last_seg);
+                            if let Some(v) = self.call_on_null_receiver_of(
+                                Some(&recv),
+                                &decl_full,
+                                method_name,
+                                args,
+                            ) {
                                 return v;
                             }
                         }
@@ -3483,8 +3492,7 @@ impl Simulator {
                             self.declared_class_of_dotted_prefix(&prefix)
                         });
                         if let Some(decl) = decl_static.as_deref()
-                            && let Some(target) =
-                                self.nonvirtual_target_class(decl, method_name)
+                            && let Some(target) = self.nonvirtual_call_start(decl, method_name)
                         {
                             let runtime = self
                                 .heap
@@ -3495,7 +3503,7 @@ impl Simulator {
                                 target == rt || self.class_is_a(rt, &target)
                             }) && runtime.as_deref() != Some(target.as_str())
                             {
-                                return self.exec_method_in_class_hierarchy(
+                                return self.exec_method_of_named_class(
                                     handle,
                                     &target,
                                     method_name,
@@ -3511,16 +3519,17 @@ impl Simulator {
                         );
                     }
                 }
+                let own = self.own_class_named_item(obj_name);
                 let obj_val = if let Some(locals) = self.local_stack.last() {
                     locals.get(obj_name).cloned().or_else(|| {
-                        if let Some(&id) = self.signal_name_to_id.get(obj_name.as_str()) {
+                        if let Some(&id) = self.signal_name_to_id.get(&*own) {
                             Some(self.signal_table[id].clone())
                         } else {
                             self.sig_get(obj_name).cloned()
                         }
                     })
                 } else {
-                    if let Some(&id) = self.signal_name_to_id.get(obj_name.as_str()) {
+                    if let Some(&id) = self.signal_name_to_id.get(&*own) {
                         Some(self.signal_table[id].clone())
                     } else {
                         self.sig_get(obj_name).cloned()
@@ -3677,7 +3686,7 @@ impl Simulator {
                                     decl_base == rt || self.class_is_a(rt, &decl_base)
                                 });
                                 if let Some(target) =
-                                    self.nonvirtual_target_class(&decl_base, method_name)
+                                    self.nonvirtual_call_start(&decl_base, method_name)
                                 {
                                     let target_on_chain = runtime.as_deref().is_some_and(|rt| {
                                         target == rt.to_string() || self.class_is_a(rt, &target)
@@ -3685,7 +3694,7 @@ impl Simulator {
                                     if target_on_chain
                                         && runtime.as_deref() != Some(target.as_str())
                                     {
-                                        return self.exec_method_in_class_hierarchy(
+                                        return self.exec_method_of_named_class(
                                             handle,
                                             &target,
                                             method_name,
@@ -3801,12 +3810,9 @@ impl Simulator {
                         && let Some(decl) = self.null_receiver_class(&recv_expr)
                     {
                         let mname = hier.path.last().unwrap().name.name.clone();
-                        if let Some(v) = self.call_on_null_receiver_of(
-                            (hier.path.len() == 2).then(|| hier.path[0].name.name.as_str()),
-                            &decl,
-                            &mname,
-                            args,
-                        ) {
+                        if let Some(v) =
+                            self.call_on_null_receiver_of(Some(&recv_expr), &decl, &mname, args)
+                        {
                             return v;
                         }
                         let base = decl.split('#').next().unwrap_or(&decl).to_string();

@@ -76,7 +76,7 @@ fn dpi_input_actual_takes_formal_width() {
         let lines = run("dpi_actual_width", env);
         let fails: Vec<&String> = lines.iter().filter(|l| l.starts_with("FAIL")).collect();
         assert!(
-            fails.is_empty() && lines.len() == 27,
+            fails.is_empty() && lines.len() == 33,
             "{env:?}: {} lines, failures {fails:?}",
             lines.len()
         );

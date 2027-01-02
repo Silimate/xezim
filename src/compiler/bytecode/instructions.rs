@@ -1497,6 +1497,11 @@ pub struct CallScopedMethodData {
     /// an interpreted call would.
     #[serde(default)]
     pub frame_args: Option<Box<[(u32, Box<str>)]>>,
+    /// §8.20, §8.25: `target` names the class of a handle, and the call starts at the
+    /// object's specialization of it. Otherwise it is the class entry to start at
+    /// (`super.m()`, `m()`).
+    #[serde(default)]
+    pub names_class: bool,
 }
 impl CallScopedMethodData {
     #[inline]
@@ -1514,6 +1519,7 @@ impl CallScopedMethodData {
             arg_start,
             n_args,
             frame_args: None,
+            names_class: false,
         })
     }
 
@@ -1521,6 +1527,13 @@ impl CallScopedMethodData {
     #[inline]
     pub fn with_frame_args(mut self: Box<Self>, fa: Option<Box<[(u32, Box<str>)]>>) -> Box<Self> {
         self.frame_args = fa;
+        self
+    }
+
+    /// Set whether the target is the class of a handle (`names_class`).
+    #[inline]
+    pub fn naming_class(mut self: Box<Self>, names_class: bool) -> Box<Self> {
+        self.names_class = names_class;
         self
     }
 }

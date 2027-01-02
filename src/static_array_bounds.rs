@@ -36,31 +36,10 @@ pub fn record_static_array_bounds(
     arrays.sort_unstable();
     let props = {
         let wanted: HashSet<&str> = arrays.iter().map(|(key, _)| class_leaf(key)).collect();
-        let mut defs: Vec<_> = definitions.iter().collect();
-        defs.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let mut props = StaticProps::default();
-        for (_, def) in defs {
-            match def {
-                SourceDefinition::Module(m) => {
-                    collect_items(&m.name.name, &m.items, &wanted, &mut props)
-                }
-                SourceDefinition::Interface(i) => {
-                    collect_items(&i.name.name, &i.items, &wanted, &mut props)
-                }
-                SourceDefinition::Program(p) => {
-                    collect_items(&p.name.name, &p.items, &wanted, &mut props)
-                }
-                SourceDefinition::Package(p) => {
-                    for item in &p.items {
-                        if let PackageItem::Class(c) = item {
-                            collect_class(&p.name.name, c, &wanted, &mut props);
-                        }
-                    }
-                }
-                SourceDefinition::Class(c) => collect_class("", c, &wanted, &mut props),
-                SourceDefinition::Typedef(_) | SourceDefinition::Udp(_) => {}
-            }
-        }
+        for_each_class(definitions, &mut |owner, c, _| {
+            collect_props(owner, c, &wanted, &mut props)
+        });
         let mut found = Vec::new();
         for (key, prop) in &arrays {
             if let Some(bounds) = declared_bounds(elab, key, prop, &props)
@@ -85,28 +64,57 @@ fn class_leaf(key: &str) -> &str {
     leaf.split(['@', '#']).next().unwrap_or(leaf)
 }
 
-/// `collect_class` for every class declared in `items`, the body of the
+/// What to do with a class and the module, interface, program or package that
+/// declares it, and whether a generate block there does.
+type ClassFn<'a, 'f> = &'f mut dyn FnMut(&'a str, &'a ClassDeclaration, bool);
+
+/// Call `f` with every class of the design, nested ones too.
+pub(crate) fn for_each_class<'a>(
+    definitions: &'a HashMap<String, SourceDefinition>,
+    f: ClassFn<'a, '_>,
+) {
+    let mut defs: Vec<_> = definitions.iter().collect();
+    defs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (_, def) in defs {
+        match def {
+            SourceDefinition::Module(m) => each_item_class(&m.name.name, &m.items, false, f),
+            SourceDefinition::Interface(i) => each_item_class(&i.name.name, &i.items, false, f),
+            SourceDefinition::Program(p) => each_item_class(&p.name.name, &p.items, false, f),
+            SourceDefinition::Package(p) => {
+                for item in &p.items {
+                    if let PackageItem::Class(c) = item {
+                        each_nested_class(&p.name.name, c, false, f);
+                    }
+                }
+            }
+            SourceDefinition::Class(c) => each_nested_class("", c, false, f),
+            SourceDefinition::Typedef(_) | SourceDefinition::Udp(_) => {}
+        }
+    }
+}
+
+/// Call `f` with every class declared in `items`, the body of the
 /// module, interface or program `owner`, and in its generate blocks. Every
 /// branch is read, taken or not: `declared_bounds` picks the declaration.
-fn collect_items<'a>(
+fn each_item_class<'a>(
     owner: &'a str,
     items: &'a [ModuleItem],
-    wanted: &HashSet<&str>,
-    out: &mut StaticProps<'a>,
+    in_block: bool,
+    f: ClassFn<'a, '_>,
 ) {
     for item in items {
         match item {
-            ModuleItem::ClassDeclaration(c) => collect_class(owner, c, wanted, out),
-            ModuleItem::GenerateRegion(g) => collect_items(owner, &g.items, wanted, out),
+            ModuleItem::ClassDeclaration(c) => each_nested_class(owner, c, in_block, f),
+            ModuleItem::GenerateRegion(g) => each_item_class(owner, &g.items, in_block, f),
             ModuleItem::GenerateIf(g) => {
                 for (_, items) in &g.branches {
-                    collect_items(owner, items, wanted, out);
+                    each_item_class(owner, items, true, f);
                 }
             }
-            ModuleItem::GenerateFor(g) => collect_items(owner, &g.items, wanted, out),
+            ModuleItem::GenerateFor(g) => each_item_class(owner, &g.items, true, f),
             ModuleItem::GenerateCase(g) => {
                 for arm in &g.arms {
-                    collect_items(owner, &arm.items, wanted, out);
+                    each_item_class(owner, &arm.items, true, f);
                 }
             }
             _ => {}
@@ -114,10 +122,25 @@ fn collect_items<'a>(
     }
 }
 
+/// Call `f` with the class `c` and the classes nested in it.
+fn each_nested_class<'a>(
+    owner: &'a str,
+    c: &'a ClassDeclaration,
+    in_block: bool,
+    f: ClassFn<'a, '_>,
+) {
+    f(owner, c, in_block);
+    for item in &c.items {
+        if let ClassItem::Class(inner) = item {
+            each_nested_class(owner, inner, in_block, f);
+        }
+    }
+}
+
 /// Add the static properties of class `c`, declared in `owner`, to `out`
-/// under (class name, property name), and those of its nested classes. Only
+/// under (class name, property name). Only
 /// a class named in `wanted` is recorded. Classes of one name share an entry.
-fn collect_class<'a>(
+fn collect_props<'a>(
     owner: &'a str,
     c: &'a ClassDeclaration,
     wanted: &HashSet<&str>,
@@ -139,7 +162,6 @@ fn collect_class<'a>(
                         });
                 }
             }
-            ClassItem::Class(inner) => collect_class(owner, inner, wanted, out),
             _ => {}
         }
     }

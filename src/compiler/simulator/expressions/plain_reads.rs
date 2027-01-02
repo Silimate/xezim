@@ -736,7 +736,7 @@ impl Simulator {
         }
         if let Some(decl_cls) = self.class_of_var(n) {
             let decl_base = decl_cls.split('#').next().unwrap_or(&decl_cls).to_string();
-            if let Some(target) = self.nonvirtual_target_class(&decl_base, m) {
+            if let Some(target) = self.nonvirtual_call_start(&decl_base, m) {
                 let runtime = self
                     .heap
                     .get(handle)
@@ -746,7 +746,7 @@ impl Simulator {
                     .as_deref()
                     .is_some_and(|rt| target == rt || self.class_is_a(rt, &target));
                 if target_on_chain && runtime.as_deref() != Some(target.as_str()) {
-                    return Some(self.exec_method_in_class_hierarchy(handle, &target, m, args));
+                    return Some(self.exec_method_of_named_class(handle, &target, m, args));
                 }
             }
         }

@@ -383,17 +383,25 @@ thread_local! {}
 // Downstream scheduling, coverage and collection behavior merged with the above; the `a...` range
 // is downstream's.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
+// a253: `$bits(T)` in a class's ranges is sized per specialization, objects with bound type
+// parameters but no specialization of their own compile their own bodies, the arguments of the
+// classes around a nested class are evaluated before its methods compile, and a static method's
+// local typed by a type parameter has the bound type's width (§8.10, §8.25, §13.4.3, §20.6.2).
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
 // a25e: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
 // a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
 // a266: a25e and a265 together.
+// a26c: class type parameter widths (a260, a268) and a266 together.
 // a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
 // a275: a function lowered from VHDL compiles unless it works on an array sized at run time.
+// a27c: a26c, a270 and a275 together.
 // a27d: a constant part-select store to a local compiles at any width (§11.5.1).
+// a27f: a27c and a27d together.
 // a283: a function of the top module reads the module's integral parameters as constants (§6.20).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a283;
+// a28a: a27f and a283 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a28a;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -1000,11 +1008,15 @@ macro_rules! write_sig {
 // parameter that it hides (s32).
 // §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
 // formal reads 0 out of range (s33).
+// §20.6.2, §8.25: a static property sized by `$bits(T)` has its specialization's width (s39).
 // §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
 // XZCMBs42: a function lowered from VHDL compiles unless it works on an array sized at run time.
+// s49: s39, s3d and s42 together.
 // §11.5.1: a constant part-select store to a local compiles at any width (s4a).
+// s4c: s49 and s4a together.
 // §6.20: a function of the top module reads the module's integral parameters as constants (s50).
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs50";
+// s56: s4c and s50 together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs56";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1118,7 +1130,9 @@ mod string_members;
 mod system_tasks;
 mod time0_effects;
 mod two_state;
+mod type_arg_scope;
 mod type_metadata;
+mod type_width_consts;
 mod udp;
 mod unpacked_slices;
 mod value_display;
@@ -1135,6 +1149,7 @@ mod event_bits;
 mod event_stamps;
 mod module_paths;
 mod names;
+pub(crate) mod new_targets;
 mod rand_csp;
 mod assoc_store;
 mod ref_aliases;
@@ -1671,6 +1686,9 @@ pub struct Simulator {
     /// `DeferredAlways`); empty once `classify_always_blocks` has run.
     #[serde(skip)]
     deferred_always: Vec<DeferredAlways>,
+    /// The declarations that the targets of the design's `new`s name.
+    #[serde(skip)]
+    new_targets: Arc<new_targets::NewTargets>,
     /// `static`-variable declaration hoists collected from always blocks during
     /// `classify_always_blocks`. Kept separate from `module.static_init_blocks`
     /// so the always-block statics run AFTER module/package non-constant
@@ -2543,6 +2561,44 @@ pub struct Simulator {
     /// fast path so class-only designs with no nested collections pay one
     /// boolean test. Serialized so the fast path stays correct after restore.
     has_extra_class_colls: bool,
+    /// Whether a class has a hidden constant for the width of a type
+    /// (`type_width_consts`).
+    has_type_width_consts: bool,
+    /// Whether some object `is_open`, and whether the next one built is.
+    has_open_objects: bool,
+    new_is_open: bool,
+    /// Whether the object or the type that the next static method is called
+    /// through is open, and that of the running one, with its position in
+    /// `this_stack`.
+    next_static_open: bool,
+    static_open: Option<(usize, bool)>,
+    /// Set while such a constant is evaluated.
+    sizing_class_type: bool,
+    /// The types given to the type parameters of each class whose bounds name
+    /// constants that the tables do not place (`type_arg_scope`), as text.
+    unplaced_type_args: HashMap<String, HashSet<String>>,
+    /// The function depth at which a bound of a vector type is read, while one
+    /// is: see `bound_value`.
+    #[serde(skip)]
+    bound_depth: Option<u32>,
+    /// See `functions_taking_whole`.
+    #[serde(skip)]
+    whole_takers: std::cell::OnceCell<HashMap<String, Vec<Vec<crate::ast::decl::FunctionPort>>>>,
+    #[serde(skip)]
+    select_ranges: std::cell::OnceCell<crate::class_type_ranges::SelectRanges>,
+    #[serde(skip)]
+    known_calls: crate::class_type_ranges::KnownCalls,
+    /// The names that elaboration reads differently.
+    #[serde(skip)]
+    unread_names: std::cell::OnceCell<crate::class_type_ranges::Unread>,
+    #[serde(skip)]
+    typedef_keys_of: std::cell::OnceCell<crate::class_type_ranges::TypedefKeys>,
+    /// `typedef_is_bare` by class and name.
+    #[serde(skip)]
+    bare_typedefs: std::cell::RefCell<HashMap<(String, String), bool>>,
+    /// `typedef_bits` by class and name.
+    #[serde(skip)]
+    typedef_bits_of: std::cell::RefCell<HashMap<(String, String), Option<Option<i64>>>>,
     /// LRM §25.8 virtual-interface bindings.
     /// Key: `(class_instance_handle, property_name)`.
     /// Value: `(bound_iface_inst_name, modport_opt)`. The modport is
@@ -2742,9 +2798,10 @@ pub struct Simulator {
     /// __deferred_init()`) must run once per specialization — not just once
     /// for the generic class with default params.
     initialized_spec_statics: std::collections::HashSet<(String, String)>,
-    /// Concrete module/package typedef references, excluding aliases hoisted
-    /// from generic class definitions without an active specialization.
-    referenced_class_typedefs: Vec<DataType>,
+    /// Concrete module/package typedef references by their name, excluding
+    /// aliases hoisted from generic class definitions without an active
+    /// specialization.
+    referenced_class_typedefs: Vec<(String, DataType)>,
     /// (handle, class) whose constructor body is currently executing —
     /// unqualified calls on `this` bind within that class's chain (§8.7).
     ctor_class_stack: Vec<(usize, String)>,
@@ -4156,6 +4213,22 @@ pub struct Simulator {
     decl_type_memo: HashMap<String, HashMap<String, Vec<class_state::DeclTypeMemoEntry>>>,
     #[serde(skip)]
     decl_type_memo_gen: u64,
+    /// §8.25, §13.5: `named_formal` by method address, formal position and
+    /// specialization id, valid for `type_tables_gen == named_formals_gen`.
+    #[serde(skip)]
+    named_formals: HashMap<(usize, usize, u32), call_frames::NamedFormal>,
+    #[serde(skip)]
+    named_formals_gen: u64,
+    /// `fixed_base_spec_id` by class layout id, None until asked for.
+    #[serde(skip)]
+    fixed_base_spec_ids: Vec<Option<u32>>,
+    /// The specializations of the objects built so far, by class and arguments: the
+    /// objects of one share its name (`shared_spec`).
+    #[serde(skip)]
+    object_specs: std::cell::RefCell<class_state::ObjectSpecs>,
+    /// `class_sees_params` of each class asked for.
+    #[serde(skip)]
+    classes_that_see_params: HashMap<String, bool>,
     /// §7.2.1, §8.25 (#1840): the element struct of a collection property,
     /// laid out with an object's value parameters (`packed_struct_elem_type`),
     /// by object class, then member, then the specialization's parameter
@@ -6462,6 +6535,7 @@ pub use comb_network::*;
 use coverage_state::*;
 use dpi_types::*;
 pub use method_tiering::*;
+use new_targets::TargetDecl;
 pub(crate) use packed_mem::*;
 pub(crate) use process_state::*;
 pub use rand_state::*;

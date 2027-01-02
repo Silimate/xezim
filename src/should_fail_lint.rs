@@ -2931,7 +2931,8 @@ fn check_typedef(
             return;
         }
         let n = &name.name.name;
-        if n.is_empty() {
+        // §6.23: `typedef type(x) t;` has the type of `x`, not one with a name.
+        if n.is_empty() || n == "$__xz_type_op" {
             return;
         }
         if is_builtin_type(n) {

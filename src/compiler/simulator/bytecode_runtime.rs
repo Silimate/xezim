@@ -2208,6 +2208,11 @@ impl Simulator {
             Insn::CallScopedMethod(b_call_scoped_method) => {let (dest, this_reg, names, arg_start, n_args) = (&b_call_scoped_method.dest, &b_call_scoped_method.this_reg, &b_call_scoped_method.target, &b_call_scoped_method.arg_start, &b_call_scoped_method.n_args);
                 let (start_class, method) = (names.0.as_ref(), names.1.as_ref());
                 let handle = self.vm_regs[*this_reg as usize].to_u64().unwrap_or(0) as usize;
+                let own_entry = match b_call_scoped_method.names_class {
+                    true => self.own_class_entry(handle, start_class),
+                    false => None,
+                };
+                let start_class = own_entry.as_deref().unwrap_or(start_class);
                 let base = *arg_start as usize;
                 let n = *n_args as usize;
                 // Value-const actuals + row-2 write-back temps, exactly
@@ -2426,6 +2431,7 @@ impl Simulator {
             }
             Insn::CallStaticScoped(b_call_static_scoped) => {let (dest, names, arg_start, n_args) = (&b_call_static_scoped.dest, &b_call_static_scoped.target, &b_call_static_scoped.arg_start, &b_call_static_scoped.n_args);
                 let (recv, method) = (names.0.as_ref(), names.1.as_ref());
+                self.next_static_open = self.type_is_open(recv);
                 // Step 9h: class-scope static call — marshal register
                 // args and re-enter the interpreter's SHARED resolution
                 // (type-param binding, embedded spec, class name, typedef
@@ -3582,7 +3588,7 @@ impl Simulator {
                 Insn::ClassParameter(dest, name) => {
                     use super::bytecode::ParameterRead;
                     self.vm_regs[*dest as usize] = match name.as_ref() {
-                        ParameterRead::Scalar(n) => self.scoped_param_value(n),
+                        ParameterRead::Scalar(n) => self.running_param_value(n),
                         ParameterRead::Field(m) => {
                             self.class_param_struct_member(&m.expr, &m.member)
                         }

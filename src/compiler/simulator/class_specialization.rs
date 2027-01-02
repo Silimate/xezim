@@ -1,6 +1,9 @@
 //! Simulator class specialization.
 
+use super::type_arg_scope::sizes_base;
 use super::*;
+use crate::class_type_ranges::value_of;
+use crate::elaborate::eval_const_expr_val_env;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
@@ -669,10 +672,13 @@ impl Simulator {
         let child_sig = if child.name == leaf.name {
             leaf_sig?
         } else {
-            match leaf_sig {
-                Some(ls) => self.ancestor_spec(origin, &ls, &child.name)?,
-                None => self.static_receiver_spec(&leaf.name, &child.name)?.1,
-            }
+            // The base of a `G #(type T) extends T` can be another `G`.
+            let (base, sig) = match leaf_sig {
+                Some(sig) => (origin.to_string(), sig),
+                None => self.static_receiver_spec(&leaf.name, self.class_origin(&child.name))?,
+            };
+            self.entry_spec(&base, &sig, &child.name)
+                .or_else(|| self.ancestor_spec(&base, &sig, &child.name))?
         };
         let j = child.param_order.iter().position(|x| x == p)?;
         Self::spec_arg_at(&child_sig, j)
@@ -769,11 +775,21 @@ impl Simulator {
                 ident.clear();
             }
         };
+        // §5.9: the text of a string literal names nothing. A `\"` does not end it.
+        let mut in_string = false;
+        let mut is_escaped = false;
         for ch in args.chars() {
+            if in_string {
+                in_string = is_escaped || ch != '"';
+                is_escaped = !is_escaped && ch == '\\';
+                out.push(ch);
+                continue;
+            }
             if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
                 ident.push(ch);
                 continue;
             }
+            in_string = ch == '"';
             if !ident.is_empty() {
                 flush(&mut out, &mut ident, before);
                 before = 'a';
@@ -1487,6 +1503,8 @@ impl Simulator {
             self.place_nested_named_spec_args(cname);
             self.fold_scoped_type_extends_args(cname);
         }
+        // An argument above can have asked for the names before the bases were linked.
+        self.class_member_names_cell = std::cell::OnceCell::new();
         // §25.9: a property typed by a TYPEDEF of a virtual interface
         // (`typedef virtual bus_if vif_t; vif_t vif;`) is a virtual-interface
         // property exactly like the spelled-out `virtual bus_if vif;` — but
@@ -1605,7 +1623,9 @@ impl Simulator {
             if !self.initialized_spec_statics.insert((b.clone(), s.clone())) {
                 continue;
             }
+            let next_static_open = self.next_static_open;
             self.run_one_spec_statics(&b, &s);
+            self.next_static_open = next_static_open;
         }
         self.spec_init_depth = 0;
     }
@@ -1663,6 +1683,21 @@ impl Simulator {
         // initializers to be skipped, which broke callback registration
         // for many tests.
         !cd.param_order.is_empty() || !cd.type_param_names.is_empty()
+    }
+
+    /// `class_is_parameterized` for `class_name` or a class it extends.
+    pub(super) fn class_chain_is_parameterized(&self, class_name: &str) -> bool {
+        let mut cur = self.get_class_def(class_name);
+        for _ in 0..64 {
+            let Some(cd) = cur else {
+                break;
+            };
+            if !cd.param_order.is_empty() || !cd.type_param_names.is_empty() {
+                return true;
+            }
+            cur = cd.extends.as_deref().and_then(|e| self.get_class_def(e));
+        }
+        false
     }
 
     /// Check if `derived` extends `ancestor` (directly or transitively).
@@ -1898,6 +1933,10 @@ impl Simulator {
             }
             self.class_context_stack.push(Some(cname.clone()));
             self.this_stack.push(None);
+            // The width of the type, whichever object comes first.
+            let open_objects = std::mem::take(&mut self.has_open_objects);
+            let layout = self.class_array_layout(&cname, &prop);
+            self.has_open_objects = open_objects;
             // §7.4.5: a multi-dimensional static array has its full shape.
             let nd = self
                 .module
@@ -1925,16 +1964,12 @@ impl Simulator {
                     .unwrap_or(default_shape);
                 // §8.25: so does an element width that names one
                 // (`logic [W-1:0]`, a type parameter `T`).
-                let width = self
-                    .class_array_layout(&cname, &prop)
-                    .map(|l| l.width)
-                    .filter(|&w| w > 0)
-                    .unwrap_or(width);
+                let width = layout.map(|l| l.width).filter(|&w| w > 0).unwrap_or(width);
                 self.register_static_nd_store(&cname, &prop, &spec_key, &shape, width);
                 if let Some(init) = init {
                     self.store_static_nd_init(&spec_key, &init, &shape, width);
                 }
-            } else if let Some(layout) = self.class_array_layout(&cname, &prop) {
+            } else if let Some(layout) = layout {
                 let default = layout.default_value();
                 class_metadata!(
                     self.module.arrays,
@@ -2076,7 +2111,9 @@ impl Simulator {
             .get_class_def(cname)
             .and_then(|cd| cd.property_type_args.get(prop))
         {
-            type_args = Some(ta.clone());
+            let mut ta = ta.clone();
+            self.put_typedef_vectors(&mut ta);
+            type_args = Some(ta);
         }
         let target = self.module.classes.get(&base)?.clone();
         let type_args = type_args.map(|ta| {
@@ -2164,6 +2201,34 @@ impl Simulator {
         if leaf_class == ancestor_class {
             return Some(leaf_sig.to_string());
         }
+        self.ancestor_spec_where(leaf_class, leaf_sig, &|parent| {
+            parent == ancestor_class || self.class_origin(parent) == ancestor_class
+        })
+    }
+
+    /// §8.25: the arguments that the class entry `entry` of an object has, which the class
+    /// `leaf_class` with `leaf_sig` is or extends. In an `L #(L #(B, 2), 3)` of a class `L
+    /// #(type T, int K) extends T`, those of the entry `L` are `B,2`, where `ancestor_spec`
+    /// takes the outer `L`. None when the chain has no such entry.
+    pub(super) fn entry_spec(
+        &self,
+        leaf_class: &str,
+        leaf_sig: &str,
+        entry: &str,
+    ) -> Option<String> {
+        if self.spec_entry_cow(leaf_class, leaf_sig) == entry {
+            return Some(leaf_sig.to_string());
+        }
+        self.ancestor_spec_where(leaf_class, leaf_sig, &|parent| parent == entry)
+    }
+
+    /// `ancestor_spec` for the first class entry above `leaf_class` that `is_wanted`.
+    fn ancestor_spec_where(
+        &self,
+        leaf_class: &str,
+        leaf_sig: &str,
+        is_wanted: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
         // Build the leaf's type-param bindings from its spec signature.
         let leaf_args = Self::split_spec_args(leaf_sig);
         let mut bindings: std::collections::HashMap<String, String> =
@@ -2188,6 +2253,7 @@ impl Simulator {
         // parameter (§8.25).
         let mut cur = self.spec_entry(leaf_class, leaf_sig);
         let mut guard = 0;
+        let mut fit = self.class_up(&cur, sizes_base).is_some();
         loop {
             guard += 1;
             if guard > 64 {
@@ -2236,19 +2302,37 @@ impl Simulator {
                 }
                 nm.to_string()
             };
-            let has_proj = cd
+            // §8.25: the `G #(A + 1)` in `extends X #(G #(A + 1))` with the value of `A`. The
+            // running method can have an `A` of its own, so no name of this class stays.
+            let bind_nested = |text: &str| -> String {
+                let value = |p: &String| match name_arg(p) {
+                    v if v.starts_with('-') => format!("({v})"),
+                    v => v,
+                };
+                let params = cd.param_order.iter().map(|p| (p.clone(), value(p)));
+                let bound = Self::carry_spec_arg_names(text, &params.collect());
+                self.canonicalize_spec_frag(&bound)
+            };
+            let names = cd.param_order.iter().filter(|_| fit);
+            let args: Vec<String> = names.map(|p| name_arg(p)).collect();
+            fit = fit && self.args_fit(cd, &args);
+            let by_text = cd
                 .extends_type_args
                 .iter()
-                .any(|t| Self::spec_projection(t).is_some());
+                .any(|t| Self::spec_projection(t).is_some() || t.contains("$bits("));
             let parent_args: Vec<String> =
-                if !has_proj && cd.extends_args.len() == cd.extends_type_args.len() {
+                if !by_text && cd.extends_args.len() == cd.extends_type_args.len() {
                     cd.extends_args
                         .iter()
-                        .map(|e| {
+                        .zip(&cd.extends_type_args)
+                        .map(|(e, text)| {
                             if let crate::ast::expr::ExprKind::Ident(h) = &e.kind {
                                 if h.path.len() == 1 && h.path[0].selects.is_empty() {
                                     return name_arg(&h.path[0].name.name);
                                 }
+                            }
+                            if text.contains("#(") {
+                                return bind_nested(text);
                             }
                             // An EXPRESSION extends-arg (`extends Base#(N * 3)`)
                             // must be evaluated with this class's bindings — the
@@ -2260,12 +2344,20 @@ impl Simulator {
                                     ptab.insert(k.clone(), Self::signed_i64_value(n));
                                 }
                             }
+                            // §11.3.1: with a real operand the value can be a real one.
+                            if let Some(text) = self.real_operation(&cd.name, e, &bindings) {
+                                return text;
+                            }
                             if let Some(n) =
                                 super::elaborate::const_eval_class_param_i64(e, Some(&ptab))
                             {
-                                return n.to_string();
+                                // One that can be wrong only tells bases apart.
+                                let is_own = self.names_own(&cd.name, e);
+                                return format!("{}{n}", if is_own { "" } else { "<unknown>" });
                             }
-                            self.expr_to_spec_fragment(e).unwrap_or_default()
+                            let vector = fit.then(|| self.bound_vector(text, cd, &args)).flatten();
+                            let text = vector.or_else(|| self.expr_to_spec_fragment(e));
+                            text.unwrap_or_else(|| "<unknown>".to_string())
                         })
                         .collect()
                 } else {
@@ -2293,6 +2385,8 @@ impl Simulator {
                             && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                         v.push(if is_name {
                             name_arg(t)
+                        } else if t.contains("#(") {
+                            bind_nested(t)
                         } else {
                             // A parametric type or value fragment: `logic[(W-1):0]`
                             // or `(W*2)` in an `extends` clause. Substitute this
@@ -2305,13 +2399,7 @@ impl Simulator {
                                     sub = Self::replace_ident_token(&sub, p, binding);
                                 }
                             }
-                            if let Some(folded) = self.fold_vector_frag_ranges(&sub) {
-                                folded
-                            } else if let Some(folded) = self.fold_const_spec_text(&sub) {
-                                folded
-                            } else {
-                                sub
-                            }
+                            self.fold_spec_arg_text(&sub).unwrap_or(sub)
                         });
                     }
                     v
@@ -2339,7 +2427,7 @@ impl Simulator {
                     None => a,
                 })
                 .collect();
-            if parent == ancestor_class || self.class_origin(&parent) == ancestor_class {
+            if is_wanted(&parent) {
                 return Some(parent_args.join(","));
             }
             // Update bindings for the parent class.
@@ -2385,32 +2473,19 @@ impl Simulator {
         if !s.contains(target) || target.is_empty() {
             return s.to_string();
         }
-        let mut out = String::new();
-        let bytes = s.as_bytes();
-        let t_len = target.len();
-        let mut i = 0;
-        while i < bytes.len() {
-            if i + t_len <= bytes.len() && &s[i..i + t_len] == target {
-                let prev_ok = if i == 0 {
-                    true
-                } else {
-                    let b = bytes[i - 1];
-                    !(b.is_ascii_alphanumeric() || b == b'_')
-                };
-                let next_ok = if i + t_len == bytes.len() {
-                    true
-                } else {
-                    let b = bytes[i + t_len];
-                    !(b.is_ascii_alphanumeric() || b == b'_')
-                };
-                if prev_ok && next_ok {
-                    out.push_str(replacement);
-                    i += t_len;
-                    continue;
-                }
-            }
-            out.push(bytes[i] as char);
-            i += 1;
+        let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let mut out = String::with_capacity(s.len());
+        // §5.9: a name in a string literal is text.
+        let (mut quoted, mut escaped) = (false, false);
+        for part in s.split_inclusive(|c| !in_name(c)) {
+            let name = part.trim_end_matches(|c| !in_name(c));
+            let end = &part[name.len()..];
+            let is_param = name == target && !quoted;
+            out.push_str(if is_param { replacement } else { name });
+            out.push_str(end);
+            let is_text = escaped && name.is_empty();
+            quoted ^= end == "\"" && !is_text;
+            escaped = quoted && end == "\\" && !is_text;
         }
         out
     }
@@ -2447,6 +2522,9 @@ impl Simulator {
 
     pub(super) fn canonicalize_spec_frag(&self, frag: &str) -> String {
         let frag_norm = frag.trim();
+        if let Some(value) = Self::real_spec_value(frag_norm) {
+            return Self::real_spec_arg(value);
+        }
         // §8.25, §23.10: a type argument naming the instance's parameters
         // (`logic [u6.TW-1:0]`, see `subst_instance_params`).
         if frag_norm.contains('.')
@@ -2698,7 +2776,9 @@ impl Simulator {
         }
         let lexical = self.lexical_value_spec();
         let signature = |class: &str| match &lexical {
-            Some((base, sig)) if base == class => sig.clone(),
+            Some((base, sig)) if base == class || self.spec_entry_cow(base, sig) == class => {
+                sig.clone()
+            }
             Some((base, sig)) => self.ancestor_spec(base, sig, class).unwrap_or_default(),
             None => String::new(),
         };
@@ -2707,7 +2787,9 @@ impl Simulator {
         if let Some(index) = definition.param_order.iter().position(|n| n == name)
             && let Some(argument) = arguments.get(index).filter(|a| !a.trim().is_empty())
         {
-            return number(argument).map(|v| self.fit_class_value_param(definition, name, v, None));
+            let real = || Self::real_spec_value(argument.trim()).map(Value::from_f64);
+            let value = number(argument).or_else(real);
+            return value.map(|v| self.fit_class_value_param(definition, name, v, None));
         }
         if let Some((_, Some(initializer))) =
             definition.param_defaults.iter().find(|(n, _)| n == name)
@@ -2742,7 +2824,8 @@ impl Simulator {
             for (index, parameter) in definition.param_order.iter().enumerate() {
                 if let Some(argument) = arguments.get(index).filter(|a| !a.trim().is_empty()) {
                     supplied.push(parameter.as_str());
-                    if let Some(value) = number(argument) {
+                    let whole = || self.spec_number_i64(argument).map(Self::signed_i64_value);
+                    if let Some(value) = number(argument).or_else(whole) {
                         parameters.insert(parameter.clone(), value);
                     }
                 }
@@ -2914,9 +2997,15 @@ impl Simulator {
             && (frag.contains("$clog2(")
                 || frag.contains("$signed(")
                 || frag.contains("$unsigned("));
+        // §5.7.2: a point between digits is one of a real number, not of a path.
+        let digit = |c: Option<&u8>| c.is_some_and(u8::is_ascii_digit);
+        let is_real = |i: usize| i > 0 && digit(b.get(i - 1)) && digit(b.get(i + 1));
+        let mut points = (0..b.len()).filter(|&i| b[i] == b'.');
+        let has_real = points.clone().any(is_real);
         if (has_dollar && !allowed_sys)
-            || b.iter()
-                .any(|&c| matches!(c, b'.' | b'"' | b'?' | b'#' | b'[' | b'{'))
+            || !points.all(is_real)
+            || (b.contains(&b'?') && !has_real)
+            || b.iter().any(|&c| matches!(c, b'"' | b'#' | b'[' | b'{'))
             || Self::has_xz_literal(b)
         {
             return None;
@@ -2949,10 +3038,21 @@ impl Simulator {
         folded
     }
 
+    /// The specialization argument `text`, a vector type or a value, with its
+    /// constant expressions folded; None when one does not fold.
+    fn fold_spec_arg_text(&self, text: &str) -> Option<String> {
+        self.fold_vector_frag_ranges(text).or_else(|| {
+            let sized = self.subst_type_param_bits(text);
+            self.fold_const_spec_text(sized.as_deref().unwrap_or(text))
+        })
+    }
+
     /// A `bit`/`logic`/`reg` vector fragment whose packed range bounds are
     /// constant expressions, with each bound folded to a decimal; None when
     /// every bound is already a number or one does not fold.
-    fn fold_vector_frag_ranges(&self, frag: &str) -> Option<String> {
+    pub(super) fn fold_vector_frag_ranges(&self, frag: &str) -> Option<String> {
+        let sized = self.subst_type_param_bits(frag);
+        let frag = sized.as_deref().unwrap_or(frag);
         let kw = ["bit", "logic", "reg"]
             .into_iter()
             .find(|k| frag.starts_with(k))?;
@@ -2967,7 +3067,7 @@ impl Simulator {
         }
         let mut out = head.to_string();
         let mut rest = &frag[open..];
-        let mut changed = false;
+        let mut changed = sized.is_some();
         while let Some(body) = rest.strip_prefix('[') {
             let close = body.find(']')?;
             let (l, r) = body[..close].split_once(':')?;
@@ -2977,7 +3077,16 @@ impl Simulator {
                     return Some(t.to_string());
                 }
                 changed = true;
-                self.fold_const_spec_text(t)
+                // §11.6.1: at 64 bits, `~3'd5 % 13` is negative.
+                let (e, params) = self.const_spec_expr(t)?;
+                let mut sized = e.clone();
+                if !self.put_text_order(self.writing_class(), &mut sized) {
+                    return None;
+                }
+                let read = &mut |e: &Expression| Some(eval_const_expr_val_env(e, &params));
+                let n = value_of(sized, read)
+                    .or_else(|| super::elaborate::const_eval_class_param_i64(&e, Some(&params)))?;
+                Some(n.to_string())
             };
             let (l, r) = (bound(l)?, bound(r)?);
             out.push_str(&format!("[{l}:{r}]"));
@@ -3023,6 +3132,162 @@ impl Simulator {
         hit.then_some(out)
     }
 
+    /// Whether the class entry `class` itself declares `name` as a parameter, a constant or
+    /// a property.
+    pub(super) fn class_declares(&self, class: &str, name: &str) -> bool {
+        self.module.classes.get(class).is_some_and(|cd| {
+            cd.param_defaults.iter().any(|(n, _)| n == name)
+                || cd.param_order.iter().any(|n| n == name)
+                || cd.properties.contains_key(name)
+                || cd.static_properties.contains(name)
+        })
+    }
+
+    /// The class entry whose parameter or constant `name` a method of the entry `context`
+    /// sees, where an object can have another value under that name (`hidden_params`). None
+    /// when the method sees a property of that name.
+    pub(super) fn hidden_param_owner<'a>(
+        &'a self,
+        context: &'a str,
+        name: &str,
+    ) -> Option<&'a str> {
+        if !self.class_member_names().hidden_params.contains(name) {
+            return None;
+        }
+        let mut scopes = self.class_parameter_scopes(context).into_iter();
+        let owner = scopes.find(|class| self.class_declares(class, name))?;
+        let definition = self.module.classes.get(owner)?;
+        let is_param = definition.param_defaults.iter().any(|(n, _)| n == name);
+        is_param.then_some(owner)
+    }
+
+    /// §8.13, §8.25, §23.9: the value that the parameter or constant `name` of the running
+    /// method's class has, where a class below that one in the object declares the name
+    /// again: the object has only the value of the latter. None when no class does, when the
+    /// method sees a property of that name, and when the value isn't a number or a string that
+    /// the specialization has, as that of a function in an argument of `extends`.
+    pub(super) fn hidden_param_value(&mut self, name: &str) -> Option<Value> {
+        let context = self.class_context_stack.last()?.as_ref()?;
+        let owner = self.hidden_param_owner(context, name)?;
+        let handle = (*self.this_stack.last()?)?;
+        let mut class = self.heap.get(handle)?.as_ref()?.class_name.as_str();
+        while class != owner && !self.class_declares(class, name) {
+            class = self.module.classes.get(class)?.extends.as_deref()?;
+        }
+        if class == owner {
+            return None;
+        }
+        let owner = owner.to_string();
+        self.class_parameter_value(&owner, name)
+            .or_else(|| self.class_literal_parameter(&owner, name))
+    }
+
+    /// §6.12, §6.16, §8.25: the string or real number that the specialization of the running
+    /// method gives the parameter `name` of the class entry `owner`, or else its default.
+    /// None when that is no literal.
+    fn class_literal_parameter(&mut self, owner: &str, name: &str) -> Option<Value> {
+        let definition = self.module.classes.get(owner)?.clone();
+        let (base, args) = self.lexical_value_spec()?;
+        let is_own = base == owner || self.spec_entry_cow(&base, &args) == owner;
+        let args = match is_own {
+            true => args,
+            false => self.ancestor_spec(&base, &args, owner)?,
+        };
+        let index = definition.param_order.iter().position(|n| n == name);
+        let args = Self::split_spec_args(&args);
+        let argument = index.and_then(|index| args.get(index));
+        match argument.map(|argument| argument.trim()) {
+            Some("") | None => {
+                let mut defaults = definition.param_defaults.iter();
+                let default = defaults.find(|(n, _)| n == name)?.1.as_ref()?;
+                matches!(default.kind, ExprKind::StringLiteral(_)).then(|| self.eval_expr(default))
+            }
+            Some(arg) => self.literal_spec_arg(arg),
+        }
+    }
+
+    /// §6.12, §6.16: the value of the specialization argument `arg` when that is a string or
+    /// a real number. None for any other.
+    pub(super) fn literal_spec_arg(&mut self, arg: &str) -> Option<Value> {
+        match arg.starts_with('"') {
+            true => self.eval_spec_arg_fragment(arg, None),
+            false => Self::real_spec_value(arg).map(Value::from_f64),
+        }
+    }
+
+    /// §11.3.1: the value, as an argument, of an operation `e` in the `extends` of `class`
+    /// that reads a real parameter, with the arguments `bindings` of `class`. None for any
+    /// other expression or a type, and when a name in it has no value here.
+    fn real_operation(
+        &self,
+        class: &str,
+        e: &Expression,
+        bindings: &std::collections::HashMap<String, String>,
+    ) -> Option<String> {
+        let is_operation = matches!(
+            e.kind,
+            ExprKind::Unary { .. }
+                | ExprKind::Binary { .. }
+                | ExprKind::Paren(_)
+                | ExprKind::Conditional { .. }
+        );
+        if !is_operation || !self.names_own(class, e) {
+            return None;
+        }
+        let mut names = Vec::new();
+        Self::arg_names(e, &mut names);
+        let mut has_real = false;
+        let mut values: HashMap<String, Value> = HashMap::default();
+        for name in names {
+            let text = bindings.get(&name)?;
+            let real = Self::real_spec_value(text).map(Value::from_f64);
+            has_real |= real.is_some();
+            let value = real.or_else(|| self.eval_spec_number(text, true))?;
+            values.insert(name, value);
+        }
+        let value = has_real.then(|| eval_const_expr_val_env(e, &values))?;
+        (!value.has_xz()).then(|| Self::value_spec_arg(&value, false))
+    }
+
+    /// §5.7.2: the real number `value` as an argument of a specialization. A whole one has
+    /// a point too: `3` is an integer, and a parameter without a type divides it as one.
+    pub(super) fn real_spec_arg(value: f64) -> String {
+        let text = value.to_string();
+        match text.contains('.') || !value.is_finite() {
+            true => text,
+            false => text + ".0",
+        }
+    }
+
+    /// §5.7.2: the value of the argument `arg` when that is a real number, as
+    /// `real_spec_arg` writes it or with a blank after the sign, as in the text of a
+    /// nested `G #(-R)`. None for any other, also for an integer.
+    pub(super) fn real_spec_value(arg: &str) -> Option<f64> {
+        let number = arg.strip_prefix('-').unwrap_or(arg).trim_start();
+        let value: f64 = number.contains('.').then(|| number.parse().ok())??;
+        Some(if arg.starts_with('-') { -value } else { value })
+    }
+
+    /// §8.13, §8.25: the value of the class parameter `name` in the running method, as the
+    /// interpreter reads it: that of `hidden_param_value`, or else the one that the object
+    /// was built with, which an argument of `extends` can have from a function. Without an
+    /// object, that of the specialization.
+    pub(super) fn running_param_value(&mut self, name: &str) -> Option<Value> {
+        if let Some(v) = self.hidden_param_value(name) {
+            return Some(v);
+        }
+        if let Some(Some(handle)) = self.this_stack.last() {
+            let shadowed = self.shadowed_prop_key(name, false);
+            let key = shadowed.as_deref().unwrap_or(name);
+            let object = self.heap.get(*handle).and_then(Option::as_ref);
+            if let Some(v) = object.and_then(|o| o.read_prop(key)) {
+                return Some(v.clone());
+            }
+        }
+        self.scoped_param_value(name)
+            .or_else(|| self.resolve_value_param_from_spec(name))
+    }
+
     /// The parameter value in the executing lexical scope: a class parameter
     /// first, otherwise the module constant resolved through its instance.
     pub(super) fn scoped_param_value(&self, name: &str) -> Option<Value> {
@@ -3054,6 +3319,21 @@ impl Simulator {
 
     #[inline(never)]
     pub(super) fn fold_const_spec_text(&self, text: &str) -> Option<String> {
+        let (e, params) = self.const_spec_expr(text)?;
+        // §11.3.1: with a real operand (`4.0 + 1`) the value can be a real one.
+        let mut has_real = params.values().any(|v| v.is_real);
+        Self::walk_operands(&e, &mut |e| has_real |= Self::signed_real(e).is_some());
+        if has_real {
+            let value = eval_const_expr_val_env(&e, &params);
+            if !value.has_xz() {
+                return Some(Self::value_spec_arg(&value, false));
+            }
+        }
+        super::elaborate::const_eval_class_param_i64(&e, Some(&params)).map(|n| n.to_string())
+    }
+
+    /// The constant expression `text`, and the values of the parameters that it names.
+    fn const_spec_expr(&self, text: &str) -> Option<(Expression, HashMap<String, Value>)> {
         // Literals, operators, and parameters in the executing lexical scope.
         let literal_only = |e: &Expression| -> bool {
             fn walk(e: &Expression, ok_name: &dyn Fn(&str) -> bool) -> bool {
@@ -3061,7 +3341,9 @@ impl Simulator {
                     ExprKind::Number(__n)
                         if matches!(
                             &**__n,
-                            NumberLiteral::Integer { .. } | NumberLiteral::UnbasedUnsized(_)
+                            NumberLiteral::Integer { .. }
+                                | NumberLiteral::Real(_)
+                                | NumberLiteral::UnbasedUnsized(_)
                         ) => true,
                     ExprKind::Ident(_) => {
                         spec_operand_name(e).is_some_and(|n| ok_name(&n))
@@ -3140,7 +3422,7 @@ impl Simulator {
                 hit.clone()
             } else {
                 let parsed = Self::parse_const_spec_expr(text).or_else(|| {
-                    (text.contains('$') || text.contains("'("))
+                    (text.contains(['$', '.']) || text.contains("'("))
                         .then(|| Self::parse_spec_arg_expr(text))
                         .flatten()
                 });
@@ -3201,8 +3483,7 @@ impl Simulator {
             };
             ptab.insert(n, v);
         }
-        let v = super::elaborate::const_eval_class_param_i64(&init, Some(&ptab))?;
-        Some(v.to_string())
+        Some((init, ptab))
     }
 
     /// The decimal value of a constant expression whose only names are
@@ -3603,12 +3884,16 @@ impl Simulator {
             if let Some(v) = bound_of(d) {
                 return Some(v);
             }
-            // A specialized default (`type B = box#(T)`) follows the earlier
-            // parameters it names.
+            // A specialized default (`type B = box#(T)`) or a vector one
+            // (`type T = logic [W-1:0]`) follows the earlier parameters it
+            // names.
             let mut out = d.to_string();
-            if d.contains('#') {
+            if d.contains(['#', '[']) {
                 for (j, p) in earlier.iter().enumerate() {
                     out = Self::replace_ident_token(&out, p, bound[j].trim());
+                }
+                if let Some(folded) = self.fold_vector_frag_ranges(&out) {
+                    out = folded;
                 }
             }
             return Some(out);
@@ -3619,6 +3904,11 @@ impl Simulator {
             .find(|(n, _)| n == pname)?
             .1
             .as_ref()?;
+        // A real number with a sign, `-0.5`, is no expression to fold: without its text,
+        // a parameter after it had no place in the signature.
+        if let Some(value) = Self::signed_real(init) {
+            return Some(Self::real_spec_arg(value));
+        }
         match &init.kind {
             ExprKind::Number(_) | ExprKind::StringLiteral(_) => {
                 return self.expr_to_spec_fragment(init);
@@ -3717,6 +4007,25 @@ impl Simulator {
             return None;
         }
         super::elaborate::const_eval_i64_with_params(init, Some(&ptab)).map(|n| n.to_string())
+    }
+
+    /// §5.7.2, §11.4.3: the value of the real literal `e` with any signs and parentheses
+    /// around it (`-0.5`, `-(1.0)`). None for any other expression.
+    pub(super) fn signed_real(e: &Expression) -> Option<f64> {
+        use crate::ast::expr::{NumberLiteral, UnaryOp};
+        match &e.kind {
+            ExprKind::Number(number) => match **number {
+                NumberLiteral::Real(value) => Some(value),
+                _ => None,
+            },
+            ExprKind::Paren(inner) => Self::signed_real(inner),
+            ExprKind::Unary { op, operand } => match op {
+                UnaryOp::Minus => Self::signed_real(operand).map(|value| -value),
+                UnaryOp::Plus => Self::signed_real(operand),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// `$bits(<named type>)` for `param_default_fragment`: the typedef
@@ -3862,6 +4171,30 @@ impl Simulator {
         Some((name, value.trim()))
     }
 
+    /// Whether the arguments `active` and `own` of `class` name one
+    /// specialization, as far as `own` tells: a type argument of a `new` can
+    /// lose its own `#(...)` there (`box` for `box #(4)`).
+    pub(super) fn same_spec_args(&self, class: &str, active: &str, own: &str) -> bool {
+        if active == own {
+            return true;
+        }
+        let bare = |sig: &str| {
+            let mut out = String::with_capacity(sig.len());
+            let mut depth = 0u32;
+            for c in self.canonicalize_spec_sig(class, sig).chars() {
+                match c {
+                    '#' => {}
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    c if depth == 0 && !c.is_whitespace() => out.push(c),
+                    _ => {}
+                }
+            }
+            out
+        };
+        bare(active) == bare(own)
+    }
+
     pub(super) fn canonicalize_spec_sig(&self, class_name: &str, sig: &str) -> String {
         let ctx = self.class_context_stack.last().and_then(|c| c.as_deref());
         let Some(ctx) = ctx else {
@@ -4001,10 +4334,21 @@ impl Simulator {
             let typed = order.get(i).is_some_and(|p| {
                 self.value_param_integral_context(class_name, p).is_some()
             });
-            typed
-                .then(|| self.fold_const_spec_frag(f.trim(), true))
-                .flatten()
-                .unwrap_or_else(|| self.canonicalize_spec_frag(f))
+            let folded = typed.then(|| self.fold_const_spec_frag(f.trim(), true)).flatten();
+            let text = folded.unwrap_or_else(|| self.canonicalize_spec_frag(f));
+            // §8.25: `2` and `2.0` are one value of a parameter that has a type.
+            match order.get(i) {
+                Some(param) if typed => {
+                    let real = Self::real_spec_value(&text);
+                    let whole = real.and_then(|_| self.spec_number_i64(&text));
+                    self.fit_number(cd, param, whole.map_or(text, |n| n.to_string()))
+                }
+                Some(param) if super::type_width_consts::is_real_param(cd, param) => {
+                    let value = self.eval_spec_number(&text, true).filter(|v| !v.has_xz());
+                    value.map_or(text, |v| Self::real_spec_arg(v.to_f64()))
+                }
+                _ => text,
+            }
         };
         // Resolve each provided fragment: if it is the bare name of the
         // parameter at its own position and that param has a default,
@@ -4444,29 +4788,193 @@ impl Simulator {
     }
 
     /// Phase 2: the interned specialization id for a concrete instance's spec
-    /// `(base, sig)` (0 when unspecialized / unparameterized). Called at every
+    /// `(base, sig)` (0 when unspecialized / unparameterized, except for a class
+    /// that extends a specialization: see `fixed_base_spec_id`). Called at every
     /// plan / skip / fast-call lookup so a parameterized class's caches are keyed
     /// per specialization — two specializations of the same method never share a
     /// compiled plan. The common (non-parameterized) path always returns 0 and is
     /// untouched.
     pub(super) fn instance_spec_id(&mut self, handle: usize) -> u32 {
+        let id = self.known_spec_id(handle);
+        if self.call_is_open(handle) {
+            self.intern_spec_id((String::new(), id.to_string()))
+        } else {
+            id
+        }
+    }
+
+    /// `instance_spec_id` for what is kept of a method that `class` declares:
+    /// 0 when no parameter is in reach of the class, whose method then has the
+    /// same types, and one compiled body, for every object.
+    pub(super) fn method_spec_id(&mut self, handle: usize, class: &str) -> u32 {
+        let id = self.instance_spec_id(handle);
+        if id == 0 {
+            return 0;
+        }
+        let sees_params = match self.classes_that_see_params.get(class) {
+            Some(&sees) => sees,
+            None => {
+                let sees = self.class_sees_params(class, 0);
+                self.classes_that_see_params.insert(class.to_string(), sees);
+                sees
+            }
+        };
+        if sees_params { id } else { 0 }
+    }
+
+    /// Whether `class`, a class it extends or one around it has parameters.
+    fn class_sees_params(&self, class: &str, depth: usize) -> bool {
+        let Some(cd) = self.get_class_def(class) else {
+            return true;
+        };
+        depth > 64
+            || !cd.param_order.is_empty()
+            || !cd.type_param_names.is_empty()
+            || [&cd.extends, &cd.enclosing]
+                .into_iter()
+                .flatten()
+                .any(|next| self.class_sees_params(next, depth + 1))
+    }
+
+    /// `instance_spec_id` without the mark of an open object: the id of the
+    /// object's `spec`, else of what its type parameters are bound to, else of
+    /// the specialization that its class extends. For the handle 0 it is that of
+    /// the running specialization. It is 0 when there is none of these.
+    fn known_spec_id(&mut self, handle: usize) -> u32 {
         let spec = if handle != 0 {
-            self.heap
-                .get(handle)
-                .and_then(|o| o.as_ref())
-                .and_then(|inst| inst.spec().cloned())
+            let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+                return 0;
+            };
+            match (inst.spec(), inst.bindings_id()) {
+                (Some(spec), _) => Some(spec.clone()),
+                (None, None) => {
+                    let class = inst.layout.as_deref().map(|l| l.class_id.0 as usize);
+                    return match class.and_then(|c| self.fixed_base_spec_ids.get(c)) {
+                        Some(Some(id)) => *id,
+                        _ => self.intern_fixed_base_spec(handle),
+                    };
+                }
+                (None, Some(0)) => return self.intern_bindings_id(handle),
+                (None, Some(id)) => return id,
+            }
         } else {
             self.current_spec.clone()
         };
         let Some(spec) = spec else {
             return 0;
         };
+        self.intern_spec_id(spec)
+    }
+
+    /// The name of the specialization `sig` of `class`, which its objects share.
+    pub(super) fn shared_spec(&self, class: &str, sig: &str) -> std::rc::Rc<(String, String)> {
+        let mut known = self.object_specs.borrow_mut();
+        if let Some(spec) = known.get(class).and_then(|specs| specs.get(sig)) {
+            return spec.clone();
+        }
+        let spec = std::rc::Rc::new((class.to_string(), sig.to_string()));
+        let specs = known.entry(class.to_string()).or_default();
+        specs.insert(sig.to_string(), spec.clone());
+        spec
+    }
+
+    /// The id of the specialization `spec`, a new one the first time.
+    fn intern_spec_id(&mut self, spec: (String, String)) -> u32 {
         if let Some(&id) = self.compiled_spec_intern.get(&spec) {
             return id;
         }
         let next = self.compiled_spec_intern.len() as u32 + 1; // 0 reserved
         self.compiled_spec_intern.insert(spec, next);
         next
+    }
+
+    /// `fixed_base_spec_id` of the class of `handle`, kept by its layout.
+    #[cold]
+    fn intern_fixed_base_spec(&mut self, handle: usize) -> u32 {
+        let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+            return 0;
+        };
+        let class = inst.class_name.clone();
+        let slot = inst.layout.as_deref().map(|l| l.class_id.0 as usize);
+        let id = self.fixed_base_spec_id(&class);
+        if let Some(slot) = slot {
+            if self.fixed_base_spec_ids.len() <= slot {
+                self.fixed_base_spec_ids.resize(slot + 1, None);
+            }
+            self.fixed_base_spec_ids[slot] = Some(id);
+        }
+        id
+    }
+
+    /// §8.13, §8.25: the id of an object of `class`, a class without
+    /// parameters. It is 0 unless the class extends a specialization, such as
+    /// `class e extends b #(int)`: the methods it inherits depend on that one,
+    /// so that `class f extends b #(byte)` can't share their compiled bodies.
+    fn fixed_base_spec_id(&mut self, class: &str) -> u32 {
+        // `fixer` is the class whose `extends` clause has the arguments, and
+        // `base` the specialization, which fixes those of its own bases.
+        let mut fixer = class.to_string();
+        let base = loop {
+            if self.class_is_parameterized(&fixer) {
+                return 0;
+            }
+            let Some(base) = self.get_class_def(&fixer).and_then(|cd| cd.extends.clone()) else {
+                return 0;
+            };
+            if self.class_is_parameterized(&base) {
+                break base;
+            }
+            fixer = base;
+        };
+        let origin = self.class_origin(&base).to_string();
+        let sig = match self.static_receiver_spec(&fixer, &origin) {
+            Some((_, sig)) => sig,
+            None => format!("^{fixer}"),
+        };
+        // The arguments are names of the scope that declares `fixer`.
+        let cd = self.get_class_def(&fixer);
+        let scope = [
+            self.module.class_decl_pkg.get(&fixer).map(|p| p.as_str()),
+            cd.and_then(|c| c.declaring_module.as_deref()),
+            cd.and_then(|c| c.enclosing.as_deref()),
+        ]
+        .map(|s| s.unwrap_or(""))
+        .join("|");
+        // The leading `^` keeps this apart from an object of the base itself.
+        self.intern_spec_id((format!("^{origin}|{scope}"), sig))
+    }
+
+    /// §8.25: the id of an object with bound type parameters but no `spec`,
+    /// such as an `inner #(T)` built in a method of `outer #(type T)`, from
+    /// what its parameters are bound to. All such objects shared the id 0,
+    /// and with it the method bodies compiled for the first one.
+    #[cold]
+    fn intern_bindings_id(&mut self, handle: usize) -> u32 {
+        use std::fmt::Write;
+        let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+            return 0;
+        };
+        let mut types: Vec<_> = inst.type_bindings().iter().collect();
+        types.sort_unstable();
+        let mut sig = String::new();
+        for (n, t) in types {
+            let _ = write!(sig, "{n}={t};");
+        }
+        let class = inst.class_name.to_string();
+        let names = self.instance_value_param_names(&class);
+        let values = self.instance_value_params(handle);
+        for (n, v) in &values {
+            let _ = write!(sig, "{n}={v};");
+        }
+        // The leading `=` keeps this apart from every real signature.
+        let id = self.intern_spec_id((format!("={class}"), sig));
+        // A constructor's early steps run before every value is in place.
+        if values.len() == names.len()
+            && let Some(inst) = self.heap.get_mut(handle).and_then(|o| o.as_mut())
+        {
+            inst.set_bindings_id(id);
+        }
+        id
     }
 
     /// §8.25: derive the per-specialization signature of an ANCESTOR class
@@ -4492,17 +5000,170 @@ impl Simulator {
             return None;
         }
         let inst = self.heap.get(handle)?.as_ref()?;
-        if self.class_origin(&inst.class_name) == origin {
+        // One of the bases of the object can be another specialization of its class.
+        let is_base = self.is_dep_class(origin) && self.extends_entry(&inst.class_name, declaring);
+        if !is_base && self.class_origin(&inst.class_name) == origin {
             return None;
         }
-        if let Some((base, sig)) = inst.spec() {
-            let inherited = self.ancestor_spec(base, sig, origin)?;
+        // An object built by another one's initializer has its parameters
+        // bound but often no `spec`.
+        let bound;
+        let spec = match inst.spec() {
+            Some(s) => Some(s),
+            None => {
+                bound = self.bound_instance_spec(inst);
+                bound.as_ref()
+            }
+        };
+        let outer;
+        let spec = match spec {
+            None if is_base => {
+                outer = self.static_receiver_spec(&inst.class_name, origin)?;
+                Some(&outer)
+            }
+            spec => spec,
+        };
+        if let Some((base, sig)) = spec {
+            let inherited = match is_base {
+                true => self.entry_spec(base, sig, declaring)?,
+                false => self.ancestor_spec(base, sig, origin)?,
+            };
             return Some((
                 origin.to_string(),
                 self.canonicalize_spec_sig(origin, &inherited),
             ));
         }
         self.static_receiver_spec(&inst.class_name, origin)
+    }
+
+    /// §8.14, §8.25: the class entry of the object `handle` that the reference `e`, declared
+    /// as a specialization of `class`, sees. An `N #(N #(B, 5), 6)` of a class `N #(type T,
+    /// int M) extends T` has two entries of `N`, and the inner one can have the plain name.
+    /// That is the entry of the declared arguments. In a declaration without any inside the
+    /// class it is the running method's, and where they are unknown, or name none that the
+    /// object has, its first one. `class` itself when it has one entry for all arguments.
+    pub(super) fn seen_entry(&self, handle: usize, e: &Expression, class: String) -> String {
+        // `this` and `super` are entries already, as the running method's class is one.
+        let is_own = Self::plain_ident_name(e).is_some_and(|n| n == "this" || n == "super");
+        if is_own || matches!(e.kind, ExprKind::This) || !self.is_dep_class(&class) {
+            return class;
+        }
+        let Some(object) = self.heap.get(handle).and_then(|o| o.as_ref()) else {
+            return class;
+        };
+        let object = object.class_name.as_str();
+        // An element of a collection has the type that the collection is declared with.
+        let mut e = e;
+        while let ExprKind::Index { expr, .. } | ExprKind::Paren(expr) = &e.kind {
+            e = expr;
+        }
+        // The name can be that of a typedef or of a type parameter, as a formal's is.
+        let spec_of = |t: &str| {
+            let spec = self.extract_spec_from_string(t);
+            spec.or_else(|| self.resolve_typedef_spec(t))
+        };
+        // First, as a static method has no object to find its class's properties by.
+        let declared = self.property_spec(e).or_else(|| {
+            let of = self.cast_dest_declared_type(e)?;
+            spec_of(&of).or_else(|| spec_of(&self.resolve_type_param_binding(&of)?))
+        });
+        let declared = declared.or_else(|| {
+            let name = Self::plain_ident_name(e)?;
+            let of = self.module.var_decl_types.get(&name)?;
+            let DataType::TypeReference { name, .. } = of else {
+                return None;
+            };
+            let spec = self.spec_from_typedef_dt(of);
+            spec.or_else(|| self.resolve_typedef_spec(&name.name.name))
+        });
+        let entry = match declared {
+            Some((base, sig)) if base == class => {
+                Some(self.spec_entry(&base, &self.canonicalize_spec_sig(&base, &sig)))
+            }
+            Some(_) => None,
+            None => self
+                .lexical_class()
+                .and_then(|c| self.specialization_above(&c, &class).map(str::to_string)),
+        };
+        entry
+            .filter(|entry| entry == object || self.extends_entry(object, entry))
+            .or_else(|| self.own_class_entry(handle, &class))
+            .unwrap_or(class)
+    }
+
+    /// §8.9, §8.25: the specialization that the property `e` is declared with: one of the
+    /// running method's class, one of an object, whose arguments a type parameter there
+    /// stands for, or a static one named through its class (`C::s`). None when `e` is no
+    /// property or its type no specialization of a class that extends its own parameter.
+    pub(super) fn property_spec(&self, e: &Expression) -> Option<(String, String)> {
+        if self.dep_names.is_empty() {
+            return None;
+        }
+        // The last name of `e`, the class that it is looked up in and the object, if any.
+        let class_of = |object: Option<usize>| {
+            let object = self.heap.get(object?)?.as_ref()?;
+            Some(object.class_name.to_string())
+        };
+        let mut is_own = false;
+        let (name, class, object) = match &e.kind {
+            ExprKind::MemberAccess(m) => {
+                let object = self.eval_handle_expr(&m.expr);
+                (&m.member.name, class_of(object), object)
+            }
+            ExprKind::Ident(h) => {
+                let (last, path) = h.path.split_last()?;
+                let name = &last.name.name;
+                match path {
+                    [] => {
+                        // §23.9: a local hides the property.
+                        is_own = !(self.local_stack.last()).is_some_and(|f| f.contains_key(name))
+                            && self.dyn_name_lookup_innermost(name).is_none();
+                        let class = self.lexical_class().filter(|_| is_own);
+                        (name, class, self.this_stack.last().copied().flatten())
+                    }
+                    [c] if self.class_scope_head(&c.name.name, name, last.scoped) => {
+                        let class = self.resolve_typeref_class_name_str(&c.name.name);
+                        (name, class, None)
+                    }
+                    _ => {
+                        let object = self.eval_handle_expr(&Self::path_prefix(h, path.len()));
+                        (name, class_of(object), object)
+                    }
+                }
+            }
+            _ => return None,
+        };
+        let class = class?;
+        let classes = &self.module.classes;
+        let above = std::iter::successors(Some(&class), |c| classes.get(*c)?.extends.as_ref());
+        let declares =
+            |c: &&String| (classes.get(*c)).is_some_and(|cd| cd.properties.contains_key(name));
+        let owner = above.take(64).find(declares)?;
+        let owner_def = classes.get(owner)?;
+        let declared = owner_def.properties.get(name)?.type_name.as_deref()?;
+        let bound = object.and_then(|handle| {
+            let object = self.heap.get(handle)?.as_ref()?;
+            let of_base = self.ancestor_type_param_binding(handle, owner, declared);
+            of_base.or_else(|| object.type_bindings().get(declared).cloned())
+        });
+        let running = || self.resolve_type_param_binding(declared).filter(|_| is_own);
+        let bound = bound.or_else(running);
+        let named = bound.as_deref().unwrap_or(declared);
+        let spec = self.extract_spec_from_string(named);
+        let spec = spec.or_else(|| self.resolve_typedef_spec(named));
+        let spec = spec.or_else(|| {
+            let args = owner_def.property_type_args.get(name)?;
+            let sig = self.spec_sig_for_args_of(object, named, Some(args))?;
+            Some((named.to_string(), sig))
+        });
+        spec.filter(|(class, _)| self.is_dep_class(class))
+    }
+
+    /// Whether the class entry `class` extends the entry `base`, directly or not.
+    fn extends_entry(&self, class: &str, base: &str) -> bool {
+        let up = |name: &&str| self.module.classes.get(*name)?.extends.as_deref();
+        let above = std::iter::successors(up(&class), up);
+        above.take(64).any(|name| name == base)
     }
 
     pub(super) fn static_receiver_spec(
@@ -4558,12 +5219,22 @@ impl Simulator {
                         .filter(|a| Self::spec_projection(a).is_none())
                     {
                         let a = arg.trim();
-                        Some(
-                            carried
-                                .get(a)
-                                .cloned()
-                                .unwrap_or_else(|| Self::carry_spec_arg_names(a, &carried)),
-                        )
+                        Some(carried.get(a).cloned().unwrap_or_else(|| {
+                            // A vector's bounds and a value (`(J+1)`) may name
+                            // the parameters too.
+                            if a.contains(['[', '(']) && !a.contains("#(") && !a.contains('"') {
+                                let mut s = a.to_string();
+                                for (p, b) in &carried {
+                                    s = Self::replace_ident_token(&s, p, b);
+                                }
+                                // One that names none keeps its own spelling,
+                                // which has its width: `(-8'd5)`.
+                                if s != a || a.contains("$bits(") {
+                                    return self.fold_spec_arg_text(&s).unwrap_or(s);
+                                }
+                            }
+                            Self::carry_spec_arg_names(a, &carried)
+                        }))
                     } else if let Some(arg) = cd.extends_type_args.get(i) {
                         // `BASE#[i]`: the argument of this class's binding of
                         // its base type parameter, else the parent's default.
@@ -4829,7 +5500,11 @@ impl Simulator {
         active.is_none_or(|cd| cd.name != own.name).then_some(scope)
     }
 
+    /// Whether the active specialization is one of `class` or of a class that
+    /// extends it. A specialization is named by its declared class, `class`
+    /// may be the entry made for one (`res<virtual bus_if>`).
     pub(super) fn current_spec_relates_to(&self, class: &str) -> bool {
+        let class = self.class_origin(class);
         self.current_spec.as_ref().is_some_and(|(b, s)| {
             // §8.25. A virtual-interface property can give the active
             // specialization its own elaborated class entry.
@@ -5567,7 +6242,59 @@ impl Simulator {
         None
     }
 
+    /// §6.20.4, §8.25: the class constant `prop` as the running object holds
+    /// it. Read where no specialization of its class is active, in a
+    /// constraint or in a method of a class that extends `C #(7)`, the
+    /// shared cell has the value of the default specialization. None for
+    /// any other static.
+    fn object_class_constant(&self, start_class: &str, prop: &str) -> Option<Value> {
+        // The usual read, in a method of the class whose specialization is
+        // active: its shared cell has the value. A class entry made for one
+        // binding (`G<C>` of `class G #(type T) extends T`) has a base that
+        // `G` itself lacks, so the chain below decides for it.
+        if let Some((b, _)) = &self.current_spec
+            && b == start_class
+            && b.as_bytes().last() != Some(&b'>')
+        {
+            return None;
+        }
+        let this = self.this_stack.last().copied().flatten()?;
+        let inst = self.heap.get(this)?.as_ref()?;
+        // Every read in a class without parameters ends here.
+        if self
+            .instance_meta_id(inst)
+            .is_some_and(|id| !self.class_meta_chain_params(id))
+        {
+            return None;
+        }
+        let v = inst.get_unslotted_prop(prop)?;
+        let is_const = |cd: &super::elaborate::ElaboratedClass| {
+            cd.param_defaults.iter().any(|(n, _)| n == prop)
+        };
+        let declares = |cd: &super::elaborate::ElaboratedClass| {
+            is_const(cd) || cd.properties.contains_key(prop)
+        };
+        let cd = self.class_up(start_class, declares)?;
+        // The object has one value per name: the class must be the only one
+        // of its chain that declares it.
+        let sole = self
+            .class_up(&inst.class_name, declares)
+            .is_some_and(|c| c.name == cd.name)
+            && cd
+                .extends
+                .as_deref()
+                .is_none_or(|e| self.class_up(e, declares).is_none());
+        let active = self.current_spec.as_ref().is_some_and(|(b, _)| {
+            self.class_is_a(self.class_origin(b), self.class_origin(&cd.name))
+        });
+        (is_const(cd) && sole && !active && self.class_chain_is_parameterized(&cd.name))
+            .then(|| v.clone())
+    }
+
     pub(super) fn class_static_get(&mut self, start_class: &str, prop: &str) -> Option<Value> {
+        if let Some(v) = self.object_class_constant(start_class, prop) {
+            return Some(v);
+        }
         // A bare-scope read (`db::cnt`) binds the default specialization
         // (see `bind_bare_scope_spec`): same cell as `db#()::cnt`, with
         // its initializers run.
@@ -5575,6 +6302,35 @@ impl Simulator {
         let v = self.class_static_get_inner(start_class, prop);
         self.restore_bare_scope_spec(saved);
         v
+    }
+
+    /// §8.25: the arguments of `class` with which a constant that it declares
+    /// is evaluated for the cell `head` (`C#16`), where `class` isn't the
+    /// class of the active specialization itself. They are those that the
+    /// active specialization gives `class` as an ancestor of its class, and
+    /// otherwise the ones that the cell is kept for: a method of `class G
+    /// extends C #(16)` runs without a specialization, and a `class G #(type
+    /// T) extends T` records the base of its default type. None for a cell
+    /// without arguments and for that of the default specialization: they
+    /// hold the elaborated value.
+    fn constant_cell_sig(&self, head: &str, class: &str) -> Option<String> {
+        if let Some((b, sig)) = &self.current_spec
+            && let origin = self.class_origin(b)
+            && origin != class
+            && self.class_is_a(origin, class)
+            && let Some(asig) = self.ancestor_spec(origin, sig, class)
+        {
+            return Some(asig);
+        }
+        let mut sig = head.split_once('#')?.1;
+        // A class of a module with several instances has cells for each.
+        if self.any_multi_modclass()
+            && let Some(inst) = self.modclass_static_inst(class)
+        {
+            sig = sig.strip_suffix(inst.as_str())?.strip_suffix('@')?;
+        }
+        let default = self.default_spec_sig(class);
+        (!sig.is_empty() && default.as_deref() != Some(sig)).then(|| sig.to_string())
     }
 
     fn class_static_get_inner(&mut self, start_class: &str, prop: &str) -> Option<Value> {
@@ -5635,11 +6391,7 @@ impl Simulator {
                     self.class_context_stack.pop();
                     v
                 } else if pd_expr.is_some()
-                    && let Some((b, sig)) = self.current_spec.clone()
-                    && let origin = self.class_origin(&b)
-                    && origin != decl_class
-                    && self.class_is_a(&origin, decl_class)
-                    && let Some(asig) = self.ancestor_spec(&origin, &sig, decl_class)
+                    && let Some(asig) = self.constant_cell_sig(head, decl_class)
                 {
                     // §8.25 / §8.13: a constant declared by an ANCESTOR of
                     // the active specialization (`Derived#(10)::LP` with
@@ -5708,7 +6460,7 @@ impl Simulator {
                         self.class_context_stack.push(Some(decl_class.to_string()));
                         self.this_stack.push(None);
                         self.push_local_frame(frame);
-                        let v = self.eval_expr(&pd);
+                        let v = self.eval_named_class_param(decl_class, prop, &pd);
                         self.pop_local_frame();
                         self.this_stack.pop();
                         self.class_context_stack.pop();

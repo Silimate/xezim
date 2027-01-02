@@ -92,7 +92,9 @@ impl Simulator {
         {
             let leaf = &name.name.name;
             if let Some((class, _)) = group.rsplit_once("::") {
-                if let Some(bound) = owner.and_then(|h| self.obj_type_param(h, class, leaf)) {
+                let bound =
+                    owner.and_then(|h| Some(self.type_at(h, self.obj_type_param(h, class, leaf)?)));
+                if let Some(bound) = bound {
                     if self.concrete_type_real(&bound) {
                         return SampleType::Real;
                     }

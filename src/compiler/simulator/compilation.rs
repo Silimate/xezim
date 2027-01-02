@@ -158,7 +158,11 @@ impl Simulator {
                 class_metadata!(self.module.packed_struct_fields, insert_if_absent(k, || v));
             }
         }
+        let deferred = self.module.deferred_param_exprs.clone();
+        self.settle_type_args();
         self.sanitize_class_hierarchy();
+        self.declare_type_width_consts();
+        self.collect_new_targets();
         // Answers memoized before the hierarchy was final do not hold.
         self.has_method_cache.borrow_mut().clear();
         self.init_two_state_struct_members();
@@ -785,6 +789,7 @@ impl Simulator {
                         )
                         .and_then(Self::bounded_queue_capacity)
                     }),
+                    self.class_is_parameterized(&cd.name),
                 ));
             }
         }
@@ -843,8 +848,18 @@ impl Simulator {
             class_metadata!(self.module.assoc_key_struct_types, entry(store)).or_insert(dt);
         }
         self.register_struct_member_collections();
-        for (name, is_assoc, width, is_str, is_queue, shape, declared_dims, elem_type, capacity) in
-            static_cols
+        for (
+            name,
+            is_assoc,
+            width,
+            is_str,
+            is_queue,
+            shape,
+            declared_dims,
+            elem_type,
+            capacity,
+            is_per_spec,
+        ) in static_cols
         {
             // A variable outside the class keeps its own shape.
             let outer_variable = self.module.var_decl_types.get(&name).is_some()
@@ -874,10 +889,13 @@ impl Simulator {
                 class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
                 class_metadata!(self.module.arrays, entry(name.clone())).or_insert((0, 63, width));
                 // §7.4.5, §8.9: so do rows that are collections themselves
-                // (`static int q[$][$]`).
+                // (`static int q[$][$]`). §8.25: each specialization has a
+                // store of its own, which finds its shape in the class. With
+                // one under the bare name, a method's `q[i][j] = v` went there.
                 if let Some(shape) = &shape
                     && shape.dims.len() >= 2
                     && !outer_variable
+                    && !is_per_spec
                 {
                     class_metadata!(self.module.coll_shapes, entry(name.clone()))
                         .or_insert_with(|| shape.clone());
@@ -1299,7 +1317,8 @@ impl Simulator {
         // precedes initial processes, including a typedef whose only effect
         // is a constructor registering its shared instance. Class-local
         // aliases of a generic class are resolved only under a concrete spec.
-        let mut referenced = self.referenced_class_typedefs.clone();
+        let typedefs = self.referenced_class_typedefs.iter();
+        let mut referenced: Vec<_> = typedefs.map(|(_, dt)| dt.clone()).collect();
         for cd in self.module.classes.values() {
             if !self.class_is_parameterized(&cd.name) {
                 referenced.extend(cd.typedef_targets.values().cloned());
@@ -1365,7 +1384,6 @@ impl Simulator {
 
         // Evaluate parameter expressions whose initializers contained function
         // calls and were deferred by the elaborator.
-        let deferred: Vec<(String, Expression)> = self.module.deferred_param_exprs.clone();
         self.in_const_param_eval = true;
         for (pname, expr) in deferred {
             let v = self.eval_expr(&expr);

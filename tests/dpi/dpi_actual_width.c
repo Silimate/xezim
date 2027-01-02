@@ -9,6 +9,8 @@ int dpi_echo_td(int v) { return v; }
 int dpi_echo_u16(const svBitVecVal *v) { return (int)(v[0] & 0xffff); }
 int dpi_echo_b16(const svBitVecVal *v) { return (int)(v[0] & 0xffff); }
 int dpi_echo_l16(const svLogicVecVal *v) { return (int)(v[0].aval & 0xffff); }
+int dpi_echo_w(const svBitVecVal *v) { return (int)(v[0] & 0x1ff); }
+int dpi_echo_pair(const svBitVecVal *v) { return (int)(v[0] & 0xfff); }
 int dpi_echo_dflt(int v) { return v; }
 int dpi_add2(int a, int b) { return a + b; }
 svBit dpi_echo_bit(svBit v) { return v; }

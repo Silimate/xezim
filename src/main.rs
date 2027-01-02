@@ -4833,7 +4833,7 @@ suppressed but the explicit SDF annotation still applies."
                     }
                     std::process::exit(1);
                 }
-                xezim::static_array_bounds::record_static_array_bounds(&_defs, &mut elab);
+                xezim::record_source_details(&_defs, &mut elab);
                 if !elab.elab_system_tasks.is_empty() {
                     // Arguments were folded by elaboration. Avoid constructing
                     // a runtime for the whole design just to format them.

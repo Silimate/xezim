@@ -125,11 +125,12 @@ use serde::ser::{SerializeSeq, Serializer};
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
 // §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
+// §8.25: ClassInstanceExtra::is_open, ProcessContext::static_open, Simulator::has_open_objects.
 // §9.4.3, §14.13: Simulator::cond_waiter_polled and ::cond_waiter_checks.
 // §8.25: the widths of properties per specialization are no longer saved.
 // §16.5.1: a sampled-value function saves its samples, no longer the values of the slot.
 // §16.9.3: SampledWatch::scope, Simulator::default_clockings, BlockClock in ::sampled_site_clock.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xc8";
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xc9";
 
 #[derive(Default)]
 struct Session {
@@ -1084,6 +1085,12 @@ impl Simulator {
             else {
                 continue;
             };
+            // The objects of one specialization share its name, as before.
+            let spec = self.heap.get(handle).and_then(|o| o.as_deref()?.spec());
+            let spec = spec.map(|(class, sig)| self.shared_spec(class, sig));
+            if let Some(Some(inst)) = self.heap.get_mut(handle).filter(|_| spec.is_some()) {
+                inst.set_spec(spec);
+            }
             let mut chain: Vec<Arc<crate::compiler::elaborate::ElaboratedClass>> = Vec::new();
             let mut cur: Option<&str> = Some(cn.as_str());
             while let Some(name) = cur {
@@ -1381,6 +1388,9 @@ impl Simulator {
         self.class_value_param_names.borrow_mut().clear();
         self.decl_type_memo.clear();
         self.decl_type_memo_gen = self.type_tables_gen;
+        self.named_formals.clear();
+        self.fixed_base_spec_ids.clear();
+        self.classes_that_see_params.clear();
         *self.elem_struct_memo.borrow_mut() = (self.type_tables_gen, HashMap::default());
         self.type_clone_rows_count.set(0);
         self.param_table_rows_copied.set(0);
@@ -1824,6 +1834,7 @@ checkpoint_state!(
     has_static_class_arrays,
     has_extra_class_colls,
     has_modclass,
+    has_open_objects,
     heap,
     hint_key_scratch,
     hint_string_pool,

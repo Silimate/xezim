@@ -286,7 +286,7 @@ impl Simulator {
         let spec = key
             .split_once("::")
             .and_then(|(head, _)| head.split_once('#'))
-            .map(|(b, sig)| (b.to_string(), sig.to_string()));
+            .map(|(b, sig)| self.shared_spec(b, sig));
         let mut inst = ClassInstance::shell(decl, String::new());
         inst.set_spec(spec);
         let h = self.heap.push(Some(Box::new(inst)));
@@ -468,7 +468,12 @@ impl Simulator {
                 .find(|(bindings, _)| bindings == inst.type_bindings())?;
             props.get(prop).cloned()
         };
-        if let Some(su) = cached(&inst.class_name) {
+        // An open object can have the bindings of one that isn't.
+        let class: std::borrow::Cow<str> = match inst.is_open() {
+            true => format!("{} open", inst.class_name).into(),
+            false => inst.class_name.as_str().into(),
+        };
+        if let Some(su) = cached(&class) {
             return Some(su);
         }
         let owners = self.prop_owners(&inst.class_name);
@@ -481,7 +486,7 @@ impl Simulator {
             && !cd.static_collections.iter().any(|(name, ..)| name == prop)
             && !cd.static_fixed_arrays.iter().any(|(name, ..)| name == prop)
         {
-            scoped_key = inst.spec().map(|(_, sig)| format!("{}#({sig})", inst.class_name));
+            scoped_key = inst.spec().map(|(_, sig)| format!("{class}#({sig})"));
             if let Some(su) = scoped_key.as_deref().and_then(cached) {
                 return Some(su);
             }
@@ -493,10 +498,10 @@ impl Simulator {
             Some(su) => su,
             None => self.class_prop_struct_uncached(handle, prop)?,
         });
-        let key = scoped_key.as_deref().unwrap_or(inst.class_name.as_str());
+        let key = scoped_key.unwrap_or_else(|| class.into_owned());
         self.aggregate_type_work[0].set(self.aggregate_type_work[0].get() + 1);
         let mut cache = self.class_prop_struct_cache.borrow_mut();
-        let entries = cache.entry(key.to_string()).or_default();
+        let entries = cache.entry(key).or_default();
         let index = entries
             .iter()
             .position(|(bindings, _)| bindings == inst.type_bindings())
@@ -617,7 +622,7 @@ impl Simulator {
                     if !cd.type_param_names.is_empty()
                         && let Some(DataType::Struct(b)) = self
                             .bind_type_params_in(&DataType::Struct(su.clone()), &|n| {
-                                self.obj_type_param(handle, cn, n)
+                                Some(self.type_at(handle, self.obj_type_param(handle, cn, n)?))
                             })
                     {
                         return Some(b);
@@ -713,6 +718,31 @@ impl Simulator {
         self.fold_scoped_type_text(&out, &[]).unwrap_or(out)
     }
 
+    /// §6.20.3, §8.25: the binding `b` of a type parameter of `cd`. If it is
+    /// a declared default and a vector, the value parameters its range names
+    /// (`type T = logic [W-1:0]`) take their values in `inst`.
+    pub(super) fn sized_type_default(
+        &self,
+        inst: &ClassInstance,
+        cd: &super::elaborate::ElaboratedClass,
+        b: String,
+    ) -> String {
+        let mut defaults = cd.type_param_defaults.iter();
+        let Some((tp, _)) = defaults.find(|(_, d)| b.contains('[') && d.trim() == b) else {
+            return b;
+        };
+        if inst.is_open() || self.type_arg_is_unplaced(&cd.name, tp, &b) {
+            return b;
+        }
+        let mut out = b.clone();
+        for p in &cd.param_order {
+            if let Some(v) = inst.get_unslotted_prop(p).and_then(|v| v.to_i64()) {
+                out = Self::replace_ident_token(&out, p, &v.to_string());
+            }
+        }
+        self.fold_vector_frag_ranges(&out).unwrap_or(b)
+    }
+
     /// The CONCRETE type name a property's declared type denotes on this
     /// instance.
     ///
@@ -731,6 +761,13 @@ impl Simulator {
     /// the leaf's bindings alone found nothing, so `T data` kept the width of
     /// `T`'s default type in every derived class (§8.25, §6.20.2).
     pub(super) fn class_prop_type_name(&self, handle: usize, prop: &str) -> Option<String> {
+        let name = self.bound_prop_type_name(handle, prop)?;
+        Some(self.type_at(handle, name))
+    }
+
+    /// `class_prop_type_name` of any object, open or not. In an open one the
+    /// type can be a default in place of an argument that is not known.
+    fn bound_prop_type_name(&self, handle: usize, prop: &str) -> Option<String> {
         let inst = self.heap.get(handle)?.as_ref()?;
         let (owner, prop) = prop
             .rsplit_once("::")
@@ -763,6 +800,7 @@ impl Simulator {
                             {
                                 return None;
                             }
+                            let b = self.sized_type_default(inst, cd, b);
                             return Some(self.own_params_in_scoped_type(handle, chain[0], b));
                         }
                         // `extends comp_base` with the argument left out:
@@ -774,7 +812,7 @@ impl Simulator {
                             .type_param_defaults
                             .iter()
                             .find(|(n, _)| n == tn)
-                            .map(|(_, d)| d.trim().to_string())
+                            .map(|(_, d)| self.sized_type_default(inst, cd, d.trim().into()))
                             .filter(|d| !d.is_empty() && !cd.type_param_names.contains(d));
                     }
                     return inst.type_bindings().get(tn.as_str()).cloned();
@@ -890,7 +928,7 @@ impl Simulator {
             return None;
         }
         let b = self.resolve_type_param_binding(&name.name.name)?;
-        let base = self.concrete_type_width(b.trim())?;
+        let base = self.width_here(b.trim())?;
         if dimensions.is_empty() {
             return Some(base);
         }
@@ -949,6 +987,7 @@ impl Simulator {
                     return inst.type_bindings().get(tp).cloned();
                 }
                 return Self::carried_type_binding(inst.type_bindings(), &buf[..n], k, tp)
+                    .map(|b| self.sized_type_default(inst, cd, b))
                     .or_else(|| inst.type_bindings().get(tp).cloned());
             }
             let e = cd.extends.as_deref()?;
@@ -1127,7 +1166,7 @@ impl Simulator {
         if !matches!(dt, DataType::Struct(_)) || !self.in_parameterized_class() {
             return None;
         }
-        self.bind_type_params_in(dt, &|n| self.resolve_type_param_binding(n))
+        self.bind_type_params_in(dt, &|n| self.binding_here(n))
     }
 
     /// Whether the executing method's object or specialization is that of a
@@ -1162,7 +1201,7 @@ impl Simulator {
         if !in_param_class {
             return None;
         }
-        let b = self.bind_type_params_in(dt, &|n| self.resolve_type_param_binding(n))?;
+        let b = self.bind_type_params_in(dt, &|n| self.binding_here(n))?;
         let spec = self.class_spec_value_params();
         let params = self.spec_param_env(&spec);
         let w = super::elaborate::resolve_type_width_env(
@@ -1250,7 +1289,7 @@ impl Simulator {
     /// `bit signed [7:0]`, a typedef name) is signed.
     pub(super) fn bound_type_is_signed(&self, b: &str) -> bool {
         matches!(b, "byte" | "shortint" | "int" | "longint" | "integer")
-            || b.split_whitespace().nth(1) == Some("signed")
+            || b.split([' ', '[']).nth(1) == Some("signed")
             || self
                 .module
                 .typedef_types
@@ -5838,6 +5877,16 @@ impl Simulator {
         base: &Expression,
         index: &Expression,
     ) -> Option<ClassAggRef> {
+        self.class_packed_elem_slot(base, index).flatten()
+    }
+
+    /// `class_packed_elem_ref`, with an inner `None` for an index outside the declared
+    /// range of the property, which selects nothing (§11.5.1).
+    pub(super) fn class_packed_elem_slot(
+        &mut self,
+        base: &Expression,
+        index: &Expression,
+    ) -> Option<Option<ClassAggRef>> {
         if self.no_class_objects() {
             return None;
         }
@@ -5858,16 +5907,21 @@ impl Simulator {
         self.packed_element_at(handle, prop, shape, idx)
     }
 
+    /// The element `idx` of the packed property `prop`, declared with `shape`. The inner
+    /// `None` is an index outside the declared range; the outer one is a stored value
+    /// whose width the shape doesn't describe.
     fn packed_element_at(
         &self,
         handle: usize,
         prop: String,
         shape: (u32, u32, i64, i64),
         idx: i64,
-    ) -> Option<ClassAggRef> {
+    ) -> Option<Option<ClassAggRef>> {
         let (elem_w, total, left, right) = shape;
         if idx < left.min(right) || idx > left.max(right) {
-            return None;
+            // A value of another width has more bits than the range tells.
+            let stored = self.heap.get(handle)?.as_ref()?.read_prop(&prop)?;
+            return (stored.width == total).then_some(None);
         }
         // `[1:0]` puts index 1 at the MS end; an ascending `[0:1]` puts index 0
         // there instead (§7.4.1).
@@ -5881,7 +5935,7 @@ impl Simulator {
             return None;
         }
         let two_state = self.class_prop_two_state(handle, &prop);
-        Some(ClassAggRef::Packed {
+        Some(Some(ClassAggRef::Packed {
             handle,
             prop,
             off,
@@ -5889,7 +5943,7 @@ impl Simulator {
             total,
             two_state,
             signed: false,
-        })
+        }))
     }
 
     /// §7.4.1 / §6.18: followed through typedef aliases, does a declaration
@@ -8524,7 +8578,7 @@ impl Simulator {
                 let idx = self.vm_struct_cell_inner(cell.index?)?;
                 if field.is_empty() {
                     let shape = self.class_prop_packed_shape(handle, prop)?;
-                    return self.packed_element_at(handle, prop.to_string(), shape, idx);
+                    return self.packed_element_at(handle, prop.to_string(), shape, idx).flatten();
                 }
                 let su = self.class_prop_struct(handle, prop)?;
                 let mut sels: Vec<_> = field

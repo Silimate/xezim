@@ -948,7 +948,22 @@ impl Simulator {
                 EdgeKind::AnyEdge => None,
             })
             .collect();
-        let first = *edges.first()?;
+        // Without an inferred clock: the first edge that a leading reset
+        // branch doesn't test.
+        let mut tested = Vec::new();
+        let mut stmt = body;
+        while let StatementKind::SeqBlock { stmts, .. } = &stmt.kind
+            && let [only] = &stmts[..]
+        {
+            stmt = only;
+        }
+        if let StatementKind::If { condition, .. } = &stmt.kind {
+            self.collect_sva_signal_ids(condition, &mut tested);
+        }
+        let first = *edges
+            .iter()
+            .find(|(_, id)| !tested.contains(id))
+            .or(edges.first())?;
         let named = self.signals_named_in(body);
         edges.retain(|(_, id)| !named.contains(id));
         let only = match edges[..] {
@@ -1291,7 +1306,7 @@ impl Simulator {
             // an `always_comb` or continuous assignment writing one at time
             // 0 tells the two apart, and copying such a memory is not free.
             let leaf = name.rsplit(['.', ':']).next().unwrap_or_default();
-            if !names.contains(leaf.split('[').next().unwrap_or_default()) {
+            if !names.contains(name.as_ref()) && !names.contains(leaf.split('[').next().unwrap_or_default()) {
                 continue;
             }
             if let Some(v) = self.signal_table.get(id) {
@@ -1775,7 +1790,20 @@ impl Simulator {
             *self.activation_scope.borrow_mut() = Some(b.scope.clone());
             if let Some(clock) = self.block_clock(&b.resolved_sensitivities, &b.stmt) {
                 self.record_sampled_sites(&b.stmt, clock);
+                let start = self.sampled_watches.len();
                 self.scan_sampled_stmt(&b.stmt);
+                // §9.4.2.3: a guarded edge samples only where its guard holds.
+                let event = b
+                    .resolved_sensitivities
+                    .iter()
+                    .find(|s| s.signal_id == clock.signal && !matches!(s.edge, EdgeKind::AnyEdge));
+                if let Some(guard) = event.and_then(|s| s.iff.as_deref()) {
+                    for watch in &mut self.sampled_watches[start..] {
+                        if watch.clk_id == clock.signal && watch.clock_events.is_empty() {
+                            watch.clock_guard = Some(guard.clone());
+                        }
+                    }
+                }
             }
         }
         for (st, scope, events) in std::mem::take(&mut self.proc_sampled_blocks) {
@@ -2556,6 +2584,7 @@ impl Simulator {
             clk_id,
             edge,
             clock_events,
+            clock_guard: None,
             sig_id,
             expr: operand.clone(),
             hist: std::collections::VecDeque::new(),
@@ -3033,6 +3062,10 @@ impl Simulator {
         let outermost_pass = !self.in_edge_block;
         if self.event_measure {
             self.event_phase += 1; // flop SAMPLE phase
+        }
+        // §9.4.2.3: capture a guarded assertion event before NBA updates.
+        if self.has_guarded_assertion_clock {
+            self.note_sva_edges();
         }
         // §16.9.3 sampled-value histories advance FIRST — a waiter
         // continuation resumed on this same clock edge reads the

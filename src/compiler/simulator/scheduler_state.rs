@@ -28,6 +28,10 @@ pub(super) struct NbaSlow {
     pub(super) specialization: Option<(String, String)>,
     /// §10.10: captured elements of a whole unpacked-array assignment.
     pub(super) elements: Option<Vec<Value>>,
+    /// §7.2.1, §10.4.2: the captured value of an unpacked struct with queue,
+    /// dynamic or associative members, as a pattern, and the statement that
+    /// frees it after the store.
+    pub(super) struct_pattern: Option<Box<(Expression, Option<Statement>)>>,
     pub(super) lhs: Option<Expression>,
     /// §6.21: persistent-store key when the target is a `static` subroutine
     /// local, resolved AT SCHEDULE TIME.
@@ -343,6 +347,11 @@ pub(super) struct SuspendedProc {
     /// original delay has transpired (original_time <= self.time), the process
     /// continues immediately (LRM §9.7).
     pub(super) original_delay_expiry: Option<u64>,
+    /// §9.7: the event control the process was waiting on when suspended.
+    /// `resume()` re-arms it (with baselines refreshed to the values at
+    /// resume, so a trigger during suspension is lost) instead of running
+    /// the continuation past the wait.
+    pub(super) event_waiter: Option<Box<EventWaiter>>,
 }
 
 /// §9.7 `process::await()`: a process blocked waiting for another's termination.
@@ -768,7 +777,27 @@ pub(in crate::compiler) struct MetaClaim {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) enum InstanceEventKeys {
     One((usize, String)),
-    Any(Vec<(usize, String)>),
+    /// The class events of a list with several terms (§9.4.2). The process
+    /// can also be parked for the list's other terms; whichever wakes first
+    /// ends the others (`end_linked_wait`). Empty for a list whose events all
+    /// have signals.
+    Linked(Vec<(usize, String)>),
+}
+
+/// The terms of an event list, by what each is waited for with
+/// (`Simulator::event_list_plan`).
+#[derive(Default)]
+pub(super) struct EventListPlan {
+    /// Events without a signal.
+    pub(super) keys: Vec<(usize, String)>,
+    /// The same with an `iff` guard.
+    pub(super) guarded: Vec<((usize, String), Expression)>,
+    /// Signals, and events that have one.
+    pub(super) sens: Vec<Sensitivity>,
+    /// Changes of values that have no signal.
+    pub(super) conds: Vec<Expression>,
+    /// That the null handles whose events the list names refer to an object.
+    pub(super) receivers: Vec<Expression>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -776,6 +805,9 @@ pub(super) struct InstanceEventWaiter {
     pub(super) key: InstanceEventKeys,
     pub(super) pid: usize,
     pub(super) continuation: ProcCont,
+    /// §9.4.2.3: the `iff` condition of the event control. A trigger while it
+    /// is false leaves the process parked.
+    pub(super) guard: Option<Expression>,
 }
 
 /// The parked `@ev` waiters on class-member events, indexed by event and by
@@ -788,6 +820,8 @@ pub(super) struct InstanceEventWaiters {
     pub(super) entries: BTreeMap<u64, InstanceEventWaiter>,
     by_key: HashMap<(usize, String), std::collections::BTreeSet<u64>>,
     by_pid: HashMap<usize, Vec<u64>>,
+    /// The processes parked with `InstanceEventKeys::Linked`.
+    linked: HashSet<usize>,
     next: u64,
 }
 
@@ -795,7 +829,7 @@ impl InstanceEventWaiters {
     fn keys_of(w: &InstanceEventWaiter) -> &[(usize, String)] {
         match &w.key {
             InstanceEventKeys::One(k) => std::slice::from_ref(k),
-            InstanceEventKeys::Any(ks) => ks,
+            InstanceEventKeys::Linked(ks) => ks,
         }
     }
 
@@ -805,7 +839,11 @@ impl InstanceEventWaiters {
         for k in Self::keys_of(&w) {
             self.by_key.entry(k.clone()).or_default().insert(seq);
         }
-        if !is_intra_nba_pid(w.pid) {
+        let linked = matches!(w.key, InstanceEventKeys::Linked(_));
+        if linked {
+            self.linked.insert(w.pid);
+        }
+        if linked || !is_intra_nba_pid(w.pid) {
             self.by_pid.entry(w.pid).or_default().push(seq);
         }
         self.entries.insert(seq, w);
@@ -813,6 +851,27 @@ impl InstanceEventWaiters {
 
     pub(super) fn contains_pid(&self, pid: usize) -> bool {
         self.by_pid.contains_key(&pid)
+    }
+
+    /// Is `pid` parked for a list of events with several terms?
+    #[inline]
+    pub(super) fn is_linked(&self, pid: usize) -> bool {
+        !self.linked.is_empty() && self.linked.contains(&pid)
+    }
+
+    /// The continuation `pid` runs once its event list occurs, the one that
+    /// `park_event_list` parks last.
+    pub(super) fn linked_continuation(&self, pid: usize) -> Option<ProcCont> {
+        if !self.is_linked(pid) {
+            return None;
+        }
+        let seq = self.by_pid.get(&pid)?.last()?;
+        self.entries.get(seq).map(|w| w.continuation.clone())
+    }
+
+    #[inline]
+    pub(super) fn any_linked(&self) -> bool {
+        !self.linked.is_empty()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -832,8 +891,7 @@ impl InstanceEventWaiters {
                 }
             }
         }
-        if !is_intra_nba_pid(w.pid)
-            && let Some(seqs) = self.by_pid.get_mut(&w.pid)
+        if let Some(seqs) = self.by_pid.get_mut(&w.pid)
         {
             seqs.retain(|&s| s != seq);
             if seqs.is_empty() {
@@ -844,6 +902,7 @@ impl InstanceEventWaiters {
 
     /// Drop every waiter of `pid` (the process was killed or disabled).
     pub(super) fn remove_pid(&mut self, pid: usize) {
+        self.linked.remove(&pid);
         let Some(seqs) = self.by_pid.remove(&pid) else {
             return;
         };
@@ -876,7 +935,7 @@ impl InstanceEventWaiters {
             if let Some(w) = self.entries.get_mut(seq) {
                 match &mut w.key {
                     InstanceEventKeys::One(k) => *k = to.clone(),
-                    InstanceEventKeys::Any(ks) => {
+                    InstanceEventKeys::Linked(ks) => {
                         for k in ks.iter_mut().filter(|k| *k == from) {
                             *k = to.clone();
                         }
@@ -887,11 +946,35 @@ impl InstanceEventWaiters {
         self.by_key.entry(to.clone()).or_default().extend(seqs);
     }
 
-    /// Remove and return, in parking order, every waiter on `key`.
-    pub(super) fn take_key(&mut self, key: &(usize, String)) -> Vec<(usize, ProcCont)> {
-        let Some(seqs) = self.by_key.remove(key) else {
+    /// The waiters on `key` that have an `iff` condition: their number, the
+    /// process and the condition.
+    pub(super) fn guards(&self, key: &(usize, String)) -> Vec<(u64, usize, Expression)> {
+        let Some(seqs) = self.by_key.get(key) else {
             return Vec::new();
         };
+        seqs.iter()
+            .filter_map(|&seq| {
+                let w = self.entries.get(&seq)?;
+                Some((seq, w.pid, w.guard.clone()?))
+            })
+            .collect()
+    }
+
+    /// Remove and return, in parking order, every waiter on `key` whose
+    /// number is not in `held`.
+    pub(super) fn take_key(
+        &mut self,
+        key: &(usize, String),
+        held: &[u64],
+    ) -> Vec<(usize, ProcCont)> {
+        let Some(mut seqs) = self.by_key.remove(key) else {
+            return Vec::new();
+        };
+        if !held.is_empty() {
+            let (kept, woken) = seqs.into_iter().partition(|seq| held.contains(seq));
+            seqs = woken;
+            self.by_key.insert(key.clone(), kept);
+        }
         let mut woken = Vec::with_capacity(seqs.len());
         for seq in seqs {
             if let Some(w) = self.entries.remove(&seq) {
@@ -926,7 +1009,7 @@ pub(super) const WHEEL_SIZE: usize = 4096;
 
 /// Prefix of the hidden per-clocking-input sample mirror signals (§14.13).
 /// Not expressible in SV source, so it can never collide with a user name.
-pub(super) const CB_SAMPLE_PREFIX: &str = "__xz_cbsample.";
+pub(in crate::compiler) const CB_SAMPLE_PREFIX: &str = "__xz_cbsample.";
 
 /// §14.5: the hidden clocking names of the operand samples of a clockvar
 /// bound to an expression (`__xz_cbop.sum.0`), and the unresolvable net name

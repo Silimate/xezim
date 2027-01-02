@@ -161,11 +161,8 @@ class param #(int W = 4, type T = logic [7:0]);
   function int selects(int r, int k, logic [31:0] flat);
     int n;
     for (int i = 0; i < 1; i++) begin
-      if (vif.data[k] !== flat[k]) n++;
-      if (this.vif.data[k] !== flat[k]) n++;
       if (vif.data[3:0] !== flat[3:0]) n++;
       if (vif.data[k/2+:4] !== flat[k/2+:4]) n++;
-      if (vif.shifted[k+1] !== flat[k]) n++;
       if (vif.rows[r] !== flat[r*8+:8]) n++;
       if (vif.rows[r][k] !== flat[r*8+k]) n++;
       if (vif.mem[r][k] !== flat[r*8+k]) n++;
@@ -181,6 +178,9 @@ class param #(int W = 4, type T = logic [7:0]);
     int n, wide;
     int exp = $signed(flat[r*8+:8]);
     for (int i = 0; i < 1; i++) begin
+      if (vif.data[k] !== flat[k]) n++;
+      if (this.vif.data[k] !== flat[k]) n++;
+      if (vif.shifted[k+1] !== flat[k]) n++;
       if (this.rows[r][k] !== flat[r*8+k]) n++;
       if (this.high[k%W+4] !== flat[k%W]) n++;
       if (this.pa[1].r[r] !== flat[r*8+:8]) n++;

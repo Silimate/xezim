@@ -633,10 +633,10 @@ impl Simulator {
         }
         self.local_meta_reapplies += 1;
         let claims = std::mem::take(&mut self.local_meta_claims);
-        for (i, c) in claims.iter().enumerate().rev() {
-            if !self.local_meta_cache.contains_key(&c.name)
-                || claims[i + 1..].iter().any(|d| d.name == c.name)
-            {
+        // The names a later claim decided.
+        let mut decided: HashSet<&str> = HashSet::default();
+        for c in claims.iter().rev() {
+            if !self.local_meta_cache.contains_key(&c.name) || !decided.insert(&c.name) {
                 continue;
             }
             self.install_local_meta(&c.name, c.origin);
@@ -1261,13 +1261,6 @@ impl Simulator {
     }
 
     pub(super) fn class_of_var(&self, vname: &str) -> Option<String> {
-        // A class name IS its own class — `ClassName::static_prop` writes
-        // and reads route here with vname = the class name. Without this,
-        // `container::the_obj = new` fails to find the static cell and the
-        // write is silently lost.
-        if self.module.classes.contains_key(vname) {
-            return Some(vname.to_string());
-        }
         // Frame-local overlay first (see local_type_stack): the innermost
         // live frame's declaration wins over the shared global map.
         if let Some(c) = self.local_class_type_of(vname) {
@@ -1280,6 +1273,13 @@ impl Simulator {
                     return Some(c);
                 }
             }
+        }
+        // A class name IS its own class — `ClassName::static_prop` writes
+        // and reads route here with vname = the class name. Without this,
+        // `container::the_obj = new` fails to find the static cell and the
+        // write is silently lost.
+        if self.module.classes.contains_key(vname) {
+            return Some(vname.to_string());
         }
         // §23.9 / §6.21: a non-class formal or local of the active routine
         // (unless typed via an unresolved class type parameter resolved below)
@@ -2512,6 +2512,31 @@ impl Simulator {
         &self,
         arg: &Expression,
     ) -> Option<super::elaborate::TypeQueryDims> {
+        let (dt, mut udims) = self.operand_path_decl(arg)?;
+        if let DataType::TypeReference { name, .. } = &dt
+            && self.module.classes.contains_key(&name.name.name)
+        {
+            return None;
+        }
+        let inner = super::elaborate::type_query_dims_of(
+            &dt,
+            Some(&self.module.parameters),
+            Some(&self.module.typedefs),
+            Some(&self.module.typedef_types),
+        );
+        let unpacked = udims.len();
+        udims.extend(inner.dims);
+        Some(super::elaborate::TypeQueryDims {
+            dims: udims,
+            unpacked,
+            whole: inner.whole,
+            is_string: inner.is_string,
+        })
+    }
+
+    /// §11.6: walk a plain path using declarations only, even when
+    /// an intermediate class handle is null.
+    pub(super) fn operand_path_decl(&self, arg: &Expression) -> Option<(DataType, Vec<(i64, i64)>)> {
         fn path<'e>(e: &'e Expression, out: &mut Vec<&'e str>) -> Option<()> {
             match &e.kind {
                 ExprKind::Ident(h) => {
@@ -2546,7 +2571,7 @@ impl Simulator {
             if rest.is_empty() && !is_prop {
                 return None;
             }
-            (dt, udims)
+            (dt.into_owned(), udims)
         };
         for seg in rest {
             if !udims.is_empty() {
@@ -2554,25 +2579,7 @@ impl Simulator {
             }
             (dt, udims) = self.member_decl_type(&dt, seg)?;
         }
-        if let DataType::TypeReference { name, .. } = &dt
-            && self.module.classes.contains_key(&name.name.name)
-        {
-            return None;
-        }
-        let inner = super::elaborate::type_query_dims_of(
-            &dt,
-            Some(&self.module.parameters),
-            Some(&self.module.typedefs),
-            Some(&self.module.typedef_types),
-        );
-        let unpacked = udims.len();
-        udims.extend(inner.dims);
-        Some(super::elaborate::TypeQueryDims {
-            dims: udims,
-            unpacked,
-            whole: inner.whole,
-            is_string: inner.is_string,
-        })
+        Some((dt, udims))
     }
 
     /// §7.4.5, §20.7 (#1805): walk the declared types of an array-query operand
@@ -2949,7 +2956,8 @@ impl Simulator {
     pub(super) fn query_root_decl_type(
         &self,
         name: &str,
-    ) -> Option<(DataType, Vec<(i64, i64)>, bool)> {
+    ) -> Option<(std::borrow::Cow<'_, DataType>, Vec<(i64, i64)>, bool)> {
+        use std::borrow::Cow;
         let frames = match self.method_local_base.last() {
             Some(&base) => self.local_stack.get(base..).unwrap_or(&[]),
             None => &self.local_stack[..],
@@ -2960,27 +2968,24 @@ impl Simulator {
             .rev()
             .any(|m| m.contains_key(name) || m.contains_key(marker.as_str()));
         if in_frame {
-            if let Some(t) = self.local_typedef_type_of(name) {
-                return Some((
-                    self.module.typedef_types.get(&t)?.clone(),
-                    Vec::new(),
-                    false,
-                ));
+            if let Some(t) = self.local_typedef_type_of_ref(name) {
+                let dt = self.module.typedef_types.get(t)?;
+                return Some((Cow::Borrowed(dt), Vec::new(), false));
             }
             if let Some(c) = self.local_class_type_of(name) {
-                return Some((Self::class_type_ref(&c), Vec::new(), false));
+                return Some((Cow::Owned(Self::class_type_ref(&c)), Vec::new(), false));
             }
         } else if let Some(Some(ctx)) = self.class_context_stack.last()
             && let Some((dt, udims)) = self.class_property_decl_type(ctx, name)
         {
-            return Some((dt, udims, true));
+            return Some((Cow::Owned(dt), udims, true));
         }
         if let Some(dt) = self.module.var_decl_types.get(name) {
-            return Some((dt.clone(), Vec::new(), false));
+            return Some((Cow::Borrowed(dt), Vec::new(), false));
         }
         self.var_class_types
             .get(name)
-            .map(|c| (Self::class_type_ref(c), Vec::new(), false))
+            .map(|c| (Cow::Owned(Self::class_type_ref(c)), Vec::new(), false))
     }
 
     /// The declared type and unpacked dimensions of member `seg` of a value
@@ -3421,7 +3426,7 @@ impl Simulator {
         self.struct_capable_prop_names.get_or_init(|| {
             let mut set: HashSet<String> = HashSet::default();
             for cd in self.module.classes.values() {
-                for (name, dt) in &cd.property_types {
+                for (name, dt) in cd.property_types.iter() {
                     // A static of a class-local struct typedef (`typedef
                     // struct {..} e_t; static e_t one;` in a parameterized
                     // class) through the class chain first.
@@ -3435,7 +3440,7 @@ impl Simulator {
                         set.insert(name.clone());
                     }
                 }
-                for (name, sig) in &cd.properties {
+                for (name, sig) in cd.properties.iter() {
                     let Some(tn) = sig.type_name.as_ref() else {
                         continue;
                     };
@@ -3464,9 +3469,22 @@ impl Simulator {
     /// in front of the whole-struct copy of such a member: the design's
     /// struct types are fixed at run time, so the set is built once.
     pub(super) fn struct_member_name_possible(&self, member: &str) -> bool {
-        self.struct_typed_member_names
+        self.struct_member_names().0.contains(member)
+    }
+
+    /// §7.2, §7.4: could `member` name a member of an unpacked struct that
+    /// has unpacked dimensions?
+    pub(super) fn struct_array_member_possible(&self, member: &str) -> bool {
+        self.struct_member_names().1.contains(member)
+    }
+
+    /// The names of the members of unpacked structs that are unpacked
+    /// structs, and of those that have unpacked dimensions.
+    fn struct_member_names(&self) -> &(HashSet<String>, HashSet<String>) {
+        self.struct_member_names
             .get_or_init(|| {
                 let mut set: HashSet<String> = HashSet::default();
+                let mut arrays: HashSet<String> = HashSet::default();
                 let mut work: Vec<DataType> = Vec::new();
                 work.extend(self.module.typedef_types.values().cloned());
                 work.extend(self.module.var_decl_types.values().cloned());
@@ -3491,12 +3509,17 @@ impl Simulator {
                         if self.unpacked_struct_of(&m.data_type).is_some() {
                             set.extend(m.declarators.iter().map(|d| d.name.name.clone()));
                         }
+                        arrays.extend(
+                            m.declarators
+                                .iter()
+                                .filter(|d| !self.member_dims(&m.data_type, &d.dimensions).is_empty())
+                                .map(|d| d.name.name.clone()),
+                        );
                         work.push(m.data_type.clone());
                     }
                 }
-                set
+                (set, arrays)
             })
-            .contains(member)
     }
 
     /// Could `member` be a dynamic/queue/associative member of a struct some

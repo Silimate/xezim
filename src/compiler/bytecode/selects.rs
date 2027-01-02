@@ -1126,13 +1126,21 @@ impl<'a> BytecodeCompiler<'a> {
         if base_lo == 0 {
             return idx_reg;
         }
+        // §7.4.1: a signed negative label must stay negative against the
+        // (32-bit) low-bound constant. `compile_expr` yields a narrow signed
+        // index; widening it sign-extends so `i - R` lands on the physical
+        // bit (e.g. `s[base+:9]` at base=-10 on `[81:-15]` strikes bits
+        // 5..13, not 517..525 from reading the narrow index unsigned).
+        let wide = self.alloc_reg();
+        self.emit(Insn::MoveResize(wide, idx_reg, 32));
         let base_reg = self.alloc_reg();
         self.emit(Insn::LoadConst(
             base_reg,
             Box::new(Value::from_u64(base_lo as u64, 32)),
         ));
         let adj = self.alloc_reg();
-        self.emit(Insn::Sub(adj, idx_reg, base_reg));
+        self.emit(Insn::Sub(adj, wide, base_reg));
+        self.emit(Insn::SetSigned(adj));
         adj
     }
 
@@ -1790,6 +1798,49 @@ impl<'a> BytecodeCompiler<'a> {
             .into_iter()
             .flatten()
             .find(|n| self.signal_name_to_id.contains_key(n.as_str()))
+    }
+
+    /// §7.4.1, §8.9, §26.3. A scope-qualified cell in a method is
+    /// parsed as a member access. Use the geometry of the cell that
+    /// LoadStatic or LoadSignal reads, including after an outer index.
+    pub(super) fn scoped_cell_dims(&self, e: &Expression) -> Option<&[(i64, i64)]> {
+        if !self.method_mode || !self.inlining_stack.is_empty() {
+            return None;
+        }
+        let mut base = e;
+        let mut depth = 0;
+        while let ExprKind::Index { expr, .. } = &base.kind {
+            depth += 1;
+            base = expr;
+        }
+        let ExprKind::MemberAccess(access) = &base.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &access.expr.kind else {
+            return None;
+        };
+        let [owner] = h.path.as_slice() else {
+            return None;
+        };
+        if !access.scoped || h.root.is_some() || !owner.selects.is_empty() {
+            return None;
+        }
+        let scope = &owner.name.name;
+        let field = &access.member.name;
+        let dims = if self.method_class.as_ref() == Some(scope)
+            && self.static_member_names.contains(field)
+            && !self.static_coll_member_names.contains(field)
+        {
+            self.coll_elem_packed_dims.get(field)?.as_slice()
+        } else {
+            let key = self
+                .method_admission
+                .as_ref()?
+                .package_cells
+                .get(&format!("{scope}::{field}"))?;
+            self.packed_full_dims?.get(key.as_str())?.as_slice()
+        };
+        dims.get(depth..).filter(|d| !d.is_empty())
     }
 
     /// §7.2.1, §7.4.1: the packed dimensions, outermost first, left on the

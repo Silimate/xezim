@@ -11,6 +11,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Runs the design twice: with the default settings, and with every function
+/// compiled on its first call instead of after 32.
 fn check(name: &str) {
     check_with(name, &[]);
 }
@@ -226,4 +228,11 @@ fn an_implicit_connection_needs_its_net() {
         "{text}"
     );
     assert_ne!(out.status.code(), Some(0));
+}
+
+/// IEEE 1076-2008 §14.7.5.3. Simultaneous input changes propagate through
+/// delta cycles and queued transport updates mature while inputs are idle.
+#[test]
+fn mixed_wake() {
+    check("mixed_wake");
 }

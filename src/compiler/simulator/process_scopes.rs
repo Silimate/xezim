@@ -1657,29 +1657,52 @@ impl Simulator {
         module: &mut ElaboratedModule,
         addressed: &HashSet<String>,
     ) -> (HashSet<String>, HashSet<String>) {
-        fn selected(s: &Statement, nba_names: &HashSet<String>) -> bool {
+        fn uses_local_typedef(
+            data_type: &DataType,
+            local_typedefs: &std::collections::HashSet<String>,
+        ) -> bool {
+            !local_typedefs.is_empty()
+                && matches!(
+                    data_type,
+                    DataType::TypeReference { name: tn, .. }
+                        if tn.scopes.is_empty() && local_typedefs.contains(&tn.name.name)
+                )
+        }
+        fn selected(
+            s: &Statement,
+            nba_names: &HashSet<String>,
+            local_typedefs: &std::collections::HashSet<String>,
+        ) -> bool {
             match &s.kind {
                 StatementKind::VarDecl {
+                    data_type,
                     lifetime: Some(crate::ast::types::Lifetime::Static),
                     declarators,
                     ..
-                } => declarators.iter().any(|d| {
-                    d.init.is_some() || !d.dimensions.is_empty() || nba_names.contains(&d.name.name)
-                }),
+                } => {
+                    !uses_local_typedef(data_type, local_typedefs)
+                        && declarators.iter().any(|d| {
+                            d.init.is_some()
+                                || !d.dimensions.is_empty()
+                                || nba_names.contains(&d.name.name)
+                        })
+                }
                 StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
-                    stmts.iter().any(|s| selected(s, nba_names))
+                    stmts.iter().any(|s| selected(s, nba_names, local_typedefs))
                 }
                 StatementKind::If {
                     then_stmt,
                     else_stmt,
                     ..
                 } => {
-                    selected(then_stmt, nba_names)
-                        || else_stmt.as_deref().is_some_and(|s| selected(s, nba_names))
+                    selected(then_stmt, nba_names, local_typedefs)
+                        || else_stmt
+                            .as_deref()
+                            .is_some_and(|s| selected(s, nba_names, local_typedefs))
                 }
-                StatementKind::Case { items, .. } => {
-                    items.iter().any(|i| selected(&i.stmt, nba_names))
-                }
+                StatementKind::Case { items, .. } => items
+                    .iter()
+                    .any(|i| selected(&i.stmt, nba_names, local_typedefs)),
                 StatementKind::For { body, .. }
                 | StatementKind::While { body, .. }
                 | StatementKind::DoWhile { body, .. }
@@ -1687,7 +1710,9 @@ impl Simulator {
                 | StatementKind::Forever { body }
                 | StatementKind::Foreach { body, .. }
                 | StatementKind::TimingControl { stmt: body, .. }
-                | StatementKind::Wait { stmt: body, .. } => selected(body, nba_names),
+                | StatementKind::Wait { stmt: body, .. } => {
+                    selected(body, nba_names, local_typedefs)
+                }
                 _ => false,
             }
         }
@@ -1708,10 +1733,14 @@ impl Simulator {
             }
             *selected_memo.entry(ptr).or_insert_with(|| {
                 let mut nba_names = HashSet::default();
+                let mut local_typedefs = std::collections::HashSet::default();
                 for stmt in items.iter() {
                     Simulator::collect_nba_roots(stmt, &mut nba_names);
+                    Simulator::collect_local_typedef_names(stmt, &mut local_typedefs);
                 }
-                items.iter().any(|s| selected(s, &nba_names))
+                items
+                    .iter()
+                    .any(|s| selected(s, &nba_names, &local_typedefs))
             })
         }
         fn collect(
@@ -1723,13 +1752,14 @@ impl Simulator {
             names: &mut HashSet<String>,
             nba_names: &HashSet<String>,
             addressed: &HashSet<String>,
+            local_typedefs: &std::collections::HashSet<String>,
         ) {
             match &s.kind {
                 StatementKind::VarDecl {
                     data_type,
                     lifetime: Some(crate::ast::types::Lifetime::Static),
                     declarators,
-                } => {
+                } if !uses_local_typedef(data_type, local_typedefs) => {
                     for d in declarators {
                         if d.init.is_none()
                             && d.dimensions.is_empty()
@@ -1789,7 +1819,15 @@ impl Simulator {
                 StatementKind::SeqBlock { stmts, .. } | StatementKind::ParBlock { stmts, .. } => {
                     for st in stmts {
                         collect(
-                            st, module, formals, allocate, initialize, names, nba_names, addressed,
+                            st,
+                            module,
+                            formals,
+                            allocate,
+                            initialize,
+                            names,
+                            nba_names,
+                            addressed,
+                            local_typedefs,
                         );
                     }
                 }
@@ -1799,20 +1837,42 @@ impl Simulator {
                     ..
                 } => {
                     collect(
-                        then_stmt, module, formals, allocate, initialize, names, nba_names,
+                        then_stmt,
+                        module,
+                        formals,
+                        allocate,
+                        initialize,
+                        names,
+                        nba_names,
                         addressed,
+                        local_typedefs,
                     );
                     if let Some(st) = else_stmt {
                         collect(
-                            st, module, formals, allocate, initialize, names, nba_names, addressed,
+                            st,
+                            module,
+                            formals,
+                            allocate,
+                            initialize,
+                            names,
+                            nba_names,
+                            addressed,
+                            local_typedefs,
                         );
                     }
                 }
                 StatementKind::Case { items, .. } => {
                     for i in items {
                         collect(
-                            &i.stmt, module, formals, allocate, initialize, names, nba_names,
+                            &i.stmt,
+                            module,
+                            formals,
+                            allocate,
+                            initialize,
+                            names,
+                            nba_names,
                             addressed,
+                            local_typedefs,
                         );
                     }
                 }
@@ -1824,7 +1884,15 @@ impl Simulator {
                 | StatementKind::Foreach { body, .. }
                 | StatementKind::TimingControl { stmt: body, .. }
                 | StatementKind::Wait { stmt: body, .. } => collect(
-                    body, module, formals, allocate, initialize, names, nba_names, addressed,
+                    body,
+                    module,
+                    formals,
+                    allocate,
+                    initialize,
+                    names,
+                    nba_names,
+                    addressed,
+                    local_typedefs,
                 ),
                 _ => {}
             }
@@ -1846,10 +1914,16 @@ impl Simulator {
                     Simulator::has_addressed_statics(stmt, routine, automatic, addressed)
                 });
             let mut nba_names = HashSet::default();
+            let mut local_typedefs = std::collections::HashSet::default();
             for stmt in items.iter() {
                 Simulator::collect_nba_roots(stmt, &mut nba_names);
+                Simulator::collect_local_typedef_names(stmt, &mut local_typedefs);
             }
-            if !addressable && !items.iter().any(|s| selected(s, &nba_names)) {
+            if !addressable
+                && !items
+                    .iter()
+                    .any(|s| selected(s, &nba_names, &local_typedefs))
+            {
                 return false;
             }
             if addressable {
@@ -1934,8 +2008,18 @@ impl Simulator {
             }
             nba_names.clear();
             Simulator::collect_nba_roots(&body, &mut nba_names);
+            let mut local_typedefs = std::collections::HashSet::default();
+            Simulator::collect_local_typedef_names(&body, &mut local_typedefs);
             collect(
-                &body, module, &formals, allocate, initialize, names, &nba_names, addressed,
+                &body,
+                module,
+                &formals,
+                allocate,
+                initialize,
+                names,
+                &nba_names,
+                addressed,
+                &local_typedefs,
             );
             if let StatementKind::SeqBlock { stmts, .. } = body.kind {
                 *items = stmts.into();
@@ -5117,6 +5201,7 @@ impl Simulator {
                 slow: Some(Box::new(NbaSlow {
                     specialization: self.current_spec.clone(),
                     elements: None,
+                    struct_pattern: None,
                     root_frame: None,
                     lhs: key.is_none().then(|| root.into_owned()),
                     static_key: key,
@@ -5846,6 +5931,15 @@ impl Simulator {
                     lhs.span,
                 );
                 self.exec_stmt_blocking_assign(&stmt, &lhs, &rhs);
+            } else if let Some(captured) = slow.struct_pattern {
+                let (rhs, release) = *captured;
+                let stmt = Statement::new(StatementKind::BlockingAssign {
+                    lvalue: lhs.clone(), rvalue: rhs.clone(),
+                }, lhs.span);
+                self.exec_stmt_blocking_assign(&stmt, &lhs, &rhs);
+                if let Some(release) = release {
+                    self.exec_statement(&release);
+                }
             } else if let Some(elements) = slow.elements {
                 let rhs = self.saved_array_pattern(elements, lhs.span);
                 let stmt = Statement::new(StatementKind::BlockingAssign {

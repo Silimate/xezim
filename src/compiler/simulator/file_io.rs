@@ -43,7 +43,12 @@ fn update_file_error<T>(errors: &mut HashMap<i32, (i32, String)>, fd: i32, resul
 /// File input advances only as far as the current directive requires. A
 /// nonmatching byte stays available to subsequent scans and other file reads.
 enum ScanInput<'a> {
-    Text(std::iter::Peekable<std::str::Chars<'a>>),
+    Text {
+        chars: std::iter::Peekable<std::str::Chars<'a>>,
+        /// Bytes of a character past Latin-1 that a `%u`/`%z` read has
+        /// partly consumed; they stay ahead of the remaining text.
+        pending: std::collections::VecDeque<u8>,
+    },
     File(ScanFile),
 }
 
@@ -55,7 +60,17 @@ struct ScanFile {
 impl ScanInput<'_> {
     fn take_if(&mut self, sim: &mut Simulator, accept: impl FnOnce(char) -> bool) -> Option<char> {
         match self {
-            Self::Text(chars) => chars.next_if(|&c| accept(c)),
+            Self::Text { chars, pending } => {
+                if let Some(&b) = pending.front() {
+                    let c = char::from(b);
+                    if accept(c) {
+                        pending.pop_front();
+                        return Some(c);
+                    }
+                    return None;
+                }
+                chars.next_if(|&c| accept(c))
+            }
             Self::File(file) => {
                 let mut byte = [0];
                 let fd = file.fd;
@@ -87,8 +102,44 @@ impl ScanInput<'_> {
     /// read that meets it (`Simulator::file_eof`).
     fn text_at_end(&mut self) -> bool {
         match self {
-            Self::Text(chars) => chars.peek().is_none(),
+            Self::Text { chars, pending } => pending.is_empty() && chars.peek().is_none(),
             Self::File(_) => false,
+        }
+    }
+
+    /// One raw byte for a `%u`/`%z` conversion (§21.3.4.3): binary data
+    /// is not whitespace-skipped and a NUL byte is data, not a terminator.
+    /// Text bytes follow the simulator's Latin-1 string convention.
+    fn take_byte(&mut self, sim: &mut Simulator) -> Option<u8> {
+        match self {
+            Self::Text { chars, pending } => {
+                if let Some(b) = pending.pop_front() {
+                    return Some(b);
+                }
+                let c = chars.next()?;
+                if (c as u32) <= 0xff {
+                    Some(c as u8)
+                } else {
+                    let mut tmp = [0u8; 4];
+                    let bytes = c.encode_utf8(&mut tmp).as_bytes().to_vec();
+                    pending.extend(&bytes[1..]);
+                    Some(bytes[0])
+                }
+            }
+            Self::File(file) => {
+                let mut byte = [0];
+                let fd = file.fd;
+                if file.failed && sim.ungetc_buf.get(&fd).is_some_and(|b| !b.is_empty()) {
+                    file.failed = false;
+                }
+                if sim.fread_bytes(fd, &mut byte) == 0 {
+                    if sim.file_errors.contains_key(&fd) {
+                        file.failed = true;
+                    }
+                    return None;
+                }
+                Some(byte[0])
+            }
         }
     }
 
@@ -418,7 +469,100 @@ impl Simulator {
     /// conversions to `outs` in order (C-scanf semantics — stops at the
     /// first mismatch). Returns the number of conversions assigned.
     pub(super) fn sv_sscanf(&mut self, src: &str, fmt: &str, outs: &[Expression]) -> i64 {
-        self.scan_format(&mut ScanInput::Text(src.chars().peekable()), fmt, outs)
+        self.scan_format(
+            &mut ScanInput::Text {
+                chars: src.chars().peekable(),
+                pending: std::collections::VecDeque::new(),
+            },
+            fmt,
+            outs,
+        )
+    }
+
+    /// §21.3.4.3 `$sscanf(str, format, args)`: `str` may be integral,
+    /// an unpacked array of byte, or string; the format may be string,
+    /// string-typed or integral. If either contains unknown (x/z) bits
+    /// the function returns EOF (-1) without assigning.
+    pub(super) fn sscanf_impl(&mut self, args: &[Expression]) -> i64 {
+        if args.len() < 2 {
+            return 0;
+        }
+        let Some(src) = self.sscanf_source_text(&args[0]) else {
+            return -1;
+        };
+        let fmt = if let ExprKind::StringLiteral(f) = &args[1].kind {
+            f.clone()
+        } else {
+            let v = self.eval_expr(&args[1]);
+            if v.has_xz() {
+                return -1;
+            }
+            v.to_sv_string()
+        };
+        self.sv_sscanf(&src, &fmt, &args[2..])
+    }
+
+    /// The `$sscanf` source as text, or `None` when it carries x/z bits.
+    /// An unpacked array of byte reads in declared (left-to-right)
+    /// order; its NUL elements are white space to the scan (§21.3.4.3),
+    /// which the text form preserves.
+    fn sscanf_source_text(&mut self, arg: &Expression) -> Option<String> {
+        if let ExprKind::StringLiteral(t) = &arg.kind {
+            return Some(t.clone());
+        }
+        if let Some(name) = self.array_operand_name(arg) {
+            let elem_w = self
+                .array_bounds_opt(&name)
+                .map(|(_, _, w)| w)
+                .or_else(|| self.width_get(&name));
+            if elem_w == Some(8) {
+                let indices: Vec<i64> = if self.has_dynamic_array(&name) {
+                    (0..self.get_queue_size(&name) as i64).collect()
+                } else if let Some(&(left, right)) = self
+                    .unpacked_decl_dims_opt(&name)
+                    .and_then(|d| d.first())
+                {
+                    if left <= right {
+                        (left..=right).collect()
+                    } else {
+                        (right..=left).rev().collect()
+                    }
+                } else if let Some((lo, hi, _)) = self.array_bounds_opt(&name) {
+                    if self.is_descending_array(&name) {
+                        (lo..=hi).rev().collect()
+                    } else {
+                        (lo..=hi).collect()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let mut text = String::with_capacity(indices.len());
+                for i in indices {
+                    let v = self
+                        .get_signal_value_by_name(&format!("{name}[{i}]"))
+                        .unwrap_or_else(|| Value::zero(8));
+                    if v.has_xz() {
+                        return None;
+                    }
+                    text.push(char::from(v.to_u64().unwrap_or(0) as u8));
+                }
+                return Some(text);
+            }
+        }
+        let v = self.eval_expr(arg);
+        if v.has_xz() {
+            return None;
+        }
+        // A string already has its exact byte length. Leading zeros in
+        // unformatted data are payload, unlike padding on integral sources.
+        if self.operand_has_string_type(arg) {
+            let bytes = v.sv_string_bytes_cow();
+            let leading = (v.width as usize / 8).saturating_sub(bytes.len());
+            let mut text = "\0".repeat(leading);
+            text.extend(bytes.iter().copied().map(char::from));
+            return Some(text);
+        }
+        Some(v.to_sv_string())
     }
 
     fn scale_scanned_time(&self, raw: f64) -> f64 {
@@ -470,7 +614,10 @@ impl Simulator {
                 // display-side meaning of `%0d` (§21.2.1.3).
                 let w: usize = width.parse().ok().filter(|&n| n != 0).unwrap_or(usize::MAX);
                 let Some(spec) = fi.next() else { break };
-                if spec != 'c' {
+                // §21.3.4.3: leading white space is ignored for every
+                // descriptor except %c; %u/%z transfer raw binary data,
+                // whose leading bytes may themselves be white space.
+                if !matches!(spec, 'c' | 'u' | 'U' | 'z' | 'Z') {
                     input.skip_whitespace(self);
                 }
                 text_ended = input.text_at_end();
@@ -588,6 +735,60 @@ impl Simulator {
                             v = Self::negate_twos_complement(v);
                         } else {
                             v.is_signed = signed;
+                        }
+                        v
+                    }
+                    'u' | 'U' | 'z' | 'Z' => {
+                        // §21.3.4.3 Table 21-8: %u transfers the 2-value
+                        // binary representation and %z the 4-value
+                        // (vecval) representation, in 32-bit units with
+                        // the LSB word first (§21.2.1.2), native endian.
+                        // A vecval word is aval then bval (§38.15).
+                        let dest_width = outs
+                            .get(assigned)
+                            .filter(|_| !suppress)
+                            .map_or(32, |out| self.infer_lhs_width(out).max(1));
+                        let words = (dest_width as usize).div_ceil(32);
+                        let nbytes = words * if matches!(spec, 'u' | 'U') { 4 } else { 8 };
+                        let mut bytes = Vec::with_capacity(nbytes);
+                        for _ in 0..nbytes {
+                            match input.take_byte(self) {
+                                Some(b) => bytes.push(b),
+                                None => break,
+                            }
+                        }
+                        if bytes.len() < nbytes {
+                            // EOF inside the binary field: an input
+                            // failure, not a partial assignment.
+                            text_ended = true;
+                            break;
+                        }
+                        let mut v = Value::zero(dest_width);
+                        for word in 0..words {
+                            for bit in 0..32usize {
+                                let idx = word * 32 + bit;
+                                if idx >= dest_width as usize {
+                                    break;
+                                }
+                                let byte_at = |off: usize| {
+                                    (bytes[off + bit / 8] >> (bit % 8)) & 1 == 1
+                                };
+                                let logic = if matches!(spec, 'u' | 'U') {
+                                    if byte_at(word * 4) {
+                                        super::value::LogicBit::One
+                                    } else {
+                                        super::value::LogicBit::Zero
+                                    }
+                                } else {
+                                    match (byte_at(word * 8), byte_at(word * 8 + 4)) {
+                                        (false, false) => super::value::LogicBit::Zero,
+                                        (true, false) => super::value::LogicBit::One,
+                                        (false, true) => super::value::LogicBit::Z,
+                                        (true, true) => super::value::LogicBit::X,
+                                    }
+                                };
+                                v.set_bit(idx, logic);
+                            }
                         }
                         v
                     }
@@ -815,6 +1016,87 @@ impl Simulator {
         clear_file_error_in(&mut self.file_errors, fd);
     }
 
+    fn bad_file_descriptor(&mut self, fd: i32) {
+        let (code, message) = BAD_FILE_DESCRIPTOR;
+        self.file_errors.insert(fd, (code, message.into()));
+    }
+
+    /// §21.3.5: `$ftell` returns the logical position (pushed-back bytes
+    /// are still unread, so they lie before it), or EOF (-1) on error,
+    /// with `$ferror` reporting the cause. A closed or never-opened
+    /// descriptor is an error, not position 0.
+    pub(super) fn ftell_impl(&mut self, fd: i32) -> i64 {
+        use std::io::Seek;
+        let pushback = self.ungetc_buf.get(&fd).map_or(0, Vec::len) as u64;
+        let Some(f) = self.file_handles.get_mut(&fd) else {
+            self.bad_file_descriptor(fd);
+            return -1;
+        };
+        let result = f.stream_position();
+        match self.file_io_result(fd, result) {
+            Some(pos) => pos.saturating_sub(pushback) as i64,
+            None => -1,
+        }
+    }
+
+    /// §21.3.5: `$fseek(fd, offset, operation)` sets the position to
+    /// `offset` bytes from the beginning (0), the current position (1)
+    /// or EOF (2); `offset` is signed, so a negative offset backs up.
+    /// Returns 0, or -1 on error (a bad descriptor, an operation other
+    /// than 0/1/2, or a resulting position before the beginning), with
+    /// `$ferror` reporting the cause. Repositioning cancels `$ungetc`.
+    /// `$fseek`/`$rewind` argument form shared by the function and task
+    /// spellings. The offset converts to a signed 32-bit `integer`
+    /// (§21.3.5), so an unsigned 32-bit pattern with the top bit set is
+    /// still a negative offset.
+    pub(super) fn fseek_args_impl(&mut self, args: &[Expression], rewind: bool) -> i64 {
+        let fd = args
+            .first()
+            .map(|a| self.eval_file_handle_arg(a))
+            .unwrap_or(0);
+        if rewind {
+            return self.fseek_impl(fd, 0, 0);
+        }
+        let off = args.get(1).map_or(0, |a| {
+            let v = self.eval_expr(a);
+            if v.width <= 32 {
+                i64::from(v.to_u64().unwrap_or(0) as u32 as i32)
+            } else {
+                v.to_i64().unwrap_or(0)
+            }
+        });
+        let whence = args
+            .get(2)
+            .map(|a| self.eval_expr(a).to_u64().unwrap_or(0))
+            .unwrap_or(0);
+        self.fseek_impl(fd, off, whence)
+    }
+
+    pub(super) fn fseek_impl(&mut self, fd: i32, offset: i64, operation: u64) -> i64 {
+        use std::io::{Seek, SeekFrom};
+        let from = match operation {
+            0 if offset >= 0 => SeekFrom::Start(offset as u64),
+            1 => SeekFrom::Current(offset),
+            2 => SeekFrom::End(offset),
+            _ => {
+                let (code, message) = (22, "Invalid argument");
+                self.file_errors.insert(fd, (code, message.into()));
+                return -1;
+            }
+        };
+        let Some(f) = self.file_handles.get_mut(&fd) else {
+            self.bad_file_descriptor(fd);
+            return -1;
+        };
+        let result = f.seek(from);
+        if self.file_io_result(fd, result).is_none() {
+            return -1;
+        }
+        self.file_eof.remove(&fd);
+        self.ungetc_buf.remove(&fd);
+        0
+    }
+
     pub(super) fn ferror_impl(&mut self, args: &[Expression]) -> Value {
         let raw = args
             .first()
@@ -854,7 +1136,32 @@ impl Simulator {
     /// Close every file channel `raw` (MCD or FD) selects. Shared with
     /// `vpi_mcd_close`.
     pub(super) fn close_channels(&mut self, raw: i32) {
-        for k in self.resolve_output_keys(raw) {
+        // §21.3.1: active $fmonitor/$fstrobe operations on a closed
+        // descriptor are implicitly cancelled.
+        let keys = self.resolve_output_keys(raw);
+        let armed: Vec<i32> = self.fmonitors.iter().map(|m| m.5).collect();
+        let keep: Vec<bool> = armed
+            .iter()
+            .map(|fd| {
+                self.resolve_output_keys(*fd)
+                    .iter()
+                    .all(|k| !keys.contains(k))
+            })
+            .collect();
+        let mut keep = keep.iter();
+        self.fmonitors.retain(|_| *keep.next().unwrap());
+        let mut strobes = std::mem::take(&mut self.pending_strobes);
+        strobes.retain(|(tn, args, _, _)| {
+            !tn.starts_with("$fstrobe")
+                || args.first().is_none_or(|a| {
+                    let r = self.eval_expr(a).to_i64().unwrap_or(0) as i32;
+                    self.resolve_output_keys(r)
+                        .iter()
+                        .all(|k| !keys.contains(k))
+                })
+        });
+        self.pending_strobes = strobes;
+        for k in keys {
             let ku = k as u32;
             // Never close the pre-opened STDIN/STDOUT/STDERR streams.
             if ku == 0 || ku == 0x8000_0000 || ku == 0x8000_0001 || ku == 0x8000_0002 {
@@ -892,7 +1199,11 @@ impl Simulator {
         // byte convention (see `sv_payload_bytes`), not the UTF-8 length
         // of the Rust string.
         let nbytes = Self::sv_payload_bytes(&payload).len() as u64;
-        self.write_channels(raw, &payload);
+        // §21.3.1: no output to a closed descriptor is allowed; report
+        // no bytes written when no channel took the payload.
+        if self.write_channels(raw, &payload) == 0 {
+            return Value::zero(32);
+        }
         Value::from_u64(nbytes, 32)
     }
 
@@ -915,9 +1226,14 @@ impl Simulator {
         out
     }
 
-    /// Write `payload` to every channel `raw` (MCD or FD) selects. Shared with
-    /// `vpi_mcd_printf`.
-    pub(super) fn write_channels(&mut self, raw: i32, payload: &str) {
+    /// Write `payload` to every channel `raw` (MCD or FD) selects, and
+    /// return how many channels took it. A selected channel that is not
+    /// open (closed, or never opened) is an error (§21.3.1: no further
+    /// output to a closed descriptor is allowed): `$ferror` reports it
+    /// and a diagnostic names it once, instead of the payload vanishing
+    /// silently. Shared with `vpi_mcd_printf`.
+    pub(super) fn write_channels(&mut self, raw: i32, payload: &str) -> usize {
+        let mut written = 0usize;
         for k in self.resolve_output_keys(raw) {
             let ku = k as u32;
             if ku == 0 || ku == 0x8000_0001 {
@@ -926,12 +1242,14 @@ impl Simulator {
                 self.record_output(payload.to_string());
                 self.stdout_write(payload);
                 self.clear_file_error(0x8000_0001u32 as i32);
+                written += 1;
             } else if ku == 0x8000_0002 {
                 // FD STDERR
                 let mut e = std::io::stderr();
                 let write = e.write_all(&Self::sv_payload_bytes(payload));
                 let flush = e.flush();
                 self.file_io_result(k, write.and(flush));
+                written += 1;
             } else if let Some(f) = self.file_handles.get_mut(&k) {
                 // Byte-exact (Latin-1) so `%c` round-trips every byte value
                 // through a file — see `sv_payload_bytes`.
@@ -943,11 +1261,19 @@ impl Simulator {
                 };
                 self.file_writes_pending |= f.has_pending();
                 self.file_io_result(k, result);
-            } else if ku == 0x8000_0000 {
+                written += 1;
+            } else {
                 let (code, message) = BAD_FILE_DESCRIPTOR;
                 self.file_errors.insert(k, (code, message.into()));
+                self.warn_system_task_once(
+                    &format!("$fwrite-closed-{k}"),
+                    &format!(
+                        "Warning: output to file descriptor {raw:#010x} ignored: it is not open (closed or never opened; IEEE 1800 §21.3.1)"
+                    ),
+                );
             }
         }
+        written
     }
 
     /// Write out every handle's buffered output. Called wherever the files may
@@ -1538,6 +1864,126 @@ impl Simulator {
         Some((default_radix, trimmed.to_string()))
     }
 
+
+    /// §21.4: a memory file contains only whitespace, comments and numbers
+    /// in the task's radix (x, z and _ allowed in the digits). Anything
+    /// else is not a number of that radix.
+    fn mem_token_valid(digits: &str, radix: u32) -> bool {
+        !digits.is_empty()
+            && digits.chars().all(|c| {
+                c == '_'
+                    || matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')
+                    || c.to_digit(radix).is_some()
+            })
+    }
+
+    fn readmem_error(&mut self, task: &str, msg: &str) {
+        let m = format!("[xezim][error] {task}: {msg} (t={})", self.time);
+        self.record_output(m.clone());
+        self.stdout_writeln(&m);
+        self.error_count += 1;
+    }
+
+    /// §21.4: the file name is a string literal, a string variable, or an
+    /// integral value holding characters — never a real. Returns true (and
+    /// reports) when the argument is statically real.
+    fn readmem_filename_is_real(&mut self, task: &str, arg: &Expression) -> bool {
+        if matches!(arg.kind, ExprKind::StringLiteral(_)) || !self.expr_is_real_static(arg) {
+            return false;
+        }
+        self.readmem_error(
+            task,
+            "filename must be a string or integral value, not a real",
+        );
+        true
+    }
+
+    /// §21.4: both comment forms may appear in a memory file. `//` runs to
+    /// the end of its line (cut by the loaders); `/* ... */` may span
+    /// lines and is replaced by a space here. A `/*` inside a `//` comment
+    /// opens nothing.
+    fn strip_mem_block_comments(content: &str) -> std::borrow::Cow<'_, str> {
+        if !content.contains("/*") {
+            return std::borrow::Cow::Borrowed(content);
+        }
+        let mut out = String::with_capacity(content.len());
+        let mut rest = content;
+        loop {
+            let block = rest.find("/*");
+            let line = rest.find("//");
+            match (block, line) {
+                (Some(b), Some(l)) if l < b => {
+                    let end = rest[l..].find('\n').map_or(rest.len(), |e| l + e);
+                    out.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                }
+                (Some(b), _) => {
+                    out.push_str(&rest[..b]);
+                    out.push(' ');
+                    match rest[b + 2..].find("*/") {
+                        Some(e) => rest = &rest[b + 2 + e + 2..],
+                        None => break,
+                    }
+                }
+                (None, _) => {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// §21.4 / §21.4.2: one word of a memory file, checked against the
+    /// element type. An invalid digit, or a value out of range for an
+    /// enumerated element, is an error and no further data is read. X/Z
+    /// bits loaded into a 2-state element convert to 0.
+    fn readmem_word(
+        digits: &str,
+        radix: u32,
+        width: u32,
+        two_state: bool,
+        enum_members: Option<&[(String, u64)]>,
+    ) -> Result<Value, String> {
+        if !Self::mem_token_valid(digits, radix) {
+            let kind = match radix {
+                2 => "binary",
+                8 => "octal",
+                10 => "decimal",
+                _ => "hexadecimal",
+            };
+            return Err(format!("'{digits}' is not a {kind} number"));
+        }
+        let val = Value::from_str_radix(digits, radix, width);
+        if let Some(members) = enum_members.filter(|m| !m.is_empty())
+            && width <= 64
+        {
+            let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+            let ok = !val.has_xz()
+                && val
+                    .to_u64()
+                    .is_some_and(|v| members.iter().any(|(_, mv)| v == mv & mask));
+            if !ok {
+                return Err(format!(
+                    "value '{digits}' is out of range for the enumerated element type"
+                ));
+            }
+        }
+        Ok(if two_state && val.has_xz() {
+            val.to_two_state()
+        } else {
+            val
+        })
+    }
+
+    fn memory_elem_two_state(&self, name: &str) -> bool {
+        self.module.two_state_signals.contains(name)
+            || name
+                .rsplit('.')
+                .next()
+                .is_some_and(|leaf| self.module.two_state_signals.contains(leaf))
+    }
+
     pub(super) fn read_memory_file(&mut self, args: &[Expression], default_radix: u32) -> Value {
         self.read_memory_text(args, default_radix, None)
     }
@@ -1591,6 +2037,9 @@ impl Simulator {
             (false, 10) => "$readmemd",
             (false, _) => "$readmemh",
         };
+        if text.is_none() && self.readmem_filename_is_real(task, &args[0]) {
+            return Value::zero(32);
+        }
         if let Some(mem) = self.nd_memory_target(&args[1]) {
             return self.read_nd_memory_file(args, default_radix, mem, task, text);
         }
@@ -1658,7 +2107,10 @@ impl Simulator {
             self.array_first_id.get(mem_name.as_str()).copied()
         };
         let mut assoc_changed = false;
-        for raw_line in content.lines() {
+        let content = Self::strip_mem_block_comments(&content);
+        let two_state = self.memory_elem_two_state(&mem_name);
+        let enum_members = self.declared_enum_members(&mem_name);
+        'load: for raw_line in content.lines() {
             let line = raw_line.split("//").next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
@@ -1666,8 +2118,15 @@ impl Simulator {
             for raw_tok in line.split_whitespace() {
                 if let Some(rest) = raw_tok.strip_prefix('@') {
                     let addr_hex = rest.trim_start_matches("0x").trim_start_matches("0X");
-                    if let Some(a) = Self::memory_file_address(addr_hex, key) {
-                        next_addr = Some(key_order(a, bias));
+                    match Self::memory_file_address(addr_hex, key) {
+                        Some(a) => next_addr = Some(key_order(a, bias)),
+                        None => {
+                            self.readmem_error(
+                                task,
+                                &format!("'@{rest}' is not a hexadecimal address"),
+                            );
+                            break 'load;
+                        }
                     }
                     continue;
                 }
@@ -1682,7 +2141,19 @@ impl Simulator {
                 }
                 next_addr = addr.checked_add(step);
                 if !empty_dyn && addr >= min_idx && addr <= max_idx {
-                    let val = Value::from_str_radix(&digits, radix, width);
+                    let val = match Self::readmem_word(
+                        &digits,
+                        radix,
+                        width,
+                        two_state,
+                        enum_members.as_deref(),
+                    ) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.readmem_error(task, &msg);
+                            break 'load;
+                        }
+                    };
                     if assoc {
                         assoc_changed |=
                             self.assoc_memory_store(&mem_name, key_order(addr, bias), val);
@@ -2107,15 +2578,25 @@ impl Simulator {
         };
         let mut loaded = 0usize;
         let mut next_addr = Some(start);
-        for raw_line in content.lines() {
+        let content = Self::strip_mem_block_comments(&content);
+        let two_state = self.memory_elem_two_state(&mem.base);
+        let enum_members = self.declared_enum_members(&mem.base);
+        'load: for raw_line in content.lines() {
             let line = raw_line.split("//").next().unwrap_or("").trim();
             for raw_tok in line.split_whitespace() {
                 if let Some(rest) = raw_tok.strip_prefix('@') {
                     let addr_hex = rest.trim_start_matches("0x").trim_start_matches("0X");
                     // A negative address is written as its 64-bit two's
                     // complement (`{:x}` of an `i64`).
-                    if let Ok(a) = u64::from_str_radix(addr_hex, 16) {
-                        next_addr = Some(a as i64);
+                    match u64::from_str_radix(addr_hex, 16) {
+                        Ok(a) => next_addr = Some(a as i64),
+                        Err(_) => {
+                            self.readmem_error(
+                                task,
+                                &format!("'@{rest}' is not a hexadecimal address"),
+                            );
+                            break 'load;
+                        }
                     }
                     continue;
                 }
@@ -2131,7 +2612,19 @@ impl Simulator {
                 next_addr = addr.checked_add(step);
                 if addr >= lo && addr <= hi {
                     let idx = mem.indices(addr);
-                    let val = Value::from_str_radix(&digits, radix, mem.width);
+                    let val = match Self::readmem_word(
+                        &digits,
+                        radix,
+                        mem.width,
+                        two_state,
+                        enum_members.as_deref(),
+                    ) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            self.readmem_error(task, &msg);
+                            break 'load;
+                        }
+                    };
                     match self.elem_cell(&mem.base, &idx) {
                         Some(id) => {
                             self.fast_signal_write_id(id, &val);

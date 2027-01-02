@@ -106,8 +106,9 @@ pub(super) fn bytecode_array_first_id(
     }
 }
 
-/// §7.4.5: whether an out-of-range or x/z-index read of `array` returns 0
-/// (2-state element type) instead of x (4-state element type).
+/// §7.4.5, §7.4.6: whether an out-of-range or x/z-index read of `array`
+/// returns 0 instead of x — a 2-state element type's `'0`, or a handle
+/// element type's `null` (Table 7-1).
 #[inline(always)]
 pub(super) fn bytecode_array_is_two_state(
     array: &super::bytecode::ArrayOperand,
@@ -115,7 +116,11 @@ pub(super) fn bytecode_array_is_two_state(
     signal_two_state: Option<&[bool]>,
 ) -> bool {
     match array {
-        super::bytecode::ArrayOperand::Dense { elem_two_state, .. } => *elem_two_state,
+        super::bytecode::ArrayOperand::Dense {
+            elem_two_state,
+            elem_null_default,
+            ..
+        } => *elem_two_state || *elem_null_default,
         super::bytecode::ArrayOperand::Named(name) => signal_two_state
             .and_then(|ts| {
                 array_first_id
@@ -880,6 +885,75 @@ impl SignalMap {
         for name in runs {
             self.truncate_elem_run(&name, 0);
             self.drop_idle_run(&name);
+        }
+    }
+
+    /// Move the dense elements of `name` out whole: the index of the first
+    /// and the elements. The size and any other key of it stay.
+    pub(super) fn take_elem_run(&mut self, name: &str) -> Option<(u64, VecDeque<Value>)> {
+        let run = self.runs.get_mut(name).filter(|run| !run.items.is_empty())?;
+        let items = std::mem::take(&mut run.items);
+        let start = run.start;
+        self.run_keys -= items.len();
+        self.stamp_base(Self::outer_of(name));
+        Some((start, items))
+    }
+
+    /// Put back what `take_elem_run` moved out.
+    pub(super) fn put_elem_run(&mut self, name: &str, start: u64, items: VecDeque<Value>) {
+        match self.runs.get_mut(name) {
+            Some(run) if run.items.is_empty() && run.strays == 0 => {
+                self.run_keys += items.len();
+                run.start = start;
+                run.items = items;
+                self.stamp_base(Self::outer_of(name));
+            }
+            _ => {
+                for (i, v) in items.into_iter().enumerate() {
+                    self.insert(format!("{name}[{}]", start + i as u64), v);
+                }
+            }
+        }
+    }
+
+    /// Clone the elements `name[lo]` .. `name[hi - 1]` of a run that covers
+    /// them (`run_covers`).
+    pub(super) fn clone_run(&self, name: &str, lo: u64, hi: u64) -> Option<VecDeque<Value>> {
+        if !self.run_covers(name, lo, hi) {
+            return None;
+        }
+        let run = self.runs.get(name)?;
+        Some(run.items.iter().take((hi - lo) as usize).cloned().collect())
+    }
+
+    /// Whether `store_run` can store elements from `name[start]` on: `name`
+    /// has a run that is empty or begins there, and no element outside it.
+    pub(super) fn run_accepts(&self, name: &str, start: u64) -> bool {
+        self.runs
+            .get(name)
+            .is_some_and(|run| run.strays == 0 && (run.items.is_empty() || run.start == start))
+    }
+
+    /// Store `items` as the elements `name[start]`, `name[start + 1]`, ... as
+    /// one `insert` for each does, where `run_accepts(name, start)` holds.
+    /// Elements past them stay.
+    pub(super) fn store_run(&mut self, name: &str, start: u64, mut items: VecDeque<Value>) {
+        if items.is_empty() {
+            return;
+        }
+        note_signal_key_write(&format!("{name}[{start}]"));
+        let Some(run) = self.runs.get_mut(name) else {
+            return;
+        };
+        let (old, new) = (run.items.len(), items.len());
+        if new < old {
+            items.extend(run.items.drain(new..));
+        }
+        run.start = start;
+        run.items = items;
+        if new > old {
+            self.run_keys += new - old;
+            self.stamp_base(Self::outer_of(name));
         }
     }
 

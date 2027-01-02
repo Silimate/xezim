@@ -13,6 +13,54 @@ impl Simulator {
     /// `v` sized and signed for the static cell `key` (an initializer or a
     /// store is an assignment to it, §10.7; an unsized fill takes the
     /// cell's width, §5.7.1).
+    pub(super) fn static_cell_two_state(&self, key: &str, prop: &str) -> bool {
+        let head = key.rsplit_once("::").map(|(h, _)| h).unwrap_or(key);
+        let (decl, sig) = match head.split_once('#') {
+            Some((d, s)) => (d, Some(s)),
+            None => (head, None),
+        };
+        let Some(cd) = self.module.classes.get(decl) else {
+            return false;
+        };
+        let Some(ps) = cd.properties.get(prop) else {
+            return false;
+        };
+        if ps.is_real || cd.string_properties.contains(prop) {
+            return false;
+        }
+        if let Some(tn) = ps
+            .type_name
+            .as_ref()
+            .filter(|t| cd.type_param_names.contains(t))
+        {
+            let args: Vec<String> = sig.map(Self::split_spec_args).unwrap_or_default();
+            let concrete = cd
+                .param_order
+                .iter()
+                .position(|p| p == tn)
+                .and_then(|i| args.get(i))
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .or_else(|| {
+                    cd.type_param_defaults
+                        .iter()
+                        .find(|(n, _)| n == tn)
+                        .map(|(_, d)| d.trim().to_string())
+                });
+            return concrete.is_some_and(|c| self.concrete_type_two_state(&c));
+        }
+        let Some(dt) = cd.property_types.get(prop) else {
+            return false;
+        };
+        let dt = match dt {
+            DataType::TypeReference { name, .. } => {
+                cd.typedef_targets.get(&name.name.name).unwrap_or(dt)
+            }
+            _ => dt,
+        };
+        super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types)
+    }
+
     pub(super) fn fit_static_cell(&self, key: &str, prop: &str, v: Value) -> Value {
         match self.static_cell_width(key, prop) {
             // §6.12.2: a real into an integral static rounds to its width; a
@@ -30,10 +78,19 @@ impl Simulator {
                 } else {
                     v
                 };
+                if out.has_xz() && self.static_cell_two_state(key, prop) {
+                    out = out.to_two_state();
+                }
                 out.is_signed = signed;
                 out
             }
-            _ => v,
+            _ => {
+                if v.has_xz() && self.static_cell_two_state(key, prop) {
+                    v.to_two_state()
+                } else {
+                    v
+                }
+            }
         }
     }
 
@@ -350,6 +407,45 @@ impl Simulator {
         {
             spec = Some((declaring_class.to_string(), sig));
         }
+        // §8.25: TYPE parameters reach packed ranges through `$bits`
+        // (`logic [$bits(TD)-1:0] last;`): the const evaluator reads
+        // `$bits(<name>)` as the bound value's WIDTH, so bind each type
+        // parameter of the hierarchy to a value whose width is that of the
+        // concrete type this specialization selects.
+        let mut type_param_widths: HashMap<String, Value> = HashMap::default();
+        {
+            let mut chain = Some(declaring_class.to_string());
+            let mut chain_guard = 0;
+            while let Some(cn) = chain {
+                chain_guard += 1;
+                if chain_guard > 64 {
+                    break;
+                }
+                let Some(cd) = self.module.classes.get(&cn) else {
+                    break;
+                };
+                for tp in cd.type_param_names.iter() {
+                    if type_param_widths.contains_key(tp) {
+                        continue;
+                    }
+                    let owned = if let Some((base, signature)) = &spec
+                        && base != cn.as_str()
+                        && let Some(sig) = self.ancestor_spec(base, signature, &cn)
+                    {
+                        Some((cn.clone(), sig))
+                    } else {
+                        spec.clone()
+                    };
+                    let bound = self
+                        .resolve_type_param_with(tp, &owned)
+                        .or_else(|| self.resolve_type_param_binding(tp));
+                    if let Some(w) = bound.as_deref().and_then(|b| self.concrete_type_width(b)) {
+                        type_param_widths.insert(tp.clone(), Value::from_u64(u64::from(w), w));
+                    }
+                }
+                chain = cd.extends.clone();
+            }
+        }
         let saved = std::mem::replace(&mut self.current_spec, spec);
         let from_spec = self.class_spec_value_params();
         self.current_spec = saved;
@@ -357,6 +453,9 @@ impl Simulator {
         // than copied over them: this runs on every call of a method with
         // such a formal.
         let mut top = from_spec.unwrap_or_default();
+        for (tp, v) in type_param_widths {
+            top.entry(tp).or_insert(v);
+        }
         let mut cur = Some(declaring_class.to_string());
         let mut guard = 0;
         while let Some(cn) = cur {
@@ -367,7 +466,7 @@ impl Simulator {
             let Some(cd) = self.module.classes.get(&cn) else {
                 break;
             };
-            for (pname, pdefault) in &cd.param_defaults {
+            for (pname, pdefault) in cd.param_defaults.iter() {
                 if top.contains_key(pname) || self.module.parameters.contains_key(pname) {
                     continue;
                 }
@@ -434,7 +533,19 @@ impl Simulator {
         {
             let w = self.class_typedef_array_elem_width(dt)?;
             let ctx = self.class_context_stack.last().cloned().flatten()?;
-            let top = self.class_param_overlay(&ctx);
+            let mut top = self.class_param_overlay(&ctx);
+            if let Some(h) = self.this_stack.last().copied().flatten()
+                && let Some(prefix) = self.module_class_instance_scope(&ctx, h)
+            {
+                let dot = format!("{prefix}.");
+                for (k, v) in &self.module.parameters {
+                    if let Some(bare) = k.strip_prefix(&dot)
+                        && !bare.contains('.')
+                    {
+                        top.entry(bare.to_string()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
             let env = super::elaborate::ParamEnv::Overlay {
                 base: &self.module.parameters,
                 top: &top,
@@ -492,7 +603,19 @@ impl Simulator {
         {
             return is_class_typedef.then(|| resolve_type_width(dt, None, None));
         }
-        let top = self.class_param_overlay(&declaring_class);
+        let mut top = self.class_param_overlay(&declaring_class);
+        if let Some(h) = self.this_stack.last().copied().flatten()
+            && let Some(prefix) = self.module_class_instance_scope(&declaring_class, h)
+        {
+            let dot = format!("{prefix}.");
+            for (k, v) in &self.module.parameters {
+                if let Some(bare) = k.strip_prefix(&dot)
+                    && !bare.contains('.')
+                {
+                    top.entry(bare.to_string()).or_insert_with(|| v.clone());
+                }
+            }
+        }
         let env = super::elaborate::ParamEnv::Overlay {
             base: &self.module.parameters,
             top: &top,
@@ -525,6 +648,11 @@ impl Simulator {
                 break;
             };
             names.extend(c.param_defaults.iter().map(|(n, _)| n.as_str()));
+            // §8.25: a range naming a TYPE parameter (`logic [$bits(TD)-1:0]`)
+            // is specialization-dependent exactly like one naming a value
+            // parameter: `$bits(TD)` folds to 0 without the binding, so such
+            // a range must take the parameterized resolution path.
+            names.extend(c.type_param_names.iter().map(String::as_str));
             cur = c.extends.as_deref();
         }
         if names.is_empty() {
@@ -5534,7 +5662,10 @@ impl Simulator {
                 frame.insert(nm.clone(), Self::signed_loop_val(idx[k]));
             }
             self.push_local_frame(frame);
-            let ok = self.item_holds(handle, &body);
+            // §18.5.8.1: an out-of-bounds index into the iterated array
+            // is not eliminated (see `foreach_body_index_oob`).
+            let ok = !self.foreach_body_index_oob(handle, &arr_name, &dims, &body)
+                && self.item_holds(handle, &body);
             self.pop_local_frame();
             if !ok {
                 return Some(false);
@@ -5922,13 +6053,13 @@ impl Simulator {
                     arrays.insert(prop.clone());
                 }
             }
-            for (prop, &(lo, hi, _)) in &def.array_properties {
+            for (prop, &(lo, hi, _)) in def.array_properties.iter() {
                 if !seen_members.contains(prop) {
                     let (lo, hi) = self.inst_fixed_bounds(def, handle, prop, (lo, hi));
                     shapes.entry(prop.clone()).or_insert_with(|| vec![(lo, hi)]);
                 }
             }
-            for (prop, (dims, _)) in &def.array_nd_properties {
+            for (prop, (dims, _)) in def.array_nd_properties.iter() {
                 if !seen_members.contains(prop) {
                     let dims = self
                         .inst_nd_shape(def, handle, prop)
@@ -6475,6 +6606,26 @@ impl Simulator {
 
     pub(super) fn check_constraint_item_impl(&mut self, item: &ConstraintItem) -> bool {
         match item {
+            // `cond -> consequent` inside a constraint block is one
+            // LogImplies expression; its guard follows §18.5.13 too.
+            ConstraintItem::Expr(expr)
+                if matches!(
+                    &Self::unparen(expr).kind,
+                    ExprKind::Binary {
+                        op: BinaryOp::LogImplies,
+                        ..
+                    }
+                ) =>
+            {
+                let ExprKind::Binary { left, .. } = &Self::unparen(expr).kind else {
+                    unreachable!()
+                };
+                match self.eval_constraint_guard(left) {
+                    Some(true) => self.cons_expr_true(expr),
+                    Some(false) => true,
+                    None => false,
+                }
+            }
             ConstraintItem::Expr(expr) => self.cons_expr_true(expr),
             ConstraintItem::Inside {
                 expr,
@@ -6531,18 +6682,27 @@ impl Simulator {
                 }
                 false
             }
+            // §18.5.13: an ERROR guard fails the constraint; it does not
+            // make an implication vacuously true or select the else arm.
             ConstraintItem::Implication {
                 condition,
                 constraint,
                 ..
-            } if self.eval_expr(condition).is_true() => self.check_constraint_item_impl(constraint),
+            } => match self.eval_constraint_guard(condition) {
+                Some(true) => self.check_constraint_item_impl(constraint),
+                Some(false) => true,
+                None => false,
+            },
             ConstraintItem::IfElse {
                 condition,
                 then_item,
                 else_item,
                 ..
             } => {
-                if self.eval_expr(condition).is_true() {
+                let Some(guard) = self.eval_constraint_guard(condition) else {
+                    return false;
+                };
+                if guard {
                     self.check_constraint_item_impl(then_item)
                 } else if let Some(ei) = else_item {
                     self.check_constraint_item_impl(ei)
@@ -6566,6 +6726,164 @@ impl Simulator {
             } => self.check_member_foreach(array, vars, body),
             _ => true,
         }
+    }
+
+    /// §18.5.8.1: an out-of-bounds index into the array a `foreach`
+    /// iterates is not automatically eliminated — the user must guard it
+    /// with a predicate. Judged with the loop variables bound: a reference
+    /// `A[k + 1]` at the last `k` names no element, so the candidate
+    /// cannot satisfy the item (the phantom element read as the type
+    /// default and the constraint passed on values chosen around it).
+    /// Only an unpacked member (fixed, dynamic or queue) is judged this
+    /// way; a packed bit-select out of bounds reads x (§11.5.1). A guard
+    /// (`(k < A.size - 1) -> …`, an if/else branch not taken) excludes the
+    /// reference, as §18.5.13 requires.
+    pub(super) fn foreach_body_index_oob(
+        &mut self,
+        handle: usize,
+        name: &str,
+        dims: &[(i64, i64)],
+        body: &ConstraintItem,
+    ) -> bool {
+        if !self.member_is_unpacked_array(handle, name) {
+            return false;
+        }
+        self.constraint_item_index_oob(name, dims, body)
+    }
+
+    fn member_is_unpacked_array(&self, handle: usize, name: &str) -> bool {
+        let mut cur = self
+            .heap
+            .get(handle)
+            .and_then(|o| o.as_ref())
+            .map(|i| i.class_name.to_string());
+        while let Some(cn) = cur {
+            let Some(cd) = self.module.classes.get(&cn) else {
+                return false;
+            };
+            if cd.queue_properties.contains_key(name)
+                || cd.array_properties.contains_key(name)
+                || cd.array_nd_properties.contains_key(name)
+            {
+                return true;
+            }
+            if Self::class_declares_member(cd, name) {
+                return false;
+            }
+            cur = cd.extends.clone();
+        }
+        false
+    }
+
+    pub(super) fn constraint_item_index_oob(
+        &mut self,
+        name: &str,
+        dims: &[(i64, i64)],
+        item: &ConstraintItem,
+    ) -> bool {
+        match item {
+            ConstraintItem::Expr(e) | ConstraintItem::DisableSoft { expr: e, .. } => {
+                self.expr_index_oob(name, dims, e)
+            }
+            ConstraintItem::Inside { expr, range, .. } => {
+                self.expr_index_oob(name, dims, expr)
+                    || range.iter().any(|r| match r {
+                        ConstraintRange::Value(v) => self.expr_index_oob(name, dims, v),
+                        ConstraintRange::Range { lo, hi } => {
+                            self.expr_index_oob(name, dims, lo)
+                                || self.expr_index_oob(name, dims, hi)
+                        }
+                    })
+            }
+            ConstraintItem::Implication {
+                condition,
+                constraint,
+                ..
+            } => {
+                self.eval_expr(condition).is_true()
+                    && self.constraint_item_index_oob(name, dims, constraint)
+            }
+            ConstraintItem::IfElse {
+                condition,
+                then_item,
+                else_item,
+                ..
+            } => {
+                if self.eval_expr(condition).is_true() {
+                    self.constraint_item_index_oob(name, dims, then_item)
+                } else {
+                    else_item
+                        .as_ref()
+                        .is_some_and(|e| self.constraint_item_index_oob(name, dims, e))
+                }
+            }
+            ConstraintItem::Block(items) => items
+                .iter()
+                .any(|it| self.constraint_item_index_oob(name, dims, it)),
+            ConstraintItem::Soft(inner) => self.constraint_item_index_oob(name, dims, inner),
+            ConstraintItem::Unique { exprs, .. } => {
+                exprs.iter().any(|e| self.expr_index_oob(name, dims, e))
+            }
+            // A nested foreach binds its own variables and is judged by
+            // its own checker arm.
+            _ => false,
+        }
+    }
+
+    fn expr_index_oob(&mut self, name: &str, dims: &[(i64, i64)], e: &Expression) -> bool {
+        // Collect the index lists of every reference to `name` first:
+        // evaluating an index needs `&mut self`, the walk borrows `e`.
+        let mut refs: Vec<Vec<Expression>> = Vec::new();
+        Self::walk_operands(e, &mut |x| match &x.kind {
+            ExprKind::Ident(h) => {
+                if let Some(seg) = h.path.last()
+                    && seg.name.name == name
+                    && !seg.selects.is_empty()
+                    && (h.path.len() == 1
+                        || (h.path.len() == 2 && h.path[0].name.name == "this"))
+                {
+                    refs.push(seg.selects.clone());
+                }
+            }
+            ExprKind::Index { .. } => {
+                let mut indices = Vec::new();
+                let mut cur = x;
+                while let ExprKind::Index { expr, index } = &cur.kind {
+                    indices.push((**index).clone());
+                    cur = expr;
+                }
+                indices.reverse();
+                let base_is_name = match &cur.kind {
+                    ExprKind::Ident(h) => h
+                        .path
+                        .last()
+                        .is_some_and(|s| s.name.name == name && s.selects.is_empty()),
+                    ExprKind::MemberAccess(bx) => bx.member.name == name,
+                    _ => false,
+                };
+                if base_is_name {
+                    refs.push(indices);
+                }
+            }
+            _ => {}
+        });
+        for indices in &refs {
+            for (index, &(lo, hi)) in indices.iter().zip(dims) {
+                if matches!(index.kind, ExprKind::Range(..)) {
+                    continue;
+                }
+                let v = self.eval_expr(index);
+                if v.has_xz() || v.is_real {
+                    continue;
+                }
+                if let Some(i) = v.to_i64()
+                    && (i < lo || i > hi)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// §18.5.8.1: `foreach (m[i…]) body` over a plain member of the object
@@ -6624,7 +6942,8 @@ impl Simulator {
                 }
             }
             self.push_local_frame(frame);
-            let ok = self.check_constraint_item_impl(body);
+            let ok = !self.foreach_body_index_oob(handle, &name, &dims, body)
+                && self.check_constraint_item_impl(body);
             self.pop_local_frame();
             if !ok {
                 return false;

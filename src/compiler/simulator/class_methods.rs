@@ -101,21 +101,20 @@ impl Simulator {
         if m == "new" {
             return None;
         }
+        let cid = self.exact_class_meta_id(decl_cls)?;
+        let slot = self.intern_method_slot(m);
         // A function of the class tables alone: memoized per (class, method).
-        if let Some(hit) = self
-            .nonvirtual_target_cache
-            .borrow()
-            .get(decl_cls)
-            .and_then(|by_m| by_m.get(m))
+        if let Some(mslot) = slot
+            && let Some(hit) = self.nonvirtual_target_cache.borrow().get(&(cid, mslot))
         {
             return hit.clone();
         }
         let v = self.nonvirtual_target_class_walk(decl_cls, m);
-        self.nonvirtual_target_cache
-            .borrow_mut()
-            .entry(decl_cls.to_string())
-            .or_default()
-            .insert(m.to_string(), v.clone());
+        if let Some(mslot) = slot {
+            self.nonvirtual_target_cache
+                .borrow_mut()
+                .insert((cid, mslot), v.clone());
+        }
         v
     }
 
@@ -281,7 +280,7 @@ impl Simulator {
                         })
                         .map(|(n, _)| n.clone()),
                 );
-                for (n, dt) in &cd.property_types {
+                for (n, dt) in cd.property_types.iter() {
                     // §7.4.1 / §6.18: an alias-typed or enum-typed property
                     // (`byte_t tx;`, `e_t [1:0] penum;`) is a packed vector
                     // too. Its dimensions live behind the typedef, so the
@@ -459,8 +458,8 @@ impl Simulator {
             ident_slow.extend(vif_props.iter().cloned());
             ident_slow.extend(self.struct_capable_names().iter().cloned());
             for (cn, cd) in self.module.classes.iter() {
-                for (p, dt) in &cd.property_types {
-                    if self.class_dt_is_event(cn, dt) {
+                for (p, dt) in cd.property_types.iter() {
+                    if self.class_dt_is_event(cn, dt) || self.event_param_prop(cn, p, dt) {
                         ident_slow.insert(p.clone());
                     }
                 }
@@ -665,7 +664,7 @@ impl Simulator {
         }
         let mut coll_candidates = Vec::new();
         for (ci, cdef) in chain.iter().enumerate() {
-            for (prop, sig) in &cdef.properties {
+            for (prop, sig) in cdef.properties.iter() {
                 if cdef.queue_properties.contains_key(prop)
                     || cdef.assoc_properties.contains_key(prop)
                     || cdef.array_properties.contains_key(prop)
@@ -681,7 +680,7 @@ impl Simulator {
         }
         let mut struct_defaults = Vec::new();
         for cdef in chain.iter().rev() {
-            for (prop, dt) in &cdef.property_types {
+            for (prop, dt) in cdef.property_types.iter() {
                 if cdef.static_properties.contains(prop)
                     || cdef.property_inits.contains_key(prop)
                     || !cdef.properties.contains_key(prop)
@@ -704,7 +703,7 @@ impl Simulator {
         // at its type's default; an absent cell read back 0.
         let mut struct_cells = Vec::new();
         for cdef in chain.iter().rev() {
-            for (prop, dt) in &cdef.property_types {
+            for (prop, dt) in cdef.property_types.iter() {
                 if cdef.static_properties.contains(prop)
                     || cdef.property_inits.contains_key(prop)
                     || !cdef.properties.contains_key(prop)
@@ -726,12 +725,24 @@ impl Simulator {
             }
         }
         let layout = std::rc::Rc::new(self.class_layout(chain, &base_props));
+        // Invariant: the slot layout is built from the same keys/values that
+        // seed `base_props`, so they must agree in count (every instance
+        // property gets a slot). Active under debug (the full test suite);
+        // a mismatch means the layout and `base_props` drifted.
+        debug_assert_eq!(
+            layout.keys.len(),
+            base_props.len(),
+            "ClassLayout out of sync with base_props"
+        );
+        let base_props = property_seed_keys.is_some().then_some(base_props);
         let t = std::rc::Rc::new(InstTemplate {
             root_without_initializers: chain.len() == 1
                 && chain[0].extends.is_none()
                 && chain[0].property_inits.is_empty(),
             has_constructor: chain[0].methods.contains_key("new"),
-            scan_prop_widths: has_value_params || chain.iter().any(|c| !c.typedef_targets.is_empty()),
+            scan_prop_widths: has_value_params
+                || chain.iter().any(|c| !c.typedef_targets.is_empty())
+                || chain.iter().any(|c| !c.type_param_names.is_empty()),
             chain: chain.to_vec(),
             base_props,
             property_seed_keys,
@@ -742,15 +753,6 @@ impl Simulator {
             struct_cells,
             layout,
         });
-        // Invariant: the slot layout is built from the same keys/values that
-        // seed `base_props`, so they must agree in count (every instance
-        // property gets a slot). Active under debug (the full test suite);
-        // a mismatch means the layout and `base_props` drifted.
-        debug_assert_eq!(
-            t.layout.keys.len(),
-            t.base_props.len(),
-            "ClassLayout out of sync with base_props"
-        );
         self.inst_templates
             .borrow_mut()
             .insert(leaf.to_string(), t.clone());
@@ -783,6 +785,8 @@ impl Simulator {
         let mut defaults: Vec<Value> = Vec::new();
         let mut write_keys: Vec<NameKey> = Vec::new();
         let mut fits: Vec<SlotFit> = Vec::new();
+        let mut handle_slots: Vec<u16> = Vec::new();
+        let mut type_param_slots: Vec<u16> = Vec::new();
         for cdef in chain.iter().rev() {
             // Deterministic iteration order: declaration order first, then any
             // remaining declared property names sorted by name.
@@ -851,6 +855,30 @@ impl Simulator {
                             None => SlotFit::Dynamic,
                         };
                         keys.push(key);
+                        let slot = (keys.len() - 1) as u16;
+                        match cdef.property_types.get(prop_name) {
+                            Some(DataType::TypeReference { name, .. }) => {
+                                if !name.has_scope()
+                                    && cdef.type_param_names.contains(&name.name.name)
+                                {
+                                    type_param_slots.push(slot);
+                                } else {
+                                    handle_slots.push(slot);
+                                }
+                            }
+                            Some(
+                                DataType::IntegerAtom { .. }
+                                | DataType::IntegerVector { .. }
+                                | DataType::Real { .. }
+                                | DataType::Enum(_)
+                                | DataType::Implicit { .. }
+                                | DataType::Simple {
+                                    kind: crate::ast::types::SimpleType::String,
+                                    ..
+                                },
+                            ) => {}
+                            _ => handle_slots.push(slot),
+                        }
                         defaults.push(v.clone());
                         // Condition-waiter write gate from the UNQUALIFIED
                         // property name so a slot write wakes the same waiters
@@ -993,6 +1021,8 @@ impl Simulator {
             .iter()
             .map(|d| name_key(d.name.rsplit("::").next().unwrap_or(&d.name)))
             .collect();
+        let has_type_param_props =
+            !type_param_slots.is_empty() || chain.iter().any(|cd| !cd.type_param_names.is_empty());
         ClassLayout {
             class_id: ClassId(id),
             class_name: ClassName::new(&chain[0].name),
@@ -1000,9 +1030,14 @@ impl Simulator {
             defaults,
             write_keys,
             fits,
+            handle_slots: handle_slots.into_boxed_slice(),
+            type_param_slots: type_param_slots.into_boxed_slice(),
+            has_type_param_props,
             coll_slots,
             coll_write_keys,
             meta_id: std::cell::Cell::new(0),
+            slot_index: std::cell::OnceCell::new(),
+            coll_slot_index: std::cell::OnceCell::new(),
         }
     }
 
@@ -1702,7 +1737,8 @@ impl Simulator {
                             .unwrap_or_else(|| super::elaborate::is_type_two_state(rt))
                         || Self::dt_is_class_handle(rt, &self.module),
                     class,
-                    collection: self.fn_returns_collection(rt),
+                    collection: self.fn_returns_collection(rt)
+                        || self.typedef_fixed_nd_dims(rt).is_some(),
                 })
             }
             _ => None,
@@ -1773,6 +1809,37 @@ impl Simulator {
         let saved_spec = self.seed_callee_spec_from_instance(handle, cname);
         self.this_stack.push(Some(handle));
         self.class_context_stack.push(Some(cname.to_string()));
+        // §8.25: freeze class-sized ranges in this receiver's parameter
+        // scope before registering the packed stride and index bounds.
+        let mut resolved;
+        let mut dt = dt;
+        if !Self::packed_dims_are_literal(dt)
+            && matches!(dt, DataType::IntegerVector { dimensions, .. }
+                | DataType::Implicit { dimensions, .. } if dimensions.len() > 1)
+        {
+            let params = self.class_param_overlay(cname);
+            let env = super::elaborate::ParamEnv::Overlay {
+                base: &self.module.parameters,
+                top: &params,
+            };
+            resolved = dt.clone();
+            if let DataType::IntegerVector { dimensions, .. }
+                | DataType::Implicit { dimensions, .. } = &mut resolved
+            {
+                for dim in dimensions {
+                    if let crate::ast::types::PackedDimension::Range { left, right, .. } = dim {
+                        for bound in [left, right] {
+                            if let Some(v) = super::elaborate::const_eval_i64_with_params_env(
+                                bound, Some(&env),
+                            ) {
+                                **bound = Self::int_literal_expr(v, bound.span);
+                            }
+                        }
+                    }
+                }
+                dt = &resolved;
+            }
+        }
         self.register_formal_type_metadata(name, dt, no_unpacked_dims);
         self.class_context_stack.pop();
         self.this_stack.pop();
@@ -1816,6 +1883,44 @@ impl Simulator {
         ))
     }
 
+    /// §8.25: the width of a param-sized return type as bound at `handle` —
+    /// value parameters read from the object plus TYPE parameters bound to
+    /// their concrete widths, so `$bits(TD)` folds against the
+    /// specialization. `static_dyn_w` (already computed for a static,
+    /// no-object call) short-circuits. 0 when the range cannot fold.
+    fn instance_dyn_ret_width(
+        &self,
+        handle: usize,
+        rt: &DataType,
+        static_dyn_w: Option<u32>,
+    ) -> u32 {
+        if let Some(w) = static_dyn_w {
+            return w;
+        }
+        let mut values: HashMap<String, Value> =
+            self.instance_value_params(handle).into_iter().collect();
+        if let Some(inst) = self.heap.get(handle).and_then(|o| o.as_ref()) {
+            let cn = inst.class_name.clone();
+            if let Some(prefix) = self.module_class_instance_scope(&cn, handle) {
+                let dot = format!("{prefix}.");
+                for (k, v) in &self.module.parameters {
+                    if let Some(bare) = k.strip_prefix(&dot)
+                        && !bare.contains('.')
+                    {
+                        values.entry(bare.to_string()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+        }
+        for (tp, tw) in self.instance_type_param_widths(handle) {
+            values
+                .entry(tp)
+                .or_insert_with(|| Value::from_u64(u64::from(tw), tw));
+        }
+        let scope = self.instance_param_env(&values);
+        super::elaborate::resolve_type_width_env(rt, Some(&scope), Some(&self.module.typedefs))
+    }
+
     pub(super) fn method_formal_param_width(
         &mut self,
         handle: usize,
@@ -1825,12 +1930,23 @@ impl Simulator {
         if Self::packed_dims_are_literal(dt) {
             return None;
         }
-        // Only a typedef of the class itself can be sized by its parameters;
-        // look before seeding the receiver's specialization.
-        if let DataType::TypeReference { name, .. } = dt
-            && (name.has_scope() || self.class_local_typedef(cname, &name.name.name).is_none())
-        {
-            return None;
+        // Only a typedef of the class itself or a class type parameter can be
+        // sized by its parameters; look before seeding the receiver's
+        // specialization.
+        if let DataType::TypeReference { name, dimensions, .. } = dt {
+            if name.has_scope() {
+                return None;
+            }
+            if dimensions.is_empty()
+                && let Some(bound) = self.obj_type_param(handle, cname, &name.name.name)
+                && let Some(w) = self.concrete_type_width(bound.trim())
+                && w > 0
+            {
+                return Some(w);
+            }
+            if self.class_local_typedef(cname, &name.name.name).is_none() {
+                return None;
+            }
         }
         let saved = self.seed_callee_spec_from_instance(handle, cname);
         self.this_stack.push(Some(handle));
@@ -2003,11 +2119,10 @@ impl Simulator {
         start_class: &str,
         method_name: &str,
     ) -> Option<MethodDef> {
-        if let Some(hit) = self
-            .method_def_cache
-            .borrow()
-            .get(start_class)
-            .and_then(|m| m.get(method_name))
+        let start_id = self.exact_class_meta_id(start_class)?;
+        let slot = self.intern_method_slot(method_name);
+        if let Some(mslot) = slot
+            && let Some(hit) = self.method_def_cache.borrow().get(&(start_id, mslot))
         {
             return hit.clone();
         }
@@ -2017,11 +2132,12 @@ impl Simulator {
         while let Some(cn) = probe {
             if let Some(m) = self.cached_class_method(cn, method_name) {
                 if cn != start_class
+                    && let Some(mslot) = slot
+                    && let Some(def_id) = self.exact_class_meta_id(cn)
                     && let Some(shared) = self
                         .method_def_cache
                         .borrow()
-                        .get(cn)
-                        .and_then(|map| map.get(method_name))
+                        .get(&(def_id, mslot))
                         .and_then(|opt| opt.as_ref())
                 {
                     found = Some(shared.clone());
@@ -2042,20 +2158,18 @@ impl Simulator {
                 .get(cn)
                 .and_then(|class_def| class_def.extends.as_deref());
         }
-        let mut cache = self.method_def_cache.borrow_mut();
-        if let (Some(cn), Some(md)) = (def_class, &found)
-            && cn != start_class
-        {
-            cache
-                .entry(cn.to_string())
-                .or_default()
-                .entry(method_name.to_string())
-                .or_insert_with(|| Some(md.clone()));
+        if let Some(mslot) = slot {
+            let mut cache = self.method_def_cache.borrow_mut();
+            if let (Some(cn), Some(md)) = (def_class, &found)
+                && cn != start_class
+                && let Some(def_id) = self.exact_class_meta_id(cn)
+            {
+                cache
+                    .entry((def_id, mslot))
+                    .or_insert_with(|| Some(md.clone()));
+            }
+            cache.insert((start_id, mslot), found.clone());
         }
-        cache
-            .entry(start_class.to_string())
-            .or_default()
-            .insert(method_name.to_string(), found.clone());
         found
     }
 
@@ -2130,19 +2244,27 @@ impl Simulator {
         // method frame; non-string bindings clear any outer string flag so a
         // `PI#(int)` call nested inside `PI#(string)` stays integral.
         if let Some(h) = self.this_stack.last().copied().flatten() {
-            let owners = self.prop_owners(cname);
-            for (p, (_, cd)) in owners.iter() {
-                if self.class_prop_is_type_param(cd, p).is_some() {
-                    if self.class_prop_param_is_string(h, p) {
-                        if !self.string_signals.contains(p.as_str())
-                            && class_metadata!(self.string_signals, insert(p.to_string()))
+            let skip_type_param_scan = self
+                .heap
+                .get(h)
+                .and_then(|o| o.as_ref())
+                .and_then(|inst| inst.layout.as_deref())
+                .is_some_and(|l| !l.has_type_param_props);
+            if !skip_type_param_scan {
+                let owners = self.prop_owners(cname);
+                for (p, (_, cd)) in owners.iter() {
+                    if self.class_prop_is_type_param(cd, p).is_some() {
+                        if self.class_prop_param_is_string(h, p) {
+                            if !self.string_signals.contains(p.as_str())
+                                && class_metadata!(self.string_signals, insert(p.to_string()))
+                            {
+                                signals.push(p.to_string());
+                            }
+                        } else if self.string_signals.contains(p.as_str())
+                            && !props.iter().any(|sp| sp == p)
                         {
-                            signals.push(p.to_string());
+                            self.forget_string_flag(p);
                         }
-                    } else if self.string_signals.contains(p.as_str())
-                        && !props.iter().any(|sp| sp == p)
-                    {
-                        self.forget_string_flag(p);
                     }
                 }
             }
@@ -2290,7 +2412,7 @@ impl Simulator {
             let Some(cd) = self.module.classes.get(cn) else {
                 break;
             };
-            for p in &cd.string_properties {
+            for p in cd.string_properties.iter() {
                 if seen.insert(p.clone()) {
                     props.push(p.clone());
                 }
@@ -2647,6 +2769,7 @@ impl Simulator {
                 let dyn_ret_type: Option<DataType> =
                     plan.ret.as_ref().and_then(|r| r.dyn_ret.clone());
                 self.push_queue_frame();
+                let struct_coll_in_base = self.pending_struct_coll_in.len();
                 let formal_dyn = self.begin_formal_dyn();
                 // `output`/`inout`/`ref` formals copy back to the caller's
                 // actual on return (e.g. `randomize_instr(output riscv_instr
@@ -2718,8 +2841,19 @@ impl Simulator {
                             None
                         };
                         let chk_dt = local.unwrap_or(&port.data_type);
-                        matches!(self.resolve_dt_ref(chk_dt), DataType::Struct(_))
+                        let resolved_chk = self.resolve_dt_ref(chk_dt);
+                        let multi_packed = matches!(
+                            resolved_chk,
+                            DataType::IntegerVector { dimensions, .. }
+                            | DataType::Implicit { dimensions, .. }
+                                if dimensions.len() > 1
+                        );
+                        matches!(resolved_chk, DataType::Struct(_))
+                            || multi_packed
                             || self.names_packed_array_of_named(chk_dt)
+                            || matches!(self.resolve_dt_ref(chk_dt),
+                                DataType::IntegerVector { dimensions, .. }
+                                | DataType::Implicit { dimensions, .. } if dimensions.len() > 1)
                     } {
                         self.register_method_formal_type_metadata(
                             handle,
@@ -2738,7 +2872,7 @@ impl Simulator {
                         .filter(|_| arg_supplied(i))
                         .or_else(|| Self::default_actual(port));
                     let is_event_port =
-                        port.dimensions.is_empty() && self.class_dt_is_event(cname, &port.data_type);
+                        port.dimensions.is_empty() && self.method_dt_is_event(handle, cname, &port.data_type);
                     // Freeze the actual in the caller, before installing this method's
                     // receiver and locals. Ref writes go directly to that storage.
                     let ref_storage = if !is_event_port
@@ -2793,6 +2927,7 @@ impl Simulator {
                             self.bind_unpacked_struct_arg(
                                 &port.name.name,
                                 &port.data_type,
+                                port.direction,
                                 actual,
                                 &mut locals,
                                 Some(handle),
@@ -2801,6 +2936,7 @@ impl Simulator {
                             None
                         };
                         if let Some(struct_entries) = struct_arg_binding {
+                            queue_writebacks.append(&mut self.pending_struct_coll_wb);
                             // §13.5.2: a struct METHOD formal binds member-wise (above) but
                             // skips the scalar formal registration below, so `p_elem_type`
                             // misses it and a whole-struct reference to the formal reads a
@@ -3397,6 +3533,13 @@ impl Simulator {
                             })
                             .cloned();
                         let su = su.or_else(|| ret_bound_su.clone());
+                        // §13.4.1: the implicit result also needs the packed
+                        // layout for reads and writes through member names.
+                        if su.is_none() && self.packed_struct_formal_width(&f.return_type).is_some() {
+                            self.register_method_formal_type_metadata(
+                                handle, cname, rn, &f.return_type, true,
+                            );
+                        }
                         if let Some(su) = su {
                             // §13.4.1: and the return variable is a variable
                             // of that type, so a whole-struct assignment to
@@ -3424,7 +3567,7 @@ impl Simulator {
                     let mut init = if matches!(
                         &method.kind,
                         ClassMethodKind::Function(f)
-                            if self.class_dt_is_event(cname, &f.return_type)
+                            if self.method_dt_is_event(handle, cname, &f.return_type)
                     ) {
                         self.note_event_handle_live();
                         let k = self.fresh_unbacked_event_key(rn);
@@ -3519,7 +3662,16 @@ impl Simulator {
                         locals.insert(rn.to_string(), init);
                     }
                     if let ClassMethodKind::Function(f) = &method.kind {
-                        self.note_plain_formal_range(rn, &f.return_type);
+                        if matches!(self.resolve_dt_ref(&f.return_type),
+                            DataType::IntegerVector { dimensions, .. }
+                            | DataType::Implicit { dimensions, .. } if dimensions.len() > 1)
+                        {
+                            self.register_method_formal_type_metadata(
+                                handle, cname, rn, &f.return_type, true,
+                            );
+                        } else {
+                            self.note_plain_formal_range(rn, &f.return_type);
+                        }
                     }
                     // Register the return variable's class type so an
                     // implicit-return `funcname = new()` knows WHICH class to
@@ -3707,6 +3859,7 @@ impl Simulator {
                     self.ref_binding_stack.push(HashMap::default());
                     self.refresh_ref_redirect_hot();
                 }
+                self.install_struct_formal_colls(struct_coll_in_base);
                 self.push_local_frame_typed(locals, frame_types);
                 // §8.6, §6.21: class methods have their own automatic
                 // activation even when called by a static task.
@@ -3809,7 +3962,10 @@ impl Simulator {
                     {
                         r.collection
                     }
-                    (ClassMethodKind::Function(f), _) => self.fn_returns_collection(&f.return_type),
+                    (ClassMethodKind::Function(f), _) => {
+                        self.fn_returns_collection(&f.return_type)
+                            || self.typedef_fixed_nd_dims(&f.return_type).is_some()
+                    }
                     _ => false,
                 };
                 self.fn_ret_collection_stack.push(method_ret_collection);
@@ -3831,9 +3987,20 @@ impl Simulator {
                     // §11.6.1: `return a + b;` is sized by the type bound to
                     // `T`, not by its operands.
                     ClassMethodKind::Function(f) => tp_ret_fit.map_or_else(
-                        || {
-                            self.scalar_formal_integral(&f.return_type)
-                                .map_or(0, |(w, _)| w)
+                        || match &dyn_ret_type {
+                            // §8.25: a return range sized by a class
+                            // parameter — value or TYPE
+                            // (`logic [$bits(TD):0]`) — sizes the return
+                            // expression in the assignment-like context of
+                            // the return type; resolve it against this
+                            // object's bindings so the carry out of
+                            // `return a + b;` survives.
+                            Some(rt) => {
+                                self.instance_dyn_ret_width(handle, rt, static_dyn_w)
+                            }
+                            None => self
+                                .scalar_formal_integral(&f.return_type)
+                                .map_or(0, |(w, _)| w),
                         },
                         |(w, _)| w,
                     ),
@@ -3841,7 +4008,7 @@ impl Simulator {
                 };
                 self.fn_ret_ctx_stack.push(method_ret_ctx);
                 let frame = match &method.kind {
-                    ClassMethodKind::Function(f) if self.class_dt_is_event(cname, &f.return_type) => {
+                    ClassMethodKind::Function(f) if self.method_dt_is_event(handle, cname, &f.return_type) => {
                         ReturnPatternType::Event
                     }
                     ClassMethodKind::Function(f) if Self::ret_may_take_pattern(&f.return_type) => {
@@ -3858,7 +4025,8 @@ impl Simulator {
                     match &method.kind {
                         ClassMethodKind::Function(f)
                             if fn_ret_name.is_some()
-                                && self.fn_ret_coll_dims(&f.return_type).is_some() =>
+                                && (self.fn_ret_coll_dims(&f.return_type).is_some()
+                                    || self.typedef_fixed_nd_dims(&f.return_type).is_some()) =>
                         {
                             Some(f.clone())
                         }
@@ -3992,7 +4160,11 @@ impl Simulator {
                     None
                 };
                 if let Some(cval) = compiled_val {
-                    self.return_value = Some(cval);
+                    // As for a free function (`eval_user_function`): an array
+                    // left in the return variable is read below.
+                    if method_ret_coll.is_none() || self.pending_ret_collection.is_some() {
+                        self.return_value = Some(cval);
+                    }
                 } else {
                     if aliased_formals
                         && let Some(aliases) = self.ref_alias_stack.last()
@@ -4046,11 +4218,15 @@ impl Simulator {
                     if let Some(k) = heat_key {
                         self.compiled_method_heat_stack.push(k);
                     }
+                    let typedef_undo_mark = self.local_typedef_undo.len();
                     for stmt in body {
                         self.exec_statement(stmt);
                         if self.break_flag || self.return_flag {
                             break;
                         }
+                    }
+                    if self.local_typedef_undo.len() > typedef_undo_mark {
+                        self.restore_local_typedefs(typedef_undo_mark);
                     }
                     if heat_key.is_some() {
                         self.compiled_method_heat_stack.pop();
@@ -4156,6 +4332,8 @@ impl Simulator {
                             self.pending_ret_collection = Some(RET_SNAP.to_string());
                         }
                         self.return_value = Some(Value::zero(32));
+                    } else if self.snapshot_ret_fixed(&n) {
+                        self.return_value = Some(Value::zero(32));
                     }
                 }
                 let implicit = fn_ret_name.and_then(|rn| {
@@ -4208,19 +4386,7 @@ impl Simulator {
                 // last assignment happened to carry.
                 if let Some(rt) = &dyn_ret_type {
                     if !ret.is_real {
-                        let w = match static_dyn_w {
-                            Some(w) => w,
-                            None => {
-                                let values: HashMap<String, Value> =
-                                    self.instance_value_params(handle).into_iter().collect();
-                                let scope = self.instance_param_env(&values);
-                                super::elaborate::resolve_type_width_env(
-                                    rt,
-                                    Some(&scope),
-                                    Some(&self.module.typedefs),
-                                )
-                            }
-                        };
+                        let w = self.instance_dyn_ret_width(handle, rt, static_dyn_w);
                         if w > 0 && (w != ret.width || ret.is_fill) {
                             ret = ret.resize_for_assign(w);
                         }
@@ -4270,6 +4436,21 @@ impl Simulator {
                             || super::elaborate::is_type_signed(&f.return_type),
                             |r| r.signed,
                         );
+                    }
+                }
+                // §13.4.1: a typedef of an integer has the same signing
+                // as the underlying type. Unresolved handle types pass through.
+                if !ret.is_real && !ret_is_string && dyn_ret_type.is_none()
+                    && let ClassMethodKind::Function(f) = &method.kind
+                    && let DataType::TypeReference { name, dimensions, .. } = &f.return_type
+                    && dimensions.is_empty()
+                {
+                    let base = if name.has_scope() { None } else {
+                        self.class_local_typedef(&cname, &name.name.name)
+                    }.unwrap_or(&f.return_type);
+                    let ty = super::elaborate::resolve_typedef_chain(base, self.method_typedef_types());
+                    if matches!(ty, DataType::IntegerVector { .. } | DataType::IntegerAtom { .. }) {
+                        ret.is_signed = super::elaborate::is_type_signed(ty);
                     }
                 }
                 ret = Self::ret_two_state(ret, ret_conv);

@@ -380,21 +380,40 @@ thread_local! {}
 // Collection projections, fixed cells and class-member NBA operands.
 // 5f82: scale class member slices, preserve select widths and restart type inheritance at explicit directions.
 // 5f83: use declared field bounds for indexed packed stores (§7.4.6).
+// 5f86: a class-handle member of an unpacked-struct input formal, compared with `==`/`!=`/`===`/`!==`,
+// is a leaf register too (§8.4, §11.4.5, §13.5.2).
+// 5f83: sequence event/triggered resolution for instances and arguments.
+// 5f83: a rooted port actual connected to a packed member or an element reads the parent's data
+// (§23.3.3, §7.2.1), not a same-named declaration of the child.
+// 5f84: a formal whose typedef is an array of structs is not laid out as one struct (§6.18).
+// 5f8a: lexical clocks, member events, queue concatenation and scoped ref calls.
+// 5f8c: array formals, static collections, process loops and packed members.
+// 5f8d: method signal ranges and unpacked collection element types.
+// 5f8e: local increments and scalar functions on unpacked structures.
+// 5f8f: whole-array arguments and nested structure returns.
+// 5f90: a cast to an integral type has that type's sign (§6.24.1, §11.8.1).
+// 5f91: a variable is not folded to the value of a parameter that it hides (§23.9).
+// 5f92: unpacked struct arguments keep their member bindings across calls (§13.5.1).
+// 5f93: scoped packed selects retain their element width in methods (§7.4.1).
+// 5f94: compiled clocking-block input reads through virtual interfaces (§14.13, §25.9).
+// 5f94: free functions keep array locals and array formals in frame arrays (§7.4, §7.5, §13.5).
+// 5f94: a method's own name hides a packed array of the module in its selects (§23.9).
+// 5f95: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
+// 5f96: unpacked-struct results, locals and non-input formals of free functions (§7.2, §13.4.1, §13.5.2).
+// 5f97: packed method formals and results use their own stride (§7.4.1).
+// 5f98: preserve function semantics for discarded $cast results (§6.24.2).
+// 5f9a: a function lowered from VHDL compiles unless it works on an array sized at run time.
 // Downstream scheduling, coverage and collection behavior merged with the above; the `a...` range
 // is downstream's.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
-// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
-// a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
-// a25e: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
 // a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
-// a266: a25e and a265 together.
 // a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
-// a275: a function lowered from VHDL compiles unless it works on an array sized at run time.
 // a27d: a constant part-select store to a local compiles at any width (§11.5.1).
 // a283: a function of the top module reads the module's integral parameters as constants (§6.20).
 // a287: a select of a class property is placed by its packed dimensions (§7.4.1, §8.11).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a287;
+// a288: upstream's compiled-method changes, a283 and a287 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a288;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -424,6 +443,11 @@ struct SpecPropWidth {
     /// lists for `class`, or `None` for one they do not hold. Whole values,
     /// not their digits: `3'd5` and `8'd5` size `[$bits(P)-1:0]` differently.
     params: Vec<Option<Value>>,
+    /// §8.25: the width each TYPE parameter on the class chain resolves to
+    /// for this specialization (`instance_type_param_widths`); a range like
+    /// `[$bits(TD)-1:0]` folds against these bindings. Empty when no TYPE
+    /// parameter sizes the property.
+    type_param_widths: Vec<(String, u32)>,
     /// `None`: the declared width stands.
     width: Option<u32>,
 }
@@ -993,19 +1017,23 @@ macro_rules! write_sig {
 // §14.13, §7.4: a block that reads an element of an array clocking input depends on its sample.
 // RangeSelect carries the declared element width (§11.5.1).
 // §7.4.6: keep indexed packed stores within the selected field.
+// Scoped call receivers, scope formatting and local queue copies.
+// Class events, lexical clock reads and member queue concatenation.
+// §6.16, §7.4.2: an element of a 2-D array of strings keeps its own length.
+// §6.24.1, §11.8.1: a cast to an integral type has that type's sign.
+// §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
+// parameter that it hides.
+// §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
+// formal reads 0 out of range.
+// §7.4.6, Table 7-1: a dense array operand records a null element default.
 // Downstream scheduling, coverage and collection behavior merged with the above; a lower-case
 // letter marks downstream's formats.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
-// §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
-// §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
-// parameter that it hides (s32).
-// §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
-// formal reads 0 out of range (s33).
-// §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
 // XZCMBs42: a function lowered from VHDL compiles unless it works on an array sized at run time.
 // §11.5.1: a constant part-select store to a local compiles at any width (s4a).
 // §6.20: a function of the top module reads the module's integral parameters as constants (s50).
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs50";
+// s54: upstream's prepared blocks and s50 together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs54";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -1069,6 +1097,7 @@ mod constraint_solver;
 mod constraint_targets;
 mod construction;
 mod coverage;
+mod cross_sets;
 mod coverage_transitions;
 mod coverage_implicit;
 mod coverage_option_access;
@@ -1085,6 +1114,8 @@ mod expressions;
 mod file_io;
 mod formatting;
 mod functions;
+mod frame_arrays;
+pub(crate) mod struct_results;
 mod initialization;
 mod inline_constraints;
 mod inspection;
@@ -1106,6 +1137,7 @@ mod profiling;
 mod pure_code;
 mod self_latch;
 mod sens_check;
+mod seq_instances;
 mod sensitivity;
 mod settling;
 mod shared_target_bits;
@@ -1296,7 +1328,8 @@ pub struct Simulator {
     /// AVIP run). Class/typedef tables are elaboration-static, and per-handle
     /// type bindings are applied AFTER the cached raw lookup, so both maps
     /// are sound to memoize for the life of the run.
-    prop_raw_ty_cache: std::cell::RefCell<HashMap<String, HashMap<String, Option<String>>>>,
+    #[serde(skip)]
+    prop_raw_ty_cache: std::cell::RefCell<Vec<Option<HashMap<String, Option<String>>>>>,
     typedef_target_cache:
         std::cell::RefCell<HashMap<String, HashMap<String, Option<crate::ast::types::DataType>>>>,
     collection_dim_cache: std::cell::RefCell<HashMap<String, bool>>,
@@ -1353,8 +1386,9 @@ pub struct Simulator {
     /// lookups instead of four map probes plus a linear scan PER ANCESTOR
     /// LEVEL. `true` = per-instance collection (`<handle>#<member>`);
     /// `Some(class)` = static fixed array owned by that class.
+    #[serde(skip)]
     #[allow(clippy::type_complexity)]
-    class_coll_index: std::cell::RefCell<HashMap<String, HashMap<String, Option<String>>>>,
+    class_coll_index: std::cell::RefCell<Vec<Option<HashMap<String, Option<String>>>>>,
     /// Per class: bare names that NO class in its inheritance chain declares
     /// as a property (locals, module signals, method formals). Every bare
     /// identifier evaluated inside a class method asked
@@ -1395,6 +1429,18 @@ pub struct Simulator {
     /// copied (`Simulator::decl_param_rows`).
     #[serde(skip)]
     decl_param_rows: std::cell::Cell<u64>,
+    /// Hashes of the whole simulation state taken to find a cycle
+    /// (`Simulator::state_hashes`).
+    #[serde(skip)]
+    state_hashes: std::cell::Cell<u64>,
+    /// Receivers of a member select evaluated to look for a class handle
+    /// (`Simulator::member_receiver_reads`).
+    #[serde(skip)]
+    member_receiver_reads: u64,
+    /// Signals compared to find a bare name by its last segment
+    /// (`Simulator::leaf_name_candidates`).
+    #[serde(skip)]
+    leaf_name_candidates: std::cell::Cell<u64>,
     /// Names process loops have asked about as static block variables
     /// (`Simulator::process_loop_cell_lookups`).
     #[serde(skip)]
@@ -1528,12 +1574,6 @@ pub struct Simulator {
     /// declare that leaf. Avoids rescanning the complete flattened namespace
     /// for every continuous assignment and combinational block.
     scope_parents_by_leaf: HashMap<Arc<str>, Vec<Arc<str>>>,
-    /// Lazy per-array element-ID cache: array_name → Vec where index is the
-    /// element index and the value is the flat signal_id (None if missing).
-    /// Populated on first miss in the hot write/read path; avoids per-access
-    /// `format!("{}[{}]", name, i)` + HashMap lookup on tight loops like
-    /// memory wipe/load in testbenches.
-    array_elem_ids: HashMap<String, Vec<i64>>,
     /// Compact resolver for 1D unpacked-array elements: `base_name` →
     /// (`first_id`, `lo`, `hi`). The N elements of a 1D array occupy
     /// contiguous signal_ids `first_id..=first_id + (hi-lo)`, so name-style
@@ -1791,6 +1831,19 @@ pub struct Simulator {
     pub stuck_clock_aborted: bool,
     compiled: bool,
     pub monitor: Option<(String, Vec<Expression>)>,
+    /// Active `$fmonitor*` tasks (§21.3.2: any number can be active at
+    /// once, unlike the single `$monitor`): task name, arguments (the
+    /// descriptor first), arming instance scope, arming `%m` suffix,
+    /// previously printed argument values, and the descriptor value as
+    /// armed, which `$fclose` cancels by.
+    pub fmonitors: Vec<(
+        String,
+        Vec<Expression>,
+        String,
+        String,
+        Option<Vec<Value>>,
+        i32,
+    )>,
     /// `$monitoroff` pauses (not destroys) the monitor; `$monitoron` resumes.
     pub monitor_paused: bool,
     /// System-task names already warned about this run — both the generic
@@ -1856,6 +1909,10 @@ pub struct Simulator {
     /// the site's `stat_key`. Not saved: monitors re-register on restore.
     #[serde(skip)]
     seq_monitor_names: std::collections::HashMap<usize, String>,
+    /// §9.4.2.4: the named sequences that an event control waits on.
+    awaited_sequences: HashSet<String>,
+    /// Set while the monitor of any other sequence is compiled.
+    sva_calls_off: bool,
     /// §16.9.5 (#1717): sequence-monitor event names whose matches settled
     /// during this `tick_sva_sites_inner` pass, fired after the site loop
     /// releases its borrows (`fire_named_event` needs `&mut self`).
@@ -1956,6 +2013,7 @@ pub struct Simulator {
     /// Moves when a site's guard or clocks change after registration, so
     /// `sva_scan` is built again.
     #[serde(skip)]
+    has_guarded_assertion_clock: bool,
     sva_sites_gen: u64,
     /// A site's clock event is recorded (`fired`) and not evaluated yet.
     sva_owed: bool,
@@ -2357,6 +2415,13 @@ pub struct Simulator {
     /// (#1149) Whether the `u32::MAX` marker (an entry with no resolvable
     /// read) is in `deferred_proc_entries`.
     deferred_proc_unres: bool,
+    /// Counts the times `deferred_proc_entries` was drained or rebuilt.
+    deferred_proc_gen: u64,
+    /// Per comb entry, the `deferred_proc_gen` in which all its reads were
+    /// listed: until the next drain, listing them again changes nothing.
+    deferred_entry_gen: Vec<u64>,
+    /// Reads visited to list them (`Simulator::deferred_read_visits`).
+    deferred_read_visits: u64,
     /// The buffer of a deferring settle's changed signals: the ones its
     /// process wrote (the dirty seeds), then the outputs its eager entries
     /// changed. A deferred `always` entry lists these, not every signal it
@@ -2523,8 +2588,12 @@ pub struct Simulator {
     /// Class instance heap (index 0 is null).
     heap: object_heap::ObjectHeap,
     /// Class reclamation bookkeeping (`heap_gc`): heap length at the last
-    /// collection, live objects it left, and running totals.
+    /// collection and monotonic allocation count, live objects it left, and
+    /// running totals. `class_gc_allocs` tracks every allocation (including
+    /// recycled free-list handle reuses that leave `len` unchanged) so GC
+    /// triggers even when the free-list keeps `heap.len()` stable.
     class_gc_heap_len: usize,
+    class_gc_allocs: u64,
     /// Objects live after the last collection, ascending. Handles are only
     /// ever appended, so these plus the slots from `class_gc_scan_from` on
     /// are every live object: a collection never walks dead slots.
@@ -2584,6 +2653,9 @@ pub struct Simulator {
     /// while an entry is live, the same node at the same depth returns the
     /// value instead of running the call again. See `recv_call_once_eval`.
     recv_call_memo: Vec<(usize, usize, Value)>,
+    /// Struct comparisons and assignments in progress that hold a value in a
+    /// scratch struct (`hold_struct_operand`): each nesting level names its own.
+    struct_cmp_depth: u32,
     /// A virtual-interface handle token has been stored in a collection
     /// element (see `queue_eval_arg`): receivers may then resolve BY VALUE.
     vif_tokens_stored: bool,
@@ -2751,6 +2823,10 @@ pub struct Simulator {
     ctor_class_stack: Vec<(usize, String)>,
     /// (var.prop) null-deref reads already reported (in-method soft errors).
     reported_null_derefs: std::collections::HashSet<String>,
+    /// Count of in-method null-deref soft errors, reported or deduplicated.
+    /// A constraint guard (§18.5.13) snapshots this around its evaluation:
+    /// a change means a subexpression errored (ERROR in Fig. 18-3).
+    null_deref_errors: u64,
     /// Queue of specializations pending static-init, processed iteratively
     /// by `ensure_spec_statics` to avoid deep Rust stack recursion.
     pending_spec_inits: Vec<(String, String)>,
@@ -2814,6 +2890,13 @@ pub struct Simulator {
     /// (re)declared, we snapshot the caller's `name.*`/`name[*]` signals into
     /// the top frame; on exit we restore them.
     queue_frame_saves: Vec<Vec<(String, QueueLocalSave)>>,
+    /// §6.21: the struct members of activations whose process does not run, by
+    /// `QueueLocalSave::owner` (`park_struct_members`).
+    parked_members: HashMap<String, QueueLocalSave>,
+    /// An activation had struct members to park.
+    has_member_owners: bool,
+    /// The process switch only evaluates a condition, which changes nothing.
+    quiet_member_switch: bool,
     /// Per-call-frame rename map for local dynamic arrays/queues/assoc
     /// locals (bare name -> process-unique storage key). See
     /// `ProcessContext::local_dyn`.
@@ -3004,6 +3087,8 @@ pub struct Simulator {
     local_stack: Vec<LocalFrame>,
     /// Open block scopes; see `ProcessContext::block_scope_saves`.
     block_scope_saves: Vec<BlockScopeSave>,
+    /// Undo log for block/method-local `typedef` statements (§6.18).
+    pub(super) local_typedef_undo: Vec<(String, Option<u32>, Option<crate::ast::types::DataType>)>,
     /// `(body address, frame generation)` of the synchronous loop body whose
     /// block scope `loop_scope_open` holds open across iterations.
     hoisted_scope: (usize, u64),
@@ -3062,7 +3147,8 @@ pub struct Simulator {
     /// class-perf Step 7: memoized `is_static_method` (whole-chain — an
     /// ancestor's static declaration wins, exactly like the walk it
     /// replaces).
-    is_static_method_memo: std::cell::RefCell<HashMap<String, HashMap<String, bool>>>,
+    #[serde(skip)]
+    is_static_method_memo: std::cell::RefCell<HashMap<(u32, u16), bool>>,
     /// Current covergroup instance if in sampling context.
     cg_this: Option<usize>,
     /// Processes waiting for join
@@ -3520,6 +3606,7 @@ pub struct Simulator {
     /// the object's sequence is unaffected by any thread reseeding and vice
     /// versa.
     obj_rng: HashMap<usize, SvRng>,
+    obj_default_rng: HashMap<usize, SvRng>,
     /// Handles of the objects whose `randomize()` is currently executing
     /// (a stack — a constraint/post_randomize may randomize another object).
     /// `cur_rng` consults the top of this stack first.
@@ -3741,6 +3828,9 @@ pub struct Simulator {
     class_real_props: HashSet<String>,
     /// Every class property name declared `event`, built on first use.
     class_event_prop_names: Option<std::rc::Rc<HashSet<String>>>,
+    /// The classes of the objects constructed so far that bind a type
+    /// parameter to `event` (`note_event_type_params`).
+    event_param_classes: HashSet<String>,
     /// Fast-path NBA buffer: pre-resolved (signal_id, value) pairs.
     nba_fast: Vec<NbaFast>,
     /// Pattern target writes collected before scheduling their NBA updates.
@@ -3954,6 +4044,27 @@ pub struct Simulator {
     /// The cursor is a `u32` (never `usize::MAX`-sentinel — the executor
     /// compares against `keys.len()`).
     foreach_arena: Vec<(Vec<Value>, u32)>,
+    /// §6.21, §7.4, §7.5: the frame arrays of the running compiled function
+    /// activation (`frame_arrays.rs`), swapped per activation like
+    /// `foreach_arena`.
+    #[serde(skip)]
+    frame_arrays: Vec<frame_arrays::FrameArr>,
+    /// §13.5.1: per function name, (declaration offset, input array
+    /// formals) a compiled run with frame arrays has proven it copies in at
+    /// entry and never writes; their binding needs no copy of its own
+    /// (`frame_array_alias_ports`).
+    /// §13.5.1: the leaves of a struct actual at one call site, by the
+    /// actual's address and span, with member reads spelled as dotted names
+    /// whose resolution caches survive from call to call
+    /// (`struct_formal_leaves_cached`).
+    #[serde(skip)]
+    struct_leaf_cache: HashMap<(usize, u32, u32, u64), (String, usize, std::rc::Rc<Vec<(String, Expression, u32, bool)>>)>,
+    /// §13.4.1: the result-leaf seeds of a function returning an unpacked
+    /// struct, by name and declaration offset (`struct_return_leaf_seeds`).
+    #[serde(skip)]
+    struct_ret_seed_cache: HashMap<(String, usize), std::rc::Rc<Vec<(String, Value)>>>,
+    #[serde(skip)]
+    frame_array_input_alias: HashMap<String, Vec<(usize, std::rc::Rc<[usize]>)>>,
     /// Spare register files for the combinational and continuous-assignment
     /// bytecode a settle evaluates (`enter_private_regs`). A compiled method
     /// or process loop waiting in an interpreted call keeps its live
@@ -4334,7 +4445,7 @@ pub struct Simulator {
     struct_capable_prop_names: std::cell::OnceCell<HashSet<String>>,
     /// See `struct_member_name_possible`.
     #[serde(skip)]
-    struct_typed_member_names: std::cell::OnceCell<HashSet<String>>,
+    struct_member_names: std::cell::OnceCell<(HashSet<String>, HashSet<String>)>,
     /// Member names that appear as dynamic/queue/associative members of a
     /// struct type a class property (or a type-parameter binding, which can
     /// only name a typedef) can resolve to — the cheap gate in front of
@@ -4384,6 +4495,9 @@ pub struct Simulator {
     /// See `class_member_names`.
     #[serde(skip)]
     class_member_names_cell: std::cell::OnceCell<ClassMemberNames>,
+    /// The names of the `event` type (`event_type_names`), built on first use.
+    #[serde(skip)]
+    event_type_names_cell: std::cell::OnceCell<HashSet<String>>,
     /// `$bits` operands known to be neither class-typed nor dynamically
     /// sized (§20.6.2), see `special_bits_operand`: a direct-mapped table of
     /// (operand expression address, its name's address, its name's length).
@@ -4391,9 +4505,11 @@ pub struct Simulator {
     /// restore.
     #[serde(skip)]
     class_bits_plain: Vec<(usize, usize, usize)>,
+    /// High-traffic class-metadata memos keyed by `ClassId` / `(ClassId, u16)`
+    /// using `class_meta` and `method_slot_ids`.
     /// See `nonvirtual_target_class`.
-    #[allow(clippy::type_complexity)]
-    nonvirtual_target_cache: std::cell::RefCell<HashMap<String, HashMap<String, Option<String>>>>,
+    #[serde(skip)]
+    nonvirtual_target_cache: std::cell::RefCell<HashMap<(u32, u16), Option<String>>>,
     /// `class_is_a` answer cache: (derived, base) -> bool.
     class_is_a_cache: std::cell::RefCell<HashMap<(String, String), bool>>,
     /// O(1) Cohen's display + sorted interface ID table for `$cast` / `class_is_a`.
@@ -4407,14 +4523,12 @@ pub struct Simulator {
     spec_sig_cache: std::cell::RefCell<class_specialization::SpecSigCache>,
     /// Whether any class definition in the design has an N-D array property.
     has_any_array_nd_properties: std::cell::Cell<Option<bool>>,
-    /// `class_has_method` answers by class then method (see there).
-    has_method_cache: std::cell::RefCell<HashMap<String, HashMap<String, bool>>>,
     /// See `member_string_keyed_unbound`.
     #[allow(clippy::type_complexity)]
     string_keyed_member_cache: std::cell::RefCell<HashMap<String, HashMap<String, Option<bool>>>>,
     /// See `method_defining_class`.
-    #[allow(clippy::type_complexity)]
-    method_def_cache: std::cell::RefCell<HashMap<String, HashMap<String, Option<MethodDef>>>>,
+    #[serde(skip)]
+    method_def_cache: std::cell::RefCell<HashMap<(u32, u16), Option<MethodDef>>>,
     /// Dense method-name slot ids for VTable dispatch (`u16::MAX` slots max).
     #[serde(skip)]
     method_slot_ids: std::cell::RefCell<HashMap<String, u16>>,
@@ -4441,8 +4555,9 @@ pub struct Simulator {
     prop_owner_index: std::cell::RefCell<HashMap<String, std::rc::Rc<PropOwners>>>,
     /// `class_prop_width_impl` answers that no instance can change, by class
     /// then property; `None` marks a width the instance's bindings decide.
+    #[serde(skip)]
     #[allow(clippy::type_complexity)]
-    prop_width_memo: std::cell::RefCell<HashMap<String, HashMap<String, Option<Option<u32>>>>>,
+    prop_width_memo: std::cell::RefCell<Vec<Option<HashMap<String, Option<Option<u32>>>>>>,
     #[serde(skip)]
     struct_member_offset_memo: std::cell::RefCell<HashMap<(String, String), (u32, u32)>>,
     /// See `instance_packed_type`; valid for `type_tables_gen` of the first
@@ -4755,6 +4870,10 @@ pub struct Simulator {
     /// moved one at a time by name, because the queue's elements are not a
     /// single run of plain values (`[PROF] queue_elem_moves`).
     queue_elem_moves: u64,
+    /// Elements a whole-collection copy moved one by one, by name
+    /// (`Simulator::coll_elem_copies`).
+    #[serde(skip)]
+    coll_elem_copies: u64,
     /// Stores to an element or member of a packed vector wider than 64 bits
     /// that read the whole vector out and stored it back instead of editing
     /// it in place (`[PROF] select_store_copies`).
@@ -4876,6 +4995,9 @@ pub struct Simulator {
     /// Source file of each process's module, for assertion tallies.
     pid_src_file: HashMap<usize, Option<u32>>,
     /// Covergroups waiting for sampling events
+    // §19.3: sample once at the selected task boundary, even if the
+    // invocation suspended and resumed in a later time slot.
+    cg_task_events: HashMap<String, Vec<(usize, bool)>>,
     cg_event_waiters: Vec<(usize, Vec<SensitivityId>)>,
     /// Covergroups sampled on a named event (`@(ev)`), by the event's
     /// signal id: (instance, the event term's `iff`). Sampled when the

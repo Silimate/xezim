@@ -174,6 +174,7 @@ pub(super) mod c {
     pub const ARRAY_TS: c_int = 642;
     pub const VOID_TS: c_int = 643;
     pub const TYPESPEC_MEMBER: c_int = 644;
+    pub const CLASS_DEFN: c_int = 652;
     pub const FINAL: c_int = 676;
     pub const ENUM_NET: c_int = 680;
     pub const INTEGER_NET: c_int = 681;
@@ -250,9 +251,13 @@ pub(super) mod c {
     pub const NET_DECL_ASSIGN: c_int = 43;
     pub const FUNC_TYPE: c_int = 44;
     pub const AUTOMATIC: c_int = 50;
+    pub const CELL: c_int = 51;
+    pub const CONFIG: c_int = 52;
+    pub const LIBRARY: c_int = 58;
     pub const RESOLVED_NET_TYPE: c_int = 61;
     pub const SIGNED: c_int = 65;
     pub const LOCAL_PARAM: c_int = 70;
+    pub const VIRTUAL: c_int = 81;
     pub const MOD_PATH_HAS_IF_NONE: c_int = 71;
     pub const IS_MEMORY: c_int = 73;
     pub const IS_PROTECTED: c_int = 74;
@@ -442,6 +447,7 @@ pub(super) fn type_name(code: c_int) -> Option<&'static str> {
         c::ARRAY_TS => "vpiArrayTypespec",
         c::VOID_TS => "vpiVoidTypespec",
         c::TYPESPEC_MEMBER => "vpiTypespecMember",
+        c::CLASS_DEFN => "vpiClassDefn",
         c::FINAL => "vpiFinal",
         c::ENUM_NET => "vpiEnumNet",
         c::INTEGER_NET => "vpiIntegerNet",
@@ -772,6 +778,16 @@ pub(super) enum OData {
     /// IEEE 1800-2017 Clause 39: a concurrent assertion, the property it
     /// instantiates, or a property declaration (see `vpi_assert.rs`).
     Assertion(vpi_assert::AssertRef),
+    ClassDefn {
+        name: Box<str>,
+    },
+    /// A class method enumerated under a `vpiClassDefn` (§8.20). `virtual` is
+    /// the method's effective `vpiVirtual` flag (virtual/pure-virtual
+    /// declarations and `:extends`/`:final :extends`/`:final :initial`
+    /// overrides are virtual; a plain non-virtual `:final` is not).
+    ClassMethod {
+        is_virtual: bool,
+    },
 }
 
 impl OData {
@@ -812,6 +828,8 @@ pub(super) struct VpiModel {
     port_by_hash: HashMap<NameHash, PortIdx>,
     port_by_other_name: HashMap<String, PortIdx>,
     pub inst_scope: HashMap<isize, u32>,
+    /// The instance scopes of VHDL entities.
+    vhdl_scopes: HashSet<u32>,
     /// Top-level instances, then packages.
     pub tops: Vec<u32>,
     pub packages: Vec<u32>,
@@ -1011,6 +1029,47 @@ impl VpiModel {
             Some(&r) if self.is_named(r, name) => Some(r),
             _ => self.by_other_name.get(name).copied(),
         }
+    }
+
+    /// The scope or object with the VPI full name `name`, where the names of
+    /// VHDL declarations match in any case (IEEE 1076-2008 §15.4.2). VHDL
+    /// names are registered in lower case; the others match exactly.
+    fn by_vhdl_name(&self, name: &str) -> Option<MRef> {
+        if self.vhdl_scopes.is_empty() {
+            return None;
+        }
+        let mut parts = name.split('.');
+        let mut full = parts.next()?.to_string();
+        let mut found = self.by_name(&full).or_else(|| {
+            full.make_ascii_lowercase();
+            self.by_name(&full).filter(|&r| self.in_vhdl(r))
+        })?;
+        for part in parts {
+            let parent = full.len() + 1;
+            full.push('.');
+            full.push_str(part);
+            found = match self.by_name(&full) {
+                Some(r) => r,
+                None if self.in_vhdl(found) => {
+                    full[parent..].make_ascii_lowercase();
+                    self.by_name(&full)?
+                }
+                None => return None,
+            };
+        }
+        Some(found)
+    }
+
+    /// Whether `r` is a scope of a VHDL architecture.
+    fn in_vhdl(&self, r: MRef) -> bool {
+        let MRef::Scope(mut s) = r else {
+            return false;
+        };
+        // A block or generate scope belongs to the instance around it.
+        while self.scopes[s as usize].inst_idx == -2 && self.scopes[s as usize].parent != NONE {
+            s = self.scopes[s as usize].parent;
+        }
+        self.vhdl_scopes.contains(&s)
     }
 
     /// Let `name` find `r`, unless it finds something already.
@@ -1593,6 +1652,7 @@ impl<'a> Builder<'a> {
                 port_by_hash: HashMap::default(),
                 port_by_other_name: HashMap::default(),
                 inst_scope: HashMap::default(),
+                vhdl_scopes: HashSet::default(),
                 tops: Vec::new(),
                 packages: Vec::new(),
                 placeholders: HashSet::default(),
@@ -2107,6 +2167,10 @@ impl<'a> Builder<'a> {
             flat_suffix: String::new(),
         });
         self.m.inst_scope.insert(inst_idx, s);
+        // The definitions are those of the SystemVerilog sources.
+        if def.is_none() && xezim_core::vhdl::configured() {
+            self.m.vhdl_scopes.insert(s);
+        }
         let Some((def, fi)) = def else {
             self.flat_members(s, &flat_prefix);
             return s;
@@ -5482,6 +5546,9 @@ pub(super) fn handle_by_name(
                 return Some(Some(ref_handle(m, sim, r)));
             }
         }
+        if let Some(r) = cands.iter().find_map(|cand| m.by_vhdl_name(cand)) {
+            return Some(Some(ref_handle(m, sim, r)));
+        }
         // A generate block or instance placeholder signal is not an object.
         let rel = vpi_strip_top(sim, name);
         if m.placeholders.contains(rel) {
@@ -6065,6 +6132,27 @@ fn obj_rel(
             let ts = m.typespec_obj(bt);
             out(Some(plain_obj_handle(m, ts)))
         }
+        c::CLASS_DEFN => {
+            if let OData::Typespec { td } = m.objs[o as usize].d
+                && let TKind::Class(cname) = m.tdescs[td as usize].kind.clone()
+                && sim.module.classes.contains_key(&cname)
+            {
+                let x = m.memo_obj((8, o, 0), |_| MObj {
+                    type_code: c::CLASS_DEFN,
+                    name: cname.to_string(),
+                    full: cname.to_string(),
+                    scope: NONE,
+                    parent: o,
+                    file: NONE,
+                    line: 0,
+                    d: OData::ClassDefn {
+                        name: cname.into(),
+                    },
+                });
+                return out(Some(plain_obj_handle(m, x)));
+            }
+            out(None)
+        }
         _ => {
             let r = match &m.objs[o as usize].d {
                 OData::ContAssign {
@@ -6171,6 +6259,31 @@ pub(super) fn iterate(
                         v
                     }
                     c::PACKAGE => m.packages.clone(),
+                    c::CLASS_DEFN => {
+                        let mut names: Vec<String> =
+                            sim.module.classes.keys().cloned().collect();
+                        names.sort();
+                        let handles: Vec<VpiHandle> = names
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, cname)| {
+                                let x = m.memo_obj((9, u32::MAX, i as u32), |_| MObj {
+                                    type_code: c::CLASS_DEFN,
+                                    name: cname.clone(),
+                                    full: cname.clone(),
+                                    scope: NONE,
+                                    parent: NONE,
+                                    file: NONE,
+                                    line: 0,
+                                    d: OData::ClassDefn {
+                                        name: cname.into_boxed_str(),
+                                    },
+                                });
+                                plain_obj_handle(m, x)
+                            })
+                            .collect();
+                        return Some(vpi_make_iterator(handles));
+                    }
                     _ => return None,
                 };
                 v.into_iter().map(|s| scope_handle(m, s)).collect()
@@ -6246,6 +6359,39 @@ fn scope_iter(m: &mut VpiModel, sim: &mut Simulator, rel: c_int, s: u32) -> Opti
             _ => false,
         }),
         c::PARAMETER => objs_where(m, sim, &|_, ob| matches!(ob.d, OData::Param { .. })),
+        c::CLASS_DEFN => {
+            let scope_name = m.scopes[s as usize].name.clone();
+            let mut names: Vec<String> = sim
+                .module
+                .classes
+                .iter()
+                .filter(|(_, cd)| {
+                    cd.declaring_module.as_deref() == Some(scope_name.as_str())
+                        || cd.declaring_module.is_none()
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            names.sort();
+            names
+                .into_iter()
+                .enumerate()
+                .map(|(i, cname)| {
+                    let x = m.memo_obj((9, s, i as u32), |_| MObj {
+                        type_code: c::CLASS_DEFN,
+                        name: cname.clone(),
+                        full: cname.clone(),
+                        scope: s,
+                        parent: NONE,
+                        file: NONE,
+                        line: 0,
+                        d: OData::ClassDefn {
+                            name: cname.into_boxed_str(),
+                        },
+                    });
+                    plain_obj_handle(m, x)
+                })
+                .collect()
+        }
         c::PORT => {
             let mut v: Vec<u32> = members
                 .iter()
@@ -6300,6 +6446,45 @@ fn scope_iter(m: &mut VpiModel, sim: &mut Simulator, rel: c_int, s: u32) -> Opti
         }),
         _ => Vec::new(),
     })
+}
+
+/// §8.20: whether a class method is *virtual* for VPI's `vpiVirtual` property.
+/// Virtual: a `pure virtual` prototype, any declaration carrying the `virtual`
+/// qualifier, an extern prototype of such, or a `:extends` / `:final :extends`
+/// / `:final :initial` colon-method (all live in a virtual-override chain and
+/// are at least implicitly virtual). A plain non-virtual `:final` method — the
+/// `function :final` the WP-1 MWE inspects — is not virtual.
+fn class_method_is_virtual(
+    kind: &crate::ast::decl::ClassMethodKind,
+    qualifiers: &[crate::ast::decl::ClassQualifier],
+) -> bool {
+    use crate::ast::decl::{ClassMethodKind as K, ClassQualifier as Q};
+    let declared_virtual = qualifiers.contains(&Q::Virtual);
+    let is_override_spec = match kind {
+        K::Function(f) | K::PureVirtual(f) | K::Extern(f) => f
+            .specifier
+            .map(|s| {
+                matches!(
+                    s,
+                    crate::ast::decl::MethodSpecifier::Extends
+                        | crate::ast::decl::MethodSpecifier::FinalExtends
+                        | crate::ast::decl::MethodSpecifier::FinalInitial
+                )
+            })
+            .unwrap_or(false),
+        K::Task(t) => t
+            .specifier
+            .map(|s| {
+                matches!(
+                    s,
+                    crate::ast::decl::MethodSpecifier::Extends
+                        | crate::ast::decl::MethodSpecifier::FinalExtends
+                        | crate::ast::decl::MethodSpecifier::FinalInitial
+                )
+            })
+            .unwrap_or(false),
+    };
+    matches!(kind, K::PureVirtual(_)) || declared_virtual || is_override_spec
 }
 
 fn obj_iter(
@@ -6411,6 +6596,71 @@ fn obj_iter(
                     }
                 }
                 _ => {}
+            }
+        }
+        c::PARAMETER | c::TASK_FUNC | c::FUNCTION | c::TASK => {
+            if let OData::ClassDefn { name } = &m.objs[o as usize].d {
+                let cname = name.to_string();
+                if let Some(cls) = sim.module.classes.get(&cname).cloned() {
+                    if rel == c::PARAMETER {
+                        for (i, (pname, _)) in cls.param_defaults.iter().enumerate() {
+                            let td = m.add_td(TDesc {
+                                kind: TKind::Int,
+                                signed: true,
+                                packed: Vec::new(),
+                                unpacked: Vec::new(),
+                                name: None,
+                            });
+                            let full = format!("{cname}::{pname}");
+                            let x = m.memo_obj((10, o, i as u32), |_| MObj {
+                                type_code: c::PARAMETER,
+                                name: pname.clone(),
+                                full: full.clone(),
+                                scope: NONE,
+                                parent: o,
+                                file: NONE,
+                                line: 0,
+                                d: OData::Param {
+                                    flat: Box::new(full),
+                                    sig: None,
+                                    td,
+                                    // §8.25: a class-body parameter is
+                                    // local (`vpiLocalParam == 1`).
+                                    local: true,
+                                    const_type: 0,
+                                },
+                            });
+                            v.push(plain_obj_handle(m, x));
+                        }
+                    } else {
+                        let mut mnames: Vec<String> = cls.methods.keys().cloned().collect();
+                        mnames.sort();
+                        for (i, mname) in mnames.into_iter().enumerate() {
+                            let cm = &cls.methods[&mname];
+                            let is_task = matches!(
+                                cm.kind,
+                                crate::ast::decl::ClassMethodKind::Task(_)
+                            );
+                            if (rel == c::FUNCTION && is_task) || (rel == c::TASK && !is_task) {
+                                continue;
+                            }
+                            let tc = if is_task { c::TASK } else { c::FUNCTION };
+                            let im_virtual = class_method_is_virtual(&cm.kind, &cm.qualifiers);
+                            let full = format!("{cname}::{mname}");
+                            let x = m.memo_obj((11, o, i as u32), |_| MObj {
+                                type_code: tc,
+                                name: mname.clone(),
+                                full,
+                                scope: NONE,
+                                parent: o,
+                                file: NONE,
+                                line: 0,
+                                d: OData::ClassMethod { is_virtual: im_virtual },
+                            });
+                            v.push(plain_obj_handle(m, x));
+                        }
+                    }
+                }
             }
         }
         c::IO_DECL => {
@@ -7313,7 +7563,11 @@ fn obj_get(
                 c::SIZE => *width as c_int,
                 _ => c::UNDEFINED,
             },
-            OData::Modport { .. } | OData::Stmt(_) => c::UNDEFINED,
+            OData::Modport { .. } | OData::Stmt(_) | OData::ClassDefn { .. } => c::UNDEFINED,
+            OData::ClassMethod { is_virtual: v } => match prop {
+                c::VIRTUAL => i32::from(*v),
+                _ => c::UNDEFINED,
+            },
             OData::ModportIo { dir, expr } => match prop {
                 c::DIRECTION => *dir,
                 c::SIZE => {
@@ -7367,6 +7621,13 @@ pub(super) fn get_str(sim: &mut Simulator, prop: c_int, h: &VpiHandle) -> Option
             c::DEF_NAME => return Some(Some(h.def_name.clone())),
             c::NAME => return Some(Some(h.name.clone())),
             c::FULL_NAME => return Some(Some(h.full_name.clone())),
+            // §33.7 binding information: definitions bind from `work`,
+            // the cell is the definition instantiated, and no
+            // configuration controls the binding, so vpiConfig is the
+            // empty string rather than NULL.
+            c::LIBRARY => return Some(Some("work".to_string())),
+            c::CELL => return Some(Some(h.def_name.clone())),
+            c::CONFIG => return Some(Some(String::new())),
             _ => {}
         }
     }
@@ -7422,6 +7683,9 @@ pub(super) fn get_str(sim: &mut Simulator, prop: c_int, h: &VpiHandle) -> Option
                     c::NAME => Some(sc.name.clone()),
                     c::FULL_NAME => Some(sc.full.clone()),
                     c::DEF_NAME if inst => Some(sc.def_name.clone()),
+                    c::LIBRARY if inst && sc.kind != SKind::Package => Some("work".to_string()),
+                    c::CELL if inst && sc.kind != SKind::Package => Some(sc.def_name.clone()),
+                    c::CONFIG if inst && sc.kind != SKind::Package => Some(String::new()),
                     c::FILE => file_of(m, sc.file),
                     c::DEF_FILE if inst => file_of(m, sc.def_file),
                     _ => None,

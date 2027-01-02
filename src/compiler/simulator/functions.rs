@@ -168,6 +168,7 @@ impl Simulator {
         fd: &FunctionDeclaration,
         args: &[Expression],
     ) -> Value {
+
         // §6.21 / §13.4.2: a function's locals take ITS lifetime, not the
         // calling task's. A static function called from an automatic task
         // shares its locals across calls, so the caller's per-invocation
@@ -263,6 +264,7 @@ impl Simulator {
         // Install scalar formal types after supplied arguments have been
         // evaluated. A caller's variable may have the same bare name.
         let mut scalar_formals: Vec<usize> = Vec::new();
+        let alias_ports = self.frame_array_alias_ports(fd);
         for (i, port) in fd.ports.iter().enumerate() {
             let is_out = matches!(
                 port.direction,
@@ -340,13 +342,24 @@ impl Simulator {
                     } else {
                         port.dimensions.clone()
                     };
+                // §13.5.1: an input array formal that the compiled body copies
+                // into its frame array at entry binds to the actual's storage
+                // without a copy of its own (`frame_array_alias_ports`).
+                let bind_dir = if arg_supplied(i)
+                    && alias_ports.as_deref().is_some_and(|p| p.contains(&i))
+                    && self.frame_array_alias_actual_ok(args, i, port)
+                {
+                    PortDirection::Ref
+                } else {
+                    port.direction
+                };
                 if let Some((store, caller)) = self.bind_queue_param(
                     &port.name.name,
                     &eff_dims,
                     port.dimensions.is_empty(),
                     actual,
                     &port.data_type,
-                    port.direction,
+                    bind_dir,
                     None,
                 ) {
                     self.register_formal_type_metadata(&port.name.name, &port.data_type, false);
@@ -720,7 +733,19 @@ impl Simulator {
         // live in the frame under `<fn>.<member>`, like any other local.
         self.register_formal_type_metadata(&ret_name, &fd.return_type, true);
         if let Some(su) = self.unpacked_struct_of(&fd.return_type) {
-            for (k, seed) in self.struct_return_leaf_seeds(&ret_name, &su) {
+            // The seeds depend only on the declared type (cached per body).
+            let seed_key = (ret_name.clone(), fd.span.start as usize);
+            let seeds = match self.struct_ret_seed_cache.get(&seed_key) {
+                Some(s) => s.clone(),
+                None => {
+                    let s = std::rc::Rc::new(self.struct_return_leaf_seeds(&ret_name, &su));
+                    if self.module.functions.contains_key(&ret_name) {
+                        self.struct_ret_seed_cache.insert(seed_key, s.clone());
+                    }
+                    s
+                }
+            };
+            for (k, seed) in seeds.iter().cloned() {
                 locals.insert(k, seed);
             }
         }
@@ -911,7 +936,7 @@ impl Simulator {
         // ordered.
         self.fn_ret_collection_stack.push(
             self.fn_returns_collection(&fd.return_type)
-                || self.fn_ret_fixed_nd_dims(&fd.return_type).is_some(),
+                || self.typedef_fixed_nd_dims(&fd.return_type).is_some(),
         );
         let ret_ctx = self
             .scalar_formal_integral(&fd.return_type)
@@ -926,7 +951,7 @@ impl Simulator {
         // returns it like `return f;`.
         let ret_coll = self
             .fn_ret_coll_dims(&fd.return_type)
-            .or_else(|| self.fn_ret_fixed_nd_dims(&fd.return_type));
+            .or_else(|| self.typedef_fixed_nd_dims(&fd.return_type));
         let ret_is_assoc = matches!(
             ret_coll.as_ref().and_then(|d| d.first()),
             Some(crate::ast::types::UnpackedDimension::Associative { .. })
@@ -1028,7 +1053,11 @@ impl Simulator {
             None
         };
         if let Some(cval) = compiled {
-            self.return_value = Some(cval);
+            // §13.4.1: a compiled body that ends without a `return` leaves an
+            // array in the variable named like the function, read below.
+            if ret_coll.is_none() || self.pending_ret_collection.is_some() {
+                self.return_value = Some(cval);
+            }
         } else {
             if aliased_formals
                 && let Some(aliases) = self.ref_alias_stack.last()
@@ -1042,11 +1071,15 @@ impl Simulator {
                 }
             }
             // Execute function body
+            let typedef_undo_mark = self.local_typedef_undo.len();
             for stmt in &fd.items {
                 self.exec_statement(stmt);
                 if self.return_value.is_some() || self.return_flag {
                     break;
                 }
+            }
+            if self.local_typedef_undo.len() > typedef_undo_mark {
+                self.restore_local_typedefs(typedef_undo_mark);
             }
         }
         self.in_function_depth -= 1;
@@ -1354,11 +1387,15 @@ impl Simulator {
         self.push_instance_task_context(&mut cleanup);
         self.pkg_scope_stack.push(pkg_scope);
         // Execute task body
+        let typedef_undo_mark = self.local_typedef_undo.len();
         for stmt in &td.items {
             self.exec_statement(stmt);
             if self.return_value.is_some() || self.return_flag || self.break_flag {
                 break;
             }
+        }
+        if self.local_typedef_undo.len() > typedef_undo_mark {
+            self.restore_local_typedefs(typedef_undo_mark);
         }
         self.pkg_scope_stack.pop();
         self.close_decl_shadow_frame();
@@ -1407,6 +1444,9 @@ impl Simulator {
     /// the work that `exec_task_call` runs after the body. Mirrors the original
     /// inline cleanup exactly.
     pub(super) fn unwind_task_frame(&mut self, mut c: TaskCleanup) {
+        if !self.cg_task_events.is_empty() && let Some(name) = &c.task_name {
+            self.sample_task_events(name, true);
+        }
         // §13.5.2: the aliased leaves of a `ref` struct formal.
         self.ref_frame_flush();
         // A suspended call can resume after another activation updated the
@@ -1757,37 +1797,7 @@ impl Simulator {
         }
         let fd = self.module.functions.get(&seg.name.name)?;
         self.fn_ret_coll_dims(&fd.return_type)
-            .or_else(|| self.fn_ret_fixed_nd_dims(&fd.return_type))
-    }
-
-    /// §7.4.5, §13.4.1: the dimensions of a module function's return type
-    /// that names a fixed unpacked array of two or more dimensions (`typedef
-    /// int arr_t [2][3];`); `None` otherwise. Such a return is handed over
-    /// leaf by leaf, as a one-dimensional fixed return is element by element.
-    pub(super) fn fn_ret_fixed_nd_dims(
-        &self,
-        dt: &DataType,
-    ) -> Option<Vec<crate::ast::types::UnpackedDimension>> {
-        use crate::ast::types::UnpackedDimension as UD;
-        let DataType::TypeReference {
-            name, dimensions, ..
-        } = dt
-        else {
-            return None;
-        };
-        if !dimensions.is_empty()
-            || !name.scopes.is_empty()
-            || self.module.classes.contains_key(&name.name.name)
-            || self.class_context_stack.last().is_some_and(|c| c.is_some())
-        {
-            return None;
-        }
-        let dims = Self::typedef_dims_via_tables(&self.module, "", &name.name.name)?;
-        (dims.len() >= 2
-            && dims
-                .iter()
-                .all(|d| matches!(d, UD::Range { .. } | UD::Expression { .. })))
-        .then_some(dims)
+            .or_else(|| self.typedef_fixed_nd_dims(&fd.return_type))
     }
 
     /// The collection dimensions of what the method `name` that `cls`'s
@@ -1809,6 +1819,7 @@ impl Simulator {
                 return Some(match &m.kind {
                     Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => {
                         self.fn_ret_coll_dims(&f.return_type)
+                            .or_else(|| self.typedef_fixed_nd_dims(&f.return_type))
                     }
                     Kind::Task(_) => None,
                 });
@@ -1834,7 +1845,10 @@ impl Simulator {
                     self.module.pkg_subr_owner.get(name).map(|s| s.as_str()) == Some(pkg)
                 })
             })
-            .and_then(|fd| self.fn_ret_coll_dims(&fd.return_type))
+            .and_then(|fd| {
+                self.fn_ret_coll_dims(&fd.return_type)
+                    .or_else(|| self.typedef_fixed_nd_dims(&fd.return_type))
+            })
     }
 
     pub(super) fn fn_returns_collection(&self, dt: &DataType) -> bool {
@@ -2469,6 +2483,11 @@ impl Simulator {
     /// was used. Record the variable's own range, or drop that entry, behind
     /// the method's metadata save (`meta_note`).
     pub(super) fn note_plain_formal_range(&mut self, name: &str, dt: &DataType) {
+        // A plain formal also shadows a module array's element width.
+        if self.module.packed_signal_elem_widths.contains_key(name) {
+            self.meta_note(name);
+            class_metadata!(self.module.packed_signal_elem_widths, remove(name));
+        }
         let dims = match dt {
             DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. }
                 if dimensions.len() == 1 =>
@@ -2614,6 +2633,16 @@ impl Simulator {
                 );
                 for mdecl in &m.declarators {
                     let key = format!("{}.{}", name, mdecl.name.name);
+                    // §7.2: a packed member of an unpacked formal is a
+                    // frame cell with its own field offsets.
+                    if !su.packed
+                        && let Some(fields) = self.packed_struct_layout_in_ctx(&m.data_type)
+                        && !fields.is_empty()
+                    {
+                        self.note_formal_meta_key(name, &key);
+                        self.meta_note(&key);
+                        class_metadata!(self.module.packed_struct_fields, insert(key.clone(), fields));
+                    }
                     if ew.is_some() || fd.is_some() {
                         self.note_formal_meta_key(name, &key);
                     }
@@ -3011,7 +3040,7 @@ impl Simulator {
             let Some(cd) = self.module.classes.get(cn) else {
                 continue;
             };
-            for (pn, init) in &cd.param_defaults {
+            for (pn, init) in cd.param_defaults.iter() {
                 if cd.param_order.iter().any(|p| p == pn) {
                     continue;
                 }
@@ -3170,7 +3199,7 @@ impl Simulator {
             c = cd.extends.clone();
         }
         for cd in chain.iter().rev() {
-            for (pn, init) in &cd.param_defaults {
+            for (pn, init) in cd.param_defaults.iter() {
                 if let Some(init) = init {
                     let env = super::elaborate::ParamEnv::Overlay {
                         base: &self.module.parameters,
@@ -3200,7 +3229,7 @@ impl Simulator {
         self.current_spec = saved;
         // Evaluate body constants after the specialization is bound. The
         // derived class may declare a constant with the same name.
-        for (name, init) in &self.module.classes.get(owner)?.param_defaults {
+        for (name, init) in self.module.classes.get(owner)?.param_defaults.iter() {
             if params.contains_key(name) {
                 continue;
             }
@@ -3338,7 +3367,7 @@ impl Simulator {
                     overridden.insert(pn);
                 }
                 if !overridden.is_empty() {
-                    for (pn, init) in &cls.param_defaults {
+                    for (pn, init) in cls.param_defaults.iter() {
                         if !overridden.contains(pn)
                             && let Some(init) = init
                         {
@@ -3624,6 +3653,20 @@ impl Simulator {
                     .then_some(i)
             })
             .collect();
+        // §8.25, §15.5: so is a formal typed by a parameter bound to `event`.
+        let event_formals: Vec<bool> = td
+            .ports
+            .iter()
+            .map(|port| {
+                port.dimensions.is_empty()
+                    && match &default_receiver {
+                        Some((handle, class)) => {
+                            self.method_dt_is_event(handle.unwrap_or(0), class, &port.data_type)
+                        }
+                        None => self.is_event_data_type(&port.data_type),
+                    }
+            })
+            .collect();
         if let Some(saved) = saved_type_context {
             self.current_spec = saved;
         }
@@ -3685,6 +3728,13 @@ impl Simulator {
         let mut static_outputs = Vec::new();
         let mut leaf_aliases: Vec<(String, String)> = Vec::new();
         for (i, port) in td.ports.iter().enumerate() {
+            // §8.25: use the receiver when sizing a suspending method's
+            // formals, before the caller's frame is replaced.
+            let method_width = match &default_receiver {
+                Some((Some(handle), class)) if port.dimensions.is_empty() =>
+                    self.method_formal_param_width(*handle, class, &port.data_type),
+                _ => None,
+            };
             // A type-parameter formal's bound type: a typedef (an unpacked
             // struct binds member-wise below) or a class.
             let bound = bound_types[i].as_deref();
@@ -3850,7 +3900,7 @@ impl Simulator {
             }
             match port.direction {
                 PortDirection::Output | PortDirection::Inout => {
-                    if port.dimensions.is_empty() && self.is_event_data_type(&port.data_type) {
+                    if event_formals[i] {
                         let canon = if port.direction == PortDirection::Output {
                             self.fresh_unbacked_event_key(&port.name.name)
                         } else if arg_supplied(i) {
@@ -3913,7 +3963,7 @@ impl Simulator {
                                 Some(&self.module.parameters),
                                 Some(&self.module.typedefs),
                             );
-                            self.formal_type_default(dt, width.max(1))
+                            self.formal_type_default(dt, method_width.unwrap_or(width).max(1))
                         };
                         // §13.3.2: all invocations of a static task share the
                         // formal. An NBA to it may mature after the copy-out.
@@ -3978,7 +4028,7 @@ impl Simulator {
                             Value::zero(32)
                         }
                     };
-                    let val = self.fit_scalar_formal_seed(port, val);
+                    let val = self.fit_formal_with_width(port, val, method_width);
                     locals.insert(port.name.name.clone(), val);
                     if let Some(a) = actual.filter(|a| arg_supplied(i) || Self::is_lvalue_expr(a)) {
                         if arg_supplied(i) {
@@ -3996,7 +4046,7 @@ impl Simulator {
                     // the stale value captured at call time, cancelling the
                     // edge before the main loop delivered it: the trigger
                     // "happened" and the caller's `@e` waiter still hung.
-                    if port.dimensions.is_empty() && self.is_event_data_type(&port.data_type) {
+                    if event_formals[i] {
                         continue;
                     }
                     static REF_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4033,7 +4083,7 @@ impl Simulator {
                     }
                 }
                 _ => {
-                    if port.dimensions.is_empty() && self.is_event_data_type(&port.data_type) {
+                    if event_formals[i] {
                         let canon = if arg_supplied(i) {
                             self.event_handle_capture_key(&args[i])
                                 .unwrap_or_else(|| Self::EVENT_NULL_KEY.to_string())
@@ -4073,7 +4123,7 @@ impl Simulator {
                         let width = if method_ctx.is_none() {
                             self.free_actual_context_width(port)
                         } else {
-                            self.actual_context_width(port)
+                            method_width.or_else(|| self.actual_context_width(port))
                         };
                         let value = match self.formal_pattern_value(port, &args[i]) {
                             Some(v) => v,
@@ -4121,7 +4171,7 @@ impl Simulator {
                     } else {
                         Value::zero(32)
                     };
-                    val = self.fit_scalar_formal_seed(port, val);
+                    val = self.fit_formal_with_width(port, val, method_width);
                     // Preserve runtime-bound type-parameter signing, without
                     // resolving its width through a module default.
                     if !Self::type_is_plain_scalar(&port.data_type)
@@ -4327,6 +4377,9 @@ impl Simulator {
         // §9.6.2 bookkeeping: this pid is now executing an invocation of
         // the named task, so a cross-process `disable <task>` can find it.
         let tname = td.name.name.name.clone();
+        if !self.cg_task_events.is_empty() {
+            self.sample_task_events(&tname, false);
+        }
         self.active_task_pids
             .entry(tname.clone())
             .or_default()

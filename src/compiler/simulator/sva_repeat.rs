@@ -531,6 +531,8 @@ fn node_codes<'a>(node: &'a SvaNode, out: &mut Vec<&'a pure_code::PureCode>) -> 
         SvaNode::Until { .. }
         | SvaNode::Eventually(_)
         | SvaNode::Always(_)
+        | SvaNode::EventuallyProp(_)
+        | SvaNode::AlwaysProp(_)
         | SvaNode::Abort { .. } => false,
     }
 }

@@ -5106,6 +5106,10 @@ impl Simulator {
                                 } else if let Some((width, ..)) =
                                     self.class_prop_packed_shape(handle, p)
                                     && width > 1
+                                    // §7.4.1, §11.8.1: an element of a signed named
+                                    // type is signed, and `indexed_fields` keeps only
+                                    // a width. `class_field` selects it instead, with
+                                    // its sign.
                                     && super::bytecode::signed_named_packed_elem_depth(
                                         &cd.property_types[p],
                                         &self.module.typedef_types,

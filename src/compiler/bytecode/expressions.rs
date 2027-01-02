@@ -702,6 +702,8 @@ impl<'a> BytecodeCompiler<'a> {
                                                 .is_some_and(|k| k == bare)
                                         })))
                         {
+                            // §6.20.2: a parameter of the top module has no signal to
+                            // read, but its value is fixed once elaboration is done.
                             if let Some(value) = self.root_helper_param(hier) {
                                 let dest = self.alloc_reg();
                                 self.emit(Insn::LoadConst(dest, Box::new(value)));

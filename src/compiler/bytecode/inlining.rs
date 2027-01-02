@@ -3592,6 +3592,7 @@ impl<'a> BytecodeCompiler<'a> {
         )
     }
 
+    /// Undo `admit_effects` after the expression it was called for.
     pub(super) fn restore_effects(&mut self, saved: (bool, bool, bool)) {
         (
             self.impure_inline_ok,
@@ -3731,6 +3732,8 @@ impl<'a> BytecodeCompiler<'a> {
         body.iter().all(|s| self.stmt_hides_call_order(s, &own))
     }
 
+    /// `body_hides_call_order` for one statement and those inside it; `own`
+    /// names the variables that the body declares.
     fn stmt_hides_call_order(&self, s: &Statement, own: &[&str]) -> bool {
         use crate::ast::stmt::ForInit;
         let value = |e: &Expression| {
@@ -3746,6 +3749,8 @@ impl<'a> BytecodeCompiler<'a> {
             _ => value(e),
         };
         let stmt = |s: &Statement| self.stmt_hides_call_order(s, own);
+        // §11.3.5: each expression counts on its own. Statements, and the
+        // parts of a loop, run in the order they are written everywhere.
         match &s.kind {
             StatementKind::Null
             | StatementKind::Import(_)
@@ -3806,6 +3811,8 @@ impl<'a> BytecodeCompiler<'a> {
             while let ExprKind::Paren(x) = &r.kind {
                 r = x;
             }
+            // A plain variable is read after the call in both; so is what is
+            // computed from operands, whose reads come in their own order.
             let plain = match &r.kind {
                 ExprKind::Ident(h) => {
                     h.root.is_none() && matches!(h.path.as_slice(), [v] if v.selects.is_empty())
@@ -3836,6 +3843,8 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(h) = &func.kind else {
             return None;
         };
+        // §23.9: `f` in the scope of the call, or `p::f` from a package. Any
+        // other path may lead to a function of another instance.
         if h.root.is_some() || h.path.iter().any(|s| !s.selects.is_empty()) {
             return None;
         }

@@ -648,6 +648,12 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return Some(value.clone());
         }
+        // §6.20.2, §23.9: a function of the top module that compiles on its own
+        // has no parameter table. The elaborated value answers here too, so
+        // that a bound or a replication count made of parameters is constant.
+        if let Some(value) = self.root_helper_param(hier) {
+            return Some(value);
+        }
         let params = self.params?;
         let raw = Self::hier_raw_cow(hier);
         let raw: &str = &raw;

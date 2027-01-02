@@ -98,6 +98,31 @@ fn work_library_of_files_in_an_args_file() {
     assert!(!text.contains("unrecognized option"), "{text}");
 }
 
+/// §13.2: a file named twice is analysed into the library in effect at each
+/// place. Both went to the first one's.
+#[test]
+fn a_file_named_twice_goes_to_two_libraries() {
+    for args in [
+        &[
+            "-f",
+            "named_twice.f",
+            "--work=mylib",
+            "designs/clock_report.vhd",
+        ][..],
+        &[
+            "designs/clock_report.vhd",
+            "--work=mylib",
+            "designs/clock_report.vhd",
+        ],
+    ] {
+        let (_, text) = xezim(args, &[("XEZIM_VHDL_DUMP", "1")]);
+        for library in ["work", "mylib"] {
+            let unit = format!("designs/clock_report.vhd [{library}]: entity clock_report");
+            assert!(text.contains(&unit), "{args:?}: {unit}: {text}");
+        }
+    }
+}
+
 /// §13.2: `--work=<lib>` in a `-f` file without VHDL files has nothing to
 /// name, so the run does not need `--ena-vhd`.
 #[test]

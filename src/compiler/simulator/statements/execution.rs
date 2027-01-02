@@ -2027,7 +2027,7 @@ impl Simulator {
                 self.deferred_clocking_conts
                     .retain(|(p, _)| !to_kill.contains(p));
                 self.deferred_clocking_guarded
-                    .retain(|(w, _)| !to_kill.contains(&w.pid));
+                    .retain(|h| !to_kill.contains(&h.waiter.pid));
                 self.mailbox_get_waiters
                     .retain_all(|w| !to_kill.contains(&w.pid));
                 self.semaphore_get_waiters

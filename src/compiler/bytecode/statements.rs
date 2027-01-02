@@ -1216,7 +1216,11 @@ impl<'a> BytecodeCompiler<'a> {
                         return false;
                     };
                     self.pattern_ctx = self.inline_ret_ty.clone();
-                    let Some(v) = self.compile_expr(e, w) else {
+                    let operand = self.operand_calls_in_order(e, &[]);
+                    let saved_impure = self.admit_effects(false, operand);
+                    let v = self.compile_expr(e, w);
+                    self.restore_effects(saved_impure);
+                    let Some(v) = v else {
                         return false;
                     };
                     self.emit(Insn::Move(slot, v));
@@ -1669,13 +1673,13 @@ impl<'a> BytecodeCompiler<'a> {
                 } else {
                     let rctx = self.assign_rhs_ctx(lvalue, width);
                     self.pattern_ctx = self.lvalue_pattern_ctx(lvalue, rvalue);
-                    let saved_impure = std::mem::replace(
-                        &mut self.impure_inline_ok,
-                        matches!(lvalue.kind, ExprKind::Ident(_))
-                            && Self::calls_evaluated_once(rvalue),
-                    );
+                    let plain = matches!(lvalue.kind, ExprKind::Ident(_))
+                        && Self::calls_evaluated_once(rvalue);
+                    let operand =
+                        !Self::expr_has_effect(lvalue) && self.operand_calls_in_order(rvalue, &[]);
+                    let saved_impure = self.admit_effects(plain, operand);
                     let v = self.compile_assign_rhs(rvalue, rctx);
-                    self.impure_inline_ok = saved_impure;
+                    self.restore_effects(saved_impure);
                     v
                 };
                 self.pattern_ctx = None;
@@ -1917,12 +1921,11 @@ impl<'a> BytecodeCompiler<'a> {
                 if super::super::simulator::Simulator::cond_uses_pattern_match(condition) {
                     return false;
                 }
-                let saved_impure = std::mem::replace(
-                    &mut self.impure_inline_ok,
-                    Self::calls_evaluated_once(condition),
-                );
+                let plain = Self::calls_evaluated_once(condition);
+                let operand = self.operand_calls_in_order(condition, &[]);
+                let saved_impure = self.admit_effects(plain, operand);
                 let cond = self.compile_expr(condition, 0);
-                self.impure_inline_ok = saved_impure;
+                self.restore_effects(saved_impure);
                 if let Some(cond_reg) = cond {
                     let branch_idx = self.insns.len();
                     self.emit(Insn::BranchIfFalse(cond_reg, 0)); // placeholder target

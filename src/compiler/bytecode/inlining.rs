@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// §6.24.1, §11.7: a cast that evaluates its operand, its last argument, once.
+fn is_cast(name: &str) -> bool {
+    matches!(
+        name,
+        "$__xz_type_cast" | "$__xz_size_cast" | "$signed" | "$unsigned"
+    )
+}
+
 impl<'a> BytecodeCompiler<'a> {
     pub(super) fn stmt_has_break_or_continue(stmt: &Statement) -> bool {
         match &stmt.kind {
@@ -2335,9 +2343,20 @@ impl<'a> BytecodeCompiler<'a> {
         // struct or typedef local or formal (`A t = new(v);`) needs the
         // interpreter's typed frame, which the pure-call inliner does not
         // rebuild for a body with effects.
-        if impure_inline && !Self::impure_inline_types_ok(&fd) {
+        let takes_string = impure_inline && !Self::impure_inline_types_ok(&fd, false);
+        if takes_string && !(self.impure_string_ok && Self::impure_inline_types_ok(&fd, true)) {
             self.bail("Expr_Call_impure_types");
             return None;
+        }
+        // §11.3.5: the interpreter would run this call with its arguments, so
+        // what is inlined for it must not show another order. A function that
+        // changes only its own `ref` formals isn't meant: it inlines anywhere.
+        if (takes_string || (impure_inline && self.impure_operand_only)) && !self.hide_call_order {
+            self.hide_call_order = true;
+            self.skip_call_delegation = skip_delegation;
+            let r = self.compile_pure_call(func, args);
+            self.hide_call_order = false;
+            return r;
         }
         if impure_inline {
             let auto = matches!(fd.lifetime, Some(crate::ast::types::Lifetime::Automatic));
@@ -3670,10 +3689,15 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     fn compile_pure_body(&mut self, items: &[Statement]) -> bool {
+        // §11.3.5: the interpreter would take another order.
+        if self.hide_call_order && !self.body_hides_call_order(items) {
+            self.bail("Expr_Call_impure");
+            return false;
+        }
         // The body's own statements decide where its calls may inline.
-        let saved_impure = std::mem::replace(&mut self.impure_inline_ok, false);
+        let saved_impure = self.admit_effects(false, false);
         let ok = self.compile_pure_body_items(items);
-        self.impure_inline_ok = saved_impure;
+        self.restore_effects(saved_impure);
         ok
     }
 
@@ -3747,7 +3771,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// The result, formals and every local of `fd` are plain integral
     /// vectors or atoms, `bit`/`logic` scalars, or reals (see the
     /// effectful-inline admission in `compile_pure_call`).
-    fn impure_inline_types_ok(fd: &FunctionDeclaration) -> bool {
+    fn impure_inline_types_ok(fd: &FunctionDeclaration, strings: bool) -> bool {
         use crate::ast::types::DataType as DT;
         fn plain(dt: &DT) -> bool {
             matches!(
@@ -3786,11 +3810,23 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => true,
             }
         }
+        // §13.5.1: a `string` input is a copy, which a register holds.
+        let string_input = |p: &crate::ast::decl::FunctionPort| {
+            strings
+                && p.direction == PortDirection::Input
+                && matches!(
+                    p.data_type,
+                    DT::Simple {
+                        kind: crate::ast::types::SimpleType::String,
+                        ..
+                    }
+                )
+        };
         (plain(&fd.return_type) || matches!(fd.return_type, DT::Void(_)))
             && fd
                 .ports
                 .iter()
-                .all(|p| plain(&p.data_type) && p.dimensions.is_empty())
+                .all(|p| (plain(&p.data_type) || string_input(p)) && p.dimensions.is_empty())
             && fd.items.iter().all(stmt_ok)
     }
 
@@ -3829,6 +3865,294 @@ impl<'a> BytecodeCompiler<'a> {
                 c.args.iter().all(Self::calls_evaluated_once)
             }
             _ => !Self::expr_has_effect(e),
+        }
+    }
+
+    /// Let calls with effects inline in what compiles next, if `plain` (the
+    /// forms of `calls_evaluated_once`) or `operand` (`operand_calls_in_order`)
+    /// holds for it; returns what held before, for `restore_effects`. A callee
+    /// with effects that only `operand` lets in must hide the order of its
+    /// calls.
+    pub(super) fn admit_effects(&mut self, plain: bool, operand: bool) -> (bool, bool, bool) {
+        (
+            std::mem::replace(&mut self.impure_inline_ok, plain || operand),
+            std::mem::replace(&mut self.impure_string_ok, operand),
+            std::mem::replace(&mut self.impure_operand_only, operand && !plain),
+        )
+    }
+
+    /// Undo `admit_effects` after the expression it was called for.
+    pub(super) fn restore_effects(&mut self, saved: (bool, bool, bool)) {
+        (
+            self.impure_inline_ok,
+            self.impure_string_ok,
+            self.impure_operand_only,
+        ) = saved;
+    }
+
+    /// §11.3.5, §13.4: every call in `e` is evaluated exactly once, and from
+    /// left to right, as the calls of a compiled statement run that fall back
+    /// one by one. Beside the forms of `calls_evaluated_once`: the parts of a
+    /// concatenation and the base of an indexed part-select. An argument of a
+    /// call must not show an order, which the standard leaves open and the
+    /// interpreter takes differently there: no callee in it has an effect, or
+    /// there is one call beside operands that it cannot change.
+    pub(super) fn operand_calls_in_order(&self, e: &Expression, own: &[&str]) -> bool {
+        match &e.kind {
+            ExprKind::Call(c) => c.args.iter().all(|a| {
+                self.operand_calls_in_order(a, own)
+                    && (!self.callee_has_effect(a) || self.is_lone_call(a, own))
+            }),
+            ExprKind::Paren(x) => self.operand_calls_in_order(x, own),
+            ExprKind::Unary { operand, .. } => self.operand_calls_in_order(operand, own),
+            ExprKind::Binary { left, right, .. } => {
+                self.operand_calls_in_order(left, own) && self.operand_calls_in_order(right, own)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.operand_calls_in_order(condition, own)
+                    && !Self::expr_has_effect(then_expr)
+                    && !Self::expr_has_effect(else_expr)
+            }
+            ExprKind::Index { expr, index } => {
+                self.operand_calls_in_order(expr, own) && self.operand_calls_in_order(index, own)
+            }
+            // §11.5.1: the width of an indexed part-select is a constant.
+            ExprKind::RangeSelect(sel) if sel.kind != RangeKind::Constant => {
+                self.operand_calls_in_order(&sel.expr, own)
+                    && self.operand_calls_in_order(&sel.left, own)
+                    && !Self::expr_has_effect(&sel.right)
+            }
+            ExprKind::Concatenation(parts) => {
+                parts.iter().all(|p| self.operand_calls_in_order(p, own))
+            }
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.iter().all(|a| self.operand_calls_in_order(a, own))
+            }
+            _ => !Self::expr_has_effect(e),
+        }
+    }
+
+    /// One call with effects, alone or beside operands that no call changes
+    /// (`is_steady`).
+    fn is_lone_call(&self, e: &Expression, own: &[&str]) -> bool {
+        match &e.kind {
+            // §13.5.2: it must not write a variable of the caller either.
+            ExprKind::Call(c) => self.input_callee(&c.func).is_some(),
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.is_lone_call(x, own),
+            ExprKind::Binary { left, right, .. } => {
+                (self.is_lone_call(left, own) && self.is_steady(right, own))
+                    || (self.is_steady(left, own) && self.is_lone_call(right, own))
+            }
+            // The selected vector is read after its index.
+            ExprKind::RangeSelect(sel) => {
+                matches!(sel.expr.kind, ExprKind::Ident(_)) && self.is_lone_call(&sel.left, own)
+            }
+            ExprKind::Concatenation(parts) => {
+                let mut calls = parts.iter().filter(|p| !self.is_steady(p, own));
+                calls.next().is_some_and(|p| self.is_lone_call(p, own)) && calls.next().is_none()
+            }
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.last().is_some_and(|a| self.is_lone_call(a, own))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` reads only constants and variables of the routine that is
+    /// being inlined, which live in registers, so that no callee changes it.
+    /// `own` are variables it declares that have no register yet.
+    fn is_steady(&self, e: &Expression, own: &[&str]) -> bool {
+        match &e.kind {
+            ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
+            ExprKind::Ident(h) => {
+                h.root.is_none()
+                    && matches!(h.path.as_slice(), [v] if v.selects.is_empty()
+                        && (self.local_var_regs.contains_key(&v.name.name)
+                            || own.contains(&v.name.name.as_str())))
+            }
+            ExprKind::Paren(x) => self.is_steady(x, own),
+            ExprKind::Unary { operand, .. } => {
+                !Self::expr_has_effect(e) && self.is_steady(operand, own)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.is_steady(left, own) && self.is_steady(right, own)
+            }
+            ExprKind::Index { expr, index } => {
+                self.is_steady(expr, own) && self.is_steady(index, own)
+            }
+            ExprKind::RangeSelect(sel) => {
+                self.is_steady(&sel.expr, own)
+                    && self.is_steady(&sel.left, own)
+                    && self.is_steady(&sel.right, own)
+            }
+            ExprKind::Concatenation(parts) => parts.iter().all(|p| self.is_steady(p, own)),
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.last().is_some_and(|a| self.is_steady(a, own))
+            }
+            ExprKind::Call(c) => {
+                self.callee_is_pure(&c.func, false) && c.args.iter().all(|a| self.is_steady(a, own))
+            }
+            _ => false,
+        }
+    }
+
+    /// §11.3.5: whether no expression of `body` shows in which order its
+    /// operands are evaluated: it has no call with effects, or one beside
+    /// operands that the call cannot change. The interpreter takes some
+    /// operands from right to left, or reads them before a call on their left,
+    /// where compiled code goes from left to right. What isn't understood
+    /// doesn't pass.
+    fn body_hides_call_order(&self, body: &[Statement]) -> bool {
+        let own: Vec<&str> = body
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StatementKind::VarDecl { declarators, .. } => Some(declarators),
+                _ => None,
+            })
+            .flatten()
+            .map(|d| d.name.name.as_str())
+            .collect();
+        body.iter().all(|s| self.stmt_hides_call_order(s, &own))
+    }
+
+    /// `body_hides_call_order` for one statement and those inside it; `own`
+    /// names the variables that the body declares.
+    fn stmt_hides_call_order(&self, s: &Statement, own: &[&str]) -> bool {
+        use crate::ast::stmt::ForInit;
+        let value = |e: &Expression| {
+            !self.callee_has_effect(e)
+                || (self.operand_calls_in_order(e, own) && self.is_lone_call(e, own))
+        };
+        let store = |lvalue: &Expression, rvalue: &Expression| {
+            !Self::expr_has_effect(lvalue) && value(rvalue)
+        };
+        let expr = |e: &Expression| match &e.kind {
+            ExprKind::AssignExpr { lvalue, rvalue } => store(lvalue, rvalue),
+            // §11.4.2: `n++` as a whole statement has no operand beside it.
+            ExprKind::Unary {
+                op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
+                operand,
+            } => !Self::expr_has_effect(operand),
+            _ => value(e),
+        };
+        let stmt = |s: &Statement| self.stmt_hides_call_order(s, own);
+        // §11.3.5: each expression counts on its own. Statements, and the
+        // parts of a loop, run in the order they are written everywhere.
+        match &s.kind {
+            StatementKind::Null
+            | StatementKind::Import(_)
+            | StatementKind::Break
+            | StatementKind::Continue
+            | StatementKind::Return(None) => true,
+            StatementKind::Expr(e) | StatementKind::Return(Some(e)) => expr(e),
+            StatementKind::BlockingAssign { lvalue, rvalue } => store(lvalue, rvalue),
+            StatementKind::VarDecl { declarators, .. }
+            | StatementKind::ParamDecl { declarators, .. } => declarators
+                .iter()
+                .all(|d| d.init.as_ref().is_none_or(|e| value(e))),
+            StatementKind::If {
+                condition,
+                then_stmt,
+                else_stmt,
+                ..
+            } => value(condition) && stmt(then_stmt) && else_stmt.as_ref().is_none_or(|s| stmt(s)),
+            StatementKind::Case { expr, items, .. } => {
+                value(expr)
+                    && items.iter().all(|it| {
+                        it.pattern.is_none()
+                            && it.guard.is_none()
+                            && !it.patterns.iter().any(Self::expr_has_effect)
+                            && stmt(&it.stmt)
+                    })
+            }
+            StatementKind::For {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                init.iter().all(|i| match i {
+                    ForInit::VarDecl { init, .. } => value(init),
+                    ForInit::Assign { lvalue, rvalue } => store(lvalue, rvalue),
+                }) && condition.as_ref().is_none_or(value)
+                    && step.iter().all(expr)
+                    && stmt(body)
+            }
+            StatementKind::Foreach { body, .. } => stmt(body),
+            StatementKind::While { condition, body }
+            | StatementKind::DoWhile { body, condition }
+            | StatementKind::Repeat {
+                count: condition,
+                body,
+            } => value(condition) && stmt(body),
+            StatementKind::SeqBlock { stmts, .. } => stmts.iter().all(stmt),
+            _ => false,
+        }
+    }
+
+    /// The function that `func` names, when all its arguments are inputs.
+    fn input_callee(&self, func: &Expression) -> Option<(String, &FunctionDeclaration)> {
+        let ExprKind::Ident(h) = &func.kind else {
+            return None;
+        };
+        // §23.9: `f` in the scope of the call, or `p::f` from a package. Any
+        // other path may lead to a function of another instance.
+        if h.root.is_some() || h.path.iter().any(|s| !s.selects.is_empty()) {
+            return None;
+        }
+        let name = match h.path.as_slice() {
+            [f] => self.scoped_callee_name(f.name.name.clone())?,
+            [p, f] => self.package_callee_name(&p.name.name, &f.name.name)?,
+            _ => return None,
+        };
+        let fd = self.functions?.get(&name)?;
+        let inputs = fd.ports.iter().all(|p| p.direction == PortDirection::Input);
+        inputs.then_some((name, fd))
+    }
+
+    /// Whether the function that `func` names changes nothing; without
+    /// `state_reads`, also whether it reads nothing but its arguments.
+    fn callee_is_pure(&self, func: &Expression, state_reads: bool) -> bool {
+        self.input_callee(func).is_some_and(|(name, fd)| {
+            let reads = state_reads && self.callee_ext_reads_ok(&name);
+            self.deferred_functions.and_then(|d| d.get(&name)).is_none()
+                && self.fn_is_pure_in_ext(fd, &name, reads)
+        })
+    }
+
+    /// Whether evaluating `e` can change anything, with the body of each
+    /// function it calls looked at. Anything not understood can.
+    fn callee_has_effect(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call(c) => {
+                !self.callee_is_pure(&c.func, true)
+                    || c.args.iter().any(|a| self.callee_has_effect(a))
+            }
+            ExprKind::Paren(x) => self.callee_has_effect(x),
+            ExprKind::Unary { op, operand } => {
+                matches!(
+                    op,
+                    UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr
+                ) || self.callee_has_effect(operand)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.callee_has_effect(left) || self.callee_has_effect(right)
+            }
+            ExprKind::Index { expr, index } => {
+                self.callee_has_effect(expr) || self.callee_has_effect(index)
+            }
+            ExprKind::RangeSelect(sel) => {
+                self.callee_has_effect(&sel.expr) || self.callee_has_effect(&sel.left)
+            }
+            ExprKind::Concatenation(parts) => parts.iter().any(|p| self.callee_has_effect(p)),
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.iter().any(|a| self.callee_has_effect(a))
+            }
+            _ => Self::expr_has_effect(e),
         }
     }
 
@@ -4127,8 +4451,10 @@ impl<'a> BytecodeCompiler<'a> {
             let saved_continue_patches = std::mem::take(&mut self.loop_continue_patches);
             let saved_named_block_patches = std::mem::take(&mut self.named_block_patches);
             self.inline_ret = Some((None, 0));
+            // As in `compile_pure_body`.
+            ok &= !self.hide_call_order || self.body_hides_call_order(&body);
             for st in &body {
-                if !self.compile_stmt(st) {
+                if !ok || !self.compile_stmt(st) {
                     ok = false;
                     break;
                 }

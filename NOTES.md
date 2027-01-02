@@ -505,6 +505,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A function that changes a variable, or calls a task such as `$display`, is
+  compiled into its caller in more places where the call runs exactly once: as
+  the operand of a cast, in a concatenation, in the base of an indexed
+  part-select, in a `return`, in an assignment to an element or a part of a
+  variable, and with a `string` argument (§6.24.1, §11.4.12, §11.5.1, §13.4.1,
+  §13.5.1). Such a statement ran in the interpreter, which could run a call in
+  the base of a part-select more than once. Inside an argument of another call,
+  and in the body of a function called from such a place, this holds only for
+  one call beside constants and local variables: elsewhere the order of the
+  calls would change (§11.3.5). The checks of a VHDL design have this form.
 * A long block is compiled to its end. A block has 65,536 temporaries, and the
   statements after the one that took the last ran in the interpreter. Such a
   block is now compiled once more, and from 1,024 on a statement uses those of

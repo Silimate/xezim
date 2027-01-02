@@ -66,17 +66,19 @@ const SITES: &[(&str, &str)] = &[("XEZIM_METHOD_TIER", "0"), ("XEZIM_FALLBACK_SI
 
 /// A reference model that fetches operands bit by bit spends its time here,
 /// so the reads through `this` stay compiled, runs of whole rows (`v[2:1]`,
-/// `v[r+:2]`) among them. Methods of a class below the top are not compiled.
+/// `v[r+:2]`) and elements of a signed named type (§7.4.1) among them. Methods
+/// of a class below the top are not compiled.
 #[test]
 fn packed_property_selects_through_this_compile() {
     let (_, stderr) = run("class_property_row_selects", SITES);
-    assert!(
-        stderr.contains("runs-compiled scope=unit_derived.read_this"),
-        "{stderr}"
-    );
+    let reads = [".read_this", ".elements_this"];
+    for read in reads {
+        let compiled = format!("runs-compiled scope=unit_derived{read}");
+        assert!(stderr.contains(&compiled), "{compiled}:\n{stderr}");
+    }
     for line in stderr.lines() {
         assert!(
-            !line.contains(".read_this")
+            !reads.iter().any(|read| line.contains(read))
                 || line.contains("scope=u.sub_")
                 || line.contains("runs-compiled"),
             "{line}"

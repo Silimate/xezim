@@ -8,6 +8,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased
 
+- **Correctness** — A virtual interface that a function returns reaches only
+  the target of its own assignment (§8.4, §25.9). One that was dropped
+  (`void'(h.get())`) or only compared was bound to the next class handle, which
+  then read as null. A static property assigned from a call (`C::p = h.get()`)
+  takes the returned interface; it kept its old one (§8.9).
 - **Correctness** — Resolve consecutive assertion clocks and initialize
   property locals on their semantic leading clocks. Sample static locals
   in procedural assertions (§16.13.3, §16.13.7, §16.14.6.1).

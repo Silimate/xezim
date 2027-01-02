@@ -2105,12 +2105,31 @@ impl Simulator {
             Some(name) => name,
             None => {
                 let value = self.eval_expr(rvalue);
-                if let Some(name) = value.to_u64().and_then(|v| self.iface_by_token(v)) {
-                    name.to_string()
-                } else {
+                let name = value
+                    .to_u64()
+                    .and_then(|v| self.iface_by_token(v))
+                    .map(str::to_string);
+                self.pending_vif_return = None;
+                // §8.9: a static property is read through its own table, and
+                // `bind_static_vif` has no name for a call, with or without
+                // parentheses (§13.4.1).
+                if self.resolve_vif_rhs_name_strict(rvalue).is_none()
+                    && let Some(key) = self.static_vif_key(lvalue)
+                {
+                    if let Some(name) = &name {
+                        self.static_vif_names.insert(prop.clone());
+                        self.static_vif_bindings.insert(key, name.clone());
+                    } else if !Self::is_conditional(rvalue) {
+                        // (`eval_expr` has no token for a property that a
+                        // conditional selects, so 0 is not null there.)
+                        self.static_vif_bindings.remove(&key);
+                    }
+                }
+                let Some(name) = name else {
                     self.virtual_iface_bindings.remove(&slot);
                     return true;
-                }
+                };
+                name
             }
         };
         // Record the binding. Subsequent `obj.<prop>.<member>` accesses

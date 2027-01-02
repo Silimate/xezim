@@ -40,6 +40,24 @@ impl Simulator {
         Some((base, key, idxs))
     }
 
+    /// §25.9: a just-returned vif (recorded by the Return arm) binds to the
+    /// FIRST assignment target after the call — `value = r.read(c)` in
+    /// uvm_config_db::get (issue #113). One-shot; also cleared at the next
+    /// function-call entry so it cannot leak further than that.
+    fn bind_returned_vif(&mut self, lhs: &Expression, val: &Value) {
+        let Some(nm) = self.pending_vif_return.take().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        // §8.4: a result that was dropped or only compared is still pending
+        // here and must not bind the next handle. `val` has the width of its
+        // target.
+        let token = Value::from_u64(Self::iface_handle_token(&nm), val.width);
+        if val.to_u64() == token.to_u64() {
+            // §25.9/§8.9: a static virtual-interface property binds too.
+            self.vif_bind_actual(lhs, &nm);
+        }
+    }
+
     pub(in crate::compiler::simulator) fn assign_value_inner(
         &mut self,
         lhs: &Expression,
@@ -74,6 +92,7 @@ impl Simulator {
             && self.class_scoped_static_coll(&cls, &prop).is_none()
             && self.class_static_set(&cls, &prop, val.clone())
         {
+            self.bind_returned_vif(lhs, val);
             return true;
         }
         // §8.25: `p#(3)::SQ[2][1] = v` writes that specialization's store of
@@ -166,34 +185,7 @@ impl Simulator {
         if let Some(flat) = self.top_rooted_member_lvalue(lhs) {
             return self.assign_value_inner(&flat, val);
         }
-        // §25.9: a just-returned vif (recorded by the Return arm) binds to
-        // the FIRST assignment target after the call — `value = r.read(c)`
-        // in uvm_config_db::get (issue #113). One-shot; also cleared at the
-        // next function-call entry so it cannot leak further than that.
-        if let Some(nm) = self.pending_vif_return.take().filter(|s| !s.is_empty()) {
-            let synth = Expression::new(
-                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
-                    root: None,
-                    module_scoped: false,
-                    path: vec![crate::ast::expr::HierPathSegment {
-                        name: crate::ast::Identifier {
-                            name: nm,
-                            span: crate::ast::Span::dummy(),
-                        },
-                        selects: Vec::new(),
-                        scoped: false,
-                    }],
-                    span: crate::ast::Span::dummy(),
-                    cached_signal_id: crate::ast::cache::SignalCache::new(None),
-                    cached_resolved_name: crate::ast::cache::NameCache::new(),
-                    bound: crate::ast::binding::Bound::UNSET,
-                })),
-                crate::ast::Span::dummy(),
-            );
-            // §25.9/§8.9: a static virtual-interface property binds too.
-            self.bind_static_vif(lhs, &synth);
-            let _ = self.try_bind_virtual_iface(lhs, &synth);
-        }
+        self.bind_returned_vif(lhs, val);
         // §13.5.2: a selected write through a `ref` formal lands on the
         // caller's actual; an aliased formal's local copy is refreshed so
         // any unredirected read path stays coherent.

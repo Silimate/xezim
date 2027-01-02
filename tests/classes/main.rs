@@ -1068,6 +1068,7 @@ mod module_class_compiled_and_shadowing;
 mod vpi_class_defn;
 mod compiled_vif_clocking_input;
 mod compiled_handle_vif_packed_elem;
+mod vif_return_dropped_or_compared;
 
 #[path = "../fixtures/sim_output.rs"]
 mod sim_output;

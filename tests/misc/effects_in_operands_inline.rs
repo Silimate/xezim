@@ -439,3 +439,45 @@ endmodule
         assert!(!sites.contains("Expr_Call_impure"), "{env:?}:\n{sites}");
     }
 }
+
+/// §6.20, §11.3.5: a parameter of the module is a constant beside a call with
+/// effects, so a function with one such call inlines; one that also reads the
+/// variable which the call writes stays with the interpreter.
+#[test]
+fn a_call_beside_a_module_parameter_inlines() {
+    let src = r#"module top;
+  parameter int STEP = 3;
+  localparam logic [7:0] BIAS = 8'hf0;
+  int calls = 0, r0, r1, r2; logic [15:0] h; logic k = 0;
+  function automatic int bump(int d); calls = calls + d; return calls; endfunction
+  function automatic int lone(int a); return bump(STEP) + a * STEP; endfunction
+  function automatic logic [15:0] glue(int a); return {BIAS, 8'(bump(a))}; endfunction
+  function automatic int both(int a); return bump(STEP) * 10 + calls; endfunction
+  always @(posedge k) begin
+    r0 = lone(2) + 1;
+    h = glue(1);
+    r1 = int'(lone(4));
+    r2 = both(0);
+  end
+  always @(negedge k) $display("CHECK %0d %h %0d %0d %0d", r0, h, r1, r2, calls);
+  initial repeat (3) begin #1 k = 1; #1 k = 0; end
+endmodule
+"#;
+    for env in MODES {
+        let (checks, sites) = run(src, env);
+        assert_eq!(
+            checks,
+            [
+                "CHECK 10 f004 19 110 10",
+                "CHECK 20 f00e 29 220 20",
+                "CHECK 30 f018 39 330 30",
+            ],
+            "{env:?}"
+        );
+        assert_eq!(
+            sites.matches("Expr_Call_impure").count(),
+            1,
+            "{env:?}\n{sites}"
+        );
+    }
+}

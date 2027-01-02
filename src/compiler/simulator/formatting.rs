@@ -1466,10 +1466,9 @@ impl Simulator {
     /// §7.4.1: the packed dimensions that place a select of each property of
     /// `class_name` (`MethodAdmission::instance_field_dims`). Listed without
     /// dimensions is what a select cannot be placed in from them alone: a
-    /// range that names a class parameter (§8.25), a static property, and a
-    /// packed array whose elements are of a signed named type, since a select
-    /// of one is signed. A property whose bits count from 0 is then left out,
-    /// unless it has more than one unpacked dimension: it needs none.
+    /// range that names a class parameter (§8.25) and a static property. A
+    /// property whose bits count from 0 is then left out, unless it has more
+    /// than one unpacked dimension: it needs none.
     pub(super) fn class_prop_select_dims(
         &self,
         class_name: &str,
@@ -1526,6 +1525,7 @@ impl Simulator {
                         packed: None,
                         two_state: false,
                         signed: false,
+                        signed_elem: None,
                         type_param: Some(format!("{owner}::{}", name.name.name)),
                     };
                     out.insert(prop.clone(), field);
@@ -1559,14 +1559,14 @@ impl Simulator {
         // §6.18: a range that did not resolve shows as another total width.
         let packed = self
             .packed_dims_in(dt, params, false, 1)
-            .filter(|dims| place && bits(dims) == Some(u64::from(total)))
-            .filter(|_| super::bytecode::signed_named_packed_elem_depth(dt, types).is_none());
+            .filter(|dims| place && bits(dims) == Some(u64::from(total)));
         if packed.is_some() || unpacked > 1 || super::bytecode::select_needs_dims(dt, types) {
             let field = super::bytecode::FieldDims {
                 unpacked,
                 packed,
                 two_state: crate::elaborate::is_type_two_state_resolved(dt, types),
                 signed: crate::elaborate::is_type_signed_resolved(dt, types),
+                signed_elem: super::bytecode::signed_named_packed_elem_depth(dt, types),
                 type_param: None,
             };
             out.insert(path.clone(), field);

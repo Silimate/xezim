@@ -212,10 +212,12 @@ impl<'a> BytecodeCompiler<'a> {
         // (`lane_t [0:8] x; x[1]`) is signed; the slice that read it is not.
         // A select of a member reached through member selects
         // (`a.R[k].ts[1]`) is signed in the same way, as
-        // `member_select_signed` tells the sign lookup.
+        // `member_select_signed` tells the sign lookup, and so is one of a
+        // class property (`this.ts[1]`, `class_select_signed`).
         if matches!(expr.kind, ExprKind::Index { .. })
             && (self.packed_named_select_signed(expr)
-                || self.member_select_signed(expr) == Some(true))
+                || self.member_select_signed(expr) == Some(true)
+                || self.class_select_signed(expr) == Some(true))
         {
             self.emit(Insn::SetSigned(result));
         }

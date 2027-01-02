@@ -1547,7 +1547,8 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     /// §11.8.1: the sign of what `e` takes from a property of an object: the
-    /// declared one of a whole value, and none for a select of its bits.
+    /// declared one of a whole value and of an element of a named type
+    /// (§7.4.1), and none for any other select.
     pub(super) fn class_select_signed(&self, e: &Expression) -> Option<bool> {
         let Some((layers, field)) = self.class_field(e) else {
             // §25.9: an element of an interface's array has the array's sign.
@@ -1560,7 +1561,8 @@ impl<'a> BytecodeCompiler<'a> {
             };
         };
         field.packed.as_ref()?;
-        (layers >= field.unpacked).then_some(layers == field.unpacked && field.signed)
+        let packed = layers.checked_sub(field.unpacked)?;
+        Some(packed == 0 && field.signed || field.signed_elem == Some(packed))
     }
 
     /// §11.5.1: whether `e` selects packed elements or bits of a 2-state

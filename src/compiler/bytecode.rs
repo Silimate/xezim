@@ -111,6 +111,9 @@ pub(crate) struct FieldDims {
     pub packed: Option<Vec<(i64, i64)>>,
     pub two_state: bool,
     pub signed: bool,
+    /// The number of packed indices that select an element of a signed named
+    /// type (`signed_named_packed_elem_depth`).
+    pub signed_elem: Option<usize>,
     /// The type parameter that is the property's type, as `class::name`.
     pub type_param: Option<String>,
 }

@@ -13,7 +13,8 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 * A virtual interface that a function returns reaches only the target of its
   own assignment (§8.4, §13.4.1, §25.9). When the result was dropped
   (`void'(h.get())`) or only compared, it was bound to the next class handle
-  that was assigned, which then named no object.
+  that was assigned, which then named no object. `C::p = h.get()` bound the
+  next target and not the static property `p`.
 * A select of a packed class property in a compiled method takes the bits that
   its declared ranges give (§7.4.1, §7.4.5, §8.11): a row, a bit, a
   part-select or a run of rows, whatever the ranges and the number of packed

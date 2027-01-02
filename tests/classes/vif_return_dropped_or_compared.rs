@@ -1,7 +1,8 @@
 //! §8.4, §13.4.1, §25.9: a virtual interface that a function returns reaches
 //! only the target of its own assignment. Dropped (`void'(h.get())`) or only
 //! compared, it was bound to the next class handle that was assigned, which
-//! then named no object. Expected values are Verilator's.
+//! then named no object. `C::p = h.get()` bound the next target in place of the
+//! static property. Expected values are Verilator's.
 use super::spec_width_paths::{check_cli_paths, check_library};
 
 const SRC: &str = include_str!("vif_return_dropped_or_compared.sv");
@@ -16,6 +17,7 @@ const EXPECTED: &[&str] = &[
     "T|variable 2",
     "T|property 2",
     "T|static 2",
+    "T|scoped 2",
     "T|output 2",
 ];
 

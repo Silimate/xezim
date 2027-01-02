@@ -170,7 +170,13 @@ impl Simulator {
         // the FIRST assignment target after the call — `value = r.read(c)`
         // in uvm_config_db::get (issue #113). One-shot; also cleared at the
         // next function-call entry so it cannot leak further than that.
-        if let Some(nm) = self.pending_vif_return.take().filter(|s| !s.is_empty()) {
+        // silimate: §8.4: a result that was dropped or only compared is still
+        // pending here and must not bind the next handle. `val` may be cut: a
+        // property of this type is one bit wide.
+        if let Some(nm) = self.pending_vif_return.take().filter(|s| {
+            let token = Value::from_u64(Self::iface_handle_token(s), val.width);
+            !s.is_empty() && val.to_u64() == token.to_u64()
+        }) {
             let synth = Expression::new(
                 ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                     root: None,

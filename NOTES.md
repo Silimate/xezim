@@ -8,6 +8,9 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased
 
+- **Performance** — A `typedef` inside a class method no longer drops the set
+  of collection member names at each call (§6.18). The next lookup built it
+  anew from every class of the design.
 - **Correctness** — Resolve consecutive assertion clocks and initialize
   property locals on their semantic leading clocks. Sample static locals
   in procedural assertions (§16.13.3, §16.13.7, §16.14.6.1).

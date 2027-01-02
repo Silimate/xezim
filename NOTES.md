@@ -10,6 +10,49 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A signed operand with a right shift, `/`, `%` or `**` in it is computed at
+  the width of a wider signed operand beside it, also where the target is
+  narrower (§11.6.1). `int r = (b >> 1) + l` with a `byte` b of -37 and a
+  `longint` l of 5 shifted 32 bits and gave 2147483634; it is -14.
+* `x * k`, `x / k` and `x % k` with a constant k of more than 64 bits use all
+  of its bits (§11.4.3). `70'h20_0000_0000_0000_0001` counted as 1, so its
+  square was the number itself.
+* `XEZIM_WAKE_ORDER=fifo` resumes processes that wait for the same event with
+  `@` in the order they began to wait, `lifo` the last one first. With `lifo`
+  two processes in a `forever @(posedge clk)` change places on every edge. §4.7
+  allows any order, but testbenches rely on a steady one. The default is `fifo`.
+  A process in a `repeat (n) @(e);` keeps its place among the others as if the
+  waits were written out (§9.4.2.2), and one whose first statement waits for a
+  port has the same place on the first edge as later. `@(cb iff en)` of a
+  clocking block `cb` keeps its place among the processes in `@(cb)` too; with
+  `lifo` it resumes after them (§9.4.2.3, §14.13).
+* A cbNBASynch callback runs after the edges of its time are seen and before
+  the non-blocking updates, also when one of several processes of that time
+  waits in a `foreach` over several dimensions or in a task that C calls. It ran
+  after the updates, or at the time of the next event (§4.4.2.4, §38.36.2).
+* While a process waits in a `foreach` over several dimensions, the edge of a
+  net with a delay (`assign #5 ck = a;`) is seen before the non-blocking
+  updates of that time, and so is an edge made by a process that such a net
+  frees from a `wait`: an `always @(posedge ck) q <= d;` read the new `d`
+  (§4.5, §10.3.3).
+* An `@(ev)` in a task that C calls resumes when a process triggers `ev` after
+  a `#0` at that time. It resumed at the time of the next event, or not at all
+  (§4.4.2.3, §35.8).
+* A pulse over a `#0` is no longer lost: after `@(posedge clk); #0; c = 1; #0;
+  c = 0;` neither `@(posedge c)` nor `@(negedge c)` resumed (§4.4.2.3, §9.4.2).
+* The edge that a process freed by `wait (x)` makes with a blocking write is
+  seen before its non-blocking updates, also when an edge made `x` true:
+  after `wait (x); clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read
+  the new `d` (§4.5, §9.7.4).
+* Processes that resume together with one that then waits in a `foreach` over
+  several dimensions (`foreach (m[i, j]) #2;`) resume at once, before the
+  non-blocking updates of that time. They resumed when the loop had ended, and
+  their own delays counted from there (§4.4.2.2, §4.5, §9.4.2).
+* A `foreach` over several dimensions that waits (`foreach (m[i, j]) #1;`) no
+  longer commits the non-blocking updates of that time before the edges of it
+  are seen: after `clk2 = 1; d <= 1;` an `always @(posedge clk2) q <= d;` read
+  the new `d` (§4.5). A task that C calls and whose `wait fork` or `wait` is
+  over at once no longer commits them either (§9.6.1, §9.7.4, §35.8).
 * A call inside a class to a method that is named like a class (`mon();` in
   class `mon`, inherited from it, or in another class) runs the method (§23.9).
   It built a new object of that class and dropped it, without a message. The
@@ -508,6 +551,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A function of the top module that reads an integer or vector parameter of
+  the module is compiled (§6.20, §23.9). Every call of it ran in the
+  interpreter, also from a compiled block; only in an instance below the top
+  did such a function compile. A parameter of a string, real or other type
+  still leaves the function to the interpreter.
 * A store to a constant part-select of a local or a function's result
   (`out[92:1] = in[91:0];`) is compiled at any width (§11.5.1). One of more
   than 64 bits left the whole statement that calls the function to the

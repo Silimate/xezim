@@ -1186,17 +1186,19 @@ impl Simulator {
                         // signal written by a sibling block on that edge —
                         // `d <= dut.if.sig;` recorded the new value, so a
                         // one-cycle pipeline check saw no delay at all.
-                        // Outside an edge block (a plain initial/task `#d`)
-                        // keep flushing: the active region there is just this
-                        // process, and `run_events_until` below re-flushes at
-                        // the proper point either way.
-                        if !self.in_edge_block {
+                        // The edges this process made come first too: the
+                        // cascade below commits the NBAs after them. Time 0
+                        // rescans every edge, so it keeps flushing here.
+                        let unrun = self.slot_unrun();
+                        if !self.in_edge_block && self.time == 0 && !unrun {
                             self.apply_nba();
                         }
                         self.settle_combinatorial();
-                        self.check_edges();
-                        let _ = self.drain_edge_cascade(self.cascade_limit);
-                        self.snapshot_edge_signals();
+                        if !unrun {
+                            self.check_edges();
+                            let _ = self.drain_edge_cascade(self.cascade_limit);
+                            self.snapshot_edge_signals();
+                        }
                         let target = self.time + delay;
                         // Run scheduled continuations (other processes,
                         // clock toggles, delayed updates) whose fire time
@@ -2025,7 +2027,7 @@ impl Simulator {
                 self.deferred_clocking_conts
                     .retain(|(p, _)| !to_kill.contains(p));
                 self.deferred_clocking_guarded
-                    .retain(|(w, _)| !to_kill.contains(&w.pid));
+                    .retain(|h| !to_kill.contains(&h.waiter.pid));
                 self.mailbox_get_waiters
                     .retain_all(|w| !to_kill.contains(&w.pid));
                 self.semaphore_get_waiters

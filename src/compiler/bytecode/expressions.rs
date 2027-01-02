@@ -2394,6 +2394,8 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("member_range_unknown");
                         return None;
                     }
+                    // §7.4.3: a run of rows is read below only by the width of
+                    // one row; as a run of bits it would be another value.
                     if self.member_elem_range(expr) {
                         self.bail("range_sel_member_elements");
                         return None;
@@ -2569,6 +2571,8 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("member_range_unknown");
                         return None;
                     }
+                    // §7.4.3: a run of rows is read below only by the width of
+                    // one row; as a run of bits it would be another value.
                     if self.member_elem_range(expr) {
                         self.bail("range_sel_member_elements");
                         return None;

@@ -588,6 +588,8 @@ impl<'a> BytecodeCompiler<'a> {
         if self.formal_member_chain(e).is_some() {
             return Some(false);
         }
+        // §11.8.1: before the arms below, which know a property by its whole
+        // value: a row or a bit of a signed one is unsigned.
         if let Some(signed) = self.class_select_signed(e) {
             return Some(signed);
         }

@@ -1659,6 +1659,8 @@ impl<'a> BytecodeCompiler<'a> {
             _ => None,
         };
         let (mut cur, mut leaf) = (split.as_ref().unwrap_or(cur), String::new());
+        // The path may pass through handles before it reaches the interface
+        // (`this.agent.vif.rows`), so each part is tried as the property.
         while let ExprKind::MemberAccess(m) = &cur.kind {
             leaf = format!(".{}{leaf}", m.member.name);
             cur = &m.expr;
@@ -1675,6 +1677,7 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => return false,
             };
             let iface = class.and_then(|c| facts.vif_types.get(&c)?.get(prop));
+            // §25.9: any instance of the interface may be bound at run time.
             if let Some(paths) = iface.and_then(|i| facts.vif_instances.get(i)) {
                 return paths.iter().any(|path| {
                     let name = format!("{path}{leaf}");

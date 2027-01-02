@@ -2583,6 +2583,9 @@ pub(crate) fn select_needs_dims(
     use crate::ast::types::{DataType as D, PackedDimension};
     let bound = |e| crate::compiler::elaborate::const_eval_i64_with_params(e, None);
     let (mut cur, mut dims) = (dt, Vec::new());
+    // §6.18: a typedef's own dimensions come after those of its user. The bound
+    // ends the walk over typedefs that name each other; the answer is then yes,
+    // which costs speed and no value.
     for _ in 0..64 {
         match cur {
             D::TypeReference {

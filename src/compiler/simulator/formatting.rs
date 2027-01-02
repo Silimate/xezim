@@ -1479,6 +1479,7 @@ impl Simulator {
             let Some(sig) = cd.properties.get(prop) else {
                 continue;
             };
+            // §6.12, §6.16: neither has packed dimensions.
             if sig.is_real || cd.string_properties.contains(prop) {
                 continue;
             }

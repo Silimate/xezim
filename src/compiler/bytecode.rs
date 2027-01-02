@@ -2600,6 +2600,7 @@ pub(crate) fn select_needs_dims(
                 name, dimensions, ..
             } => {
                 dims.extend(dimensions);
+                // A name that is not on file adds no dimensions of its own.
                 match crate::compiler::elaborate::lookup_scoped_type(name, types) {
                     Some(next) => cur = next,
                     None => return !dims.is_empty(),
@@ -2607,6 +2608,7 @@ pub(crate) fn select_needs_dims(
             }
             D::IntegerVector { dimensions, .. } | D::Implicit { dimensions, .. } => {
                 dims.extend(dimensions);
+                // One range that ends at 0 numbers the bits as the value does.
                 return match dims.as_slice() {
                     [] => false,
                     [PackedDimension::Range { left, right, .. }] => {

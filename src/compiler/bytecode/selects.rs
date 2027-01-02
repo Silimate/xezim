@@ -1045,6 +1045,7 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let n = &h.path[0].name.name;
+        // §23.9: a local or formal hides the property.
         if self.names_method_local(n) {
             return None;
         }
@@ -1542,6 +1543,7 @@ impl<'a> BytecodeCompiler<'a> {
         Self::dims_width(self.class_field_dims(e)??)
     }
 
+    /// The bits that `dims` span: 1 for none, `None` past 32 bits of count.
     fn dims_width(dims: &[(i64, i64)]) -> Option<u32> {
         dims.iter().try_fold(1u32, |w, &(l, r)| {
             w.checked_mul(u32::try_from(l.abs_diff(r)).ok()?.checked_add(1)?)
@@ -1586,12 +1588,14 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let (mut cur, mut layers) = (e, 0usize);
+        // The indices stand after the name (§7.4.5).
         while let ExprKind::Index { expr, .. } = &cur.kind {
             cur = expr;
             layers += 1;
         }
         let mut path = Vec::new();
         let class = loop {
+            // From the last member back to the class that has the property.
             match &cur.kind {
                 ExprKind::MemberAccess(m) if !m.scoped => {
                     path.push(m.member.name.as_str());
@@ -1603,6 +1607,7 @@ impl<'a> BytecodeCompiler<'a> {
                     cur = &m.expr;
                 }
                 ExprKind::Ident(h)
+                    // A plain name or `s.f`, with no index inside the path.
                     if h.root.is_none()
                         && !h.module_scoped
                         && h.path.iter().all(|s| s.selects.is_empty()) =>
@@ -1651,6 +1656,7 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let (mut cur, mut layers) = (e, 0usize);
+        // The indices stand after the name (§7.4.5).
         while let ExprKind::Index { expr, .. } = &cur.kind {
             cur = expr;
             layers += 1;
@@ -1683,11 +1689,13 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => return None,
             };
             let iface = class.and_then(|c| facts.vif_types.get(&c)?.get(prop));
+            // The property is found: its instances decide.
             if let Some(paths) = iface.and_then(|i| facts.vif_instances.get(i)) {
                 let mut all = paths
                     .iter()
                     .map(|p| self.signal_dims(&format!("{p}{leaf}"), layers));
                 let first = all.next()?;
+                // One answer for all instances, or none that holds.
                 return if all.all(|dims| dims == first) {
                     first
                 } else {
@@ -1714,6 +1722,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let array = self.arrays.get(name);
         let left = layers.checked_sub(usize::from(array.is_some()))?;
+        // An array keeps the width of its element, a signal its own.
         let width = match array {
             Some(&(_, _, w)) => Some(w),
             None => (self.signal_name_to_id.get(name))
@@ -1849,6 +1858,7 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some(dims) = self.class_field_dims(e) {
             return dims.is_none() && range.flatten().is_none();
         }
+        // A range that is not known can't place a select below it.
         if let Some(range) = range {
             return below && range.is_none();
         }

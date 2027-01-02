@@ -1474,6 +1474,7 @@ impl Simulator {
         class_name: &str,
     ) -> HashMap<String, super::bytecode::FieldDims> {
         let mut out = HashMap::default();
+        // §8.13: inherited properties too, each from the class declaring it.
         for (prop, (owner, cd)) in self.prop_owners(class_name).iter() {
             let Some(sig) = cd.properties.get(prop) else {
                 continue;
@@ -1488,6 +1489,7 @@ impl Simulator {
                 dims.len() + 1
             } else if let Some((dims, _)) = cd.array_nd_properties.get(prop) {
                 dims.len()
+                // Other nests, such as a queue of queues (§7.10).
             } else if let Some(shape) = cd.prop_coll_shapes.get(prop) {
                 shape.dims.len()
             } else {
@@ -1497,6 +1499,7 @@ impl Simulator {
                         || cd.assoc_properties.contains_key(prop),
                 )
             };
+            // A typedef of an array or queue hides how many indices it takes.
             if let Some(dt) = self.class_prop_decl_type(cd, prop)
                 && (unpacked != 0 || !self.type_is_unpacked_collection(dt))
             {
@@ -1560,6 +1563,7 @@ impl Simulator {
         let packed = self
             .packed_dims_in(dt, params, false, 1)
             .filter(|dims| place && bits(dims) == Some(u64::from(total)));
+        // Known, or needed and not known; the rest stays out.
         if packed.is_some() || unpacked > 1 || super::bytecode::select_needs_dims(dt, types) {
             let field = super::bytecode::FieldDims {
                 unpacked,
@@ -1579,7 +1583,9 @@ impl Simulator {
         {
             return;
         }
+        // §7.2: each member is a path of its own.
         for m in &su.members {
+            // No packed select starts at an array or a queue.
             if self.type_is_unpacked_collection(&m.data_type) {
                 continue;
             }

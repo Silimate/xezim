@@ -2524,6 +2524,7 @@ impl<'a> BytecodeCompiler<'a> {
                     let elems = matches!(&expr.kind, ExprKind::Ident(h)
                         if self.packed_elem_width_of(h).is_some_and(|w| w > 1))
                         || matches!(&expr.kind, ExprKind::Index { .. }
+                            // §7.4.5: rows are left after the outer index.
                             if self.part_select_elem(expr).is_some())
                         || self.member_chain_dims(expr).is_some_and(|d| d.len() > 1);
                     let plain = !elems

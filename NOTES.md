@@ -67,11 +67,16 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (`s.m = v`) or to a signal of an instance or interface (`bus.data = v`)
   stores the whole value (§7.2, §11.6.1, §23.6). Compiled code sized the
   right-hand side at 32 bits: it cut a wider value to its low 32 bits and a
-  string to its last four characters, and rounded a real to an integer. A
-  right-hand side with an operator, such as `s.m = a + b` or `s.m = f(a + b)`,
-  still computes at 32 bits. It affected functions and tasks called from
-  `always` blocks, and functions, class methods and package functions called
-  from `initial` blocks after their first 32 calls.
+  string to its last four characters, and rounded a real to an integer. It
+  affected functions and tasks called from `always` blocks, and functions,
+  class methods and package functions called from `initial` blocks after their
+  first 32 calls.
+* The same store with an operator on the right, such as `s.m = a + b`,
+  `bus.data = a ^ b` or `s.m = f(a + b)`, computes at the width of the member
+  (§11.6.1); it kept 32 bits. In VHDL, such an assignment to a field of a
+  record variable could leave the field's upper bits unchanged. A right-hand
+  side with an operand whose type isn't known there, such as a class property
+  or a method's result in a module's function, still computes at 32 bits.
 * A process goes on until it waits or ends. A loop whose body may wait but
   did not for some hundred turns (32 in a `forever`) went to the back of the
   event queue, so every process queued for that time ran in the middle of it.

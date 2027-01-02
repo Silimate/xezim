@@ -573,6 +573,19 @@ struct StaticInitPlan {
     frozen: bool,
 }
 
+/// How a statement sizes the members that `member_signal` finds (see
+/// `store_width`).
+#[derive(Clone, Copy, PartialEq)]
+enum MemberSizes {
+    /// A member has its own width as the target. As an operand its width and
+    /// sign count as unknown.
+    Target,
+    /// A member has its own width and sign as the target and as an operand.
+    All,
+    /// A member counts as an `int` as the target.
+    Int,
+}
+
 /// A fixed unpacked local addressed by constant numeric index.
 #[derive(Clone, Copy)]
 struct LocalArrayBank {
@@ -826,9 +839,8 @@ pub struct BytecodeCompiler<'a> {
     /// is then unknown, so the statement must not compile; the per-statement
     /// driver and the continuous-assignment entry refuse it.
     lhs_width_unresolved: std::cell::Cell<bool>,
-    /// The targets of this statement that `member_signal` finds count as
-    /// `int` (see `store_width`).
-    members_as_int: std::cell::Cell<bool>,
+    /// How this statement sizes the members that `member_signal` finds.
+    member_sizes: std::cell::Cell<MemberSizes>,
     signal_name_to_id: &'a NameMap,
     signal_signed: &'a [bool],
     signal_widths: &'a [u32],
@@ -1611,7 +1623,7 @@ impl<'a> BytecodeCompiler<'a> {
             next_reg: 0,
             register_overflow: false,
             lhs_width_unresolved: std::cell::Cell::new(false),
-            members_as_int: std::cell::Cell::new(false),
+            member_sizes: std::cell::Cell::new(MemberSizes::Target),
             signal_name_to_id,
             signal_signed,
             signal_widths,

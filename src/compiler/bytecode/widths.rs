@@ -360,7 +360,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// the carry of a narrower one, so the statement is refused. Other code
     /// names such a signal by a dotted identifier.
     fn member_signal_width(&self, lhs: &Expression) -> u32 {
-        if !self.in_subroutine() || self.members_as_int.get() {
+        if !self.in_subroutine() || self.member_sizes.get() == MemberSizes::Int {
             return 32;
         }
         self.member_signal(lhs)
@@ -376,15 +376,23 @@ impl<'a> BytecodeCompiler<'a> {
     ///
     /// It depends on `rvalue` only if `lvalue` names a member that
     /// `member_signal` finds. Such a member has its own width if `rvalue` has
-    /// no operator. With one, that context isn't safe while the width or sign
-    /// of an operand may be wrong: at more than 32 bits a signed operand can be
-    /// extended in an unsigned expression (§11.8.1), and at fewer a shift can
-    /// lose bits that it reads. Then the member counts as an `int` in the
-    /// context, in the split of a concatenation and in the conversion of a
-    /// real, as it did before these members had their own widths.
+    /// no operator or if the width and sign of every operand are known. With an
+    /// operand that isn't, its own width isn't safe: above 32 bits a signed
+    /// operand can be extended in an unsigned expression (§11.8.1), and below a
+    /// shift can lose bits that it reads. Then the member counts as an `int` in
+    /// the context, in the split of a concatenation and in the conversion of a
+    /// real.
     pub(super) fn store_width(&mut self, lvalue: &Expression, rvalue: &Expression) -> u32 {
-        let as_int = self.names_member_signal(lvalue) && !Self::has_no_operator(rvalue);
-        self.members_as_int.set(as_int);
+        self.member_sizes.set(MemberSizes::Target);
+        if self.names_member_signal(lvalue) && !Self::has_no_operator(rvalue) {
+            // The members among the operands get their width and sign only
+            // here. Known beside an unknown operand, they would size that
+            // operand too (`{c.f() << s.k, 3'd1} >> 2`) and cut it.
+            self.member_sizes.set(MemberSizes::All);
+            if !self.operands_known(rvalue) {
+                self.member_sizes.set(MemberSizes::Int);
+            }
+        }
         self.infer_lhs_width(lvalue)
     }
 
@@ -419,6 +427,9 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::RangeSelect(r) => Self::has_no_operator(&r.expr),
             ExprKind::Concatenation(parts) => parts.iter().all(Self::has_no_operator),
             ExprKind::Replication(r) => r.exprs.iter().all(Self::has_no_operator),
+            // §11.4.14: a stream is as wide as its parts and fills its target
+            // from the left.
+            ExprKind::StreamOp(s) => s.exprs.iter().all(Self::has_no_operator),
             ExprKind::AssignmentPattern(items) => {
                 items.iter().all(|i| Self::has_no_operator(i.expr()))
             }
@@ -426,6 +437,247 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Call(c) => c.args.iter().all(Self::has_no_operator),
             _ => false,
         }
+    }
+
+    /// Whether the width and sign of every operand in `e` are known, so that the
+    /// operators around them compute the same at any context width (§11.6.1,
+    /// §11.8.1). An index doesn't count: it is computed on its own. An
+    /// assignment used as a value (§11.4.1) and a kind of expression that isn't
+    /// listed here count as unknown.
+    fn operands_known(&mut self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Number(_)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::TypeLiteral(_)
+            | ExprKind::Dollar => true,
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => self.operands_known(x),
+            ExprKind::TypedPattern { pattern, .. } => self.operands_known(pattern),
+            ExprKind::Binary { left, right, .. } | ExprKind::Range(left, right) => {
+                self.operands_known(left) && self.operands_known(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.operands_known(condition)
+                    && self.operands_known(then_expr)
+                    && self.operands_known(else_expr)
+            }
+            ExprKind::Concatenation(parts) => parts.iter().all(|p| self.operands_known(p)),
+            ExprKind::Replication(r) => r.exprs.iter().all(|p| self.operands_known(p)),
+            ExprKind::AssignmentPattern(items) => {
+                items.iter().all(|i| self.operands_known(i.expr()))
+            }
+            ExprKind::Inside(i) => {
+                self.operands_known(&i.expr) && i.ranges.iter().all(|r| self.operands_known(r))
+            }
+            ExprKind::NamedArg(a) => a.expr.as_ref().is_none_or(|x| self.operands_known(x)),
+            ExprKind::Call(c) => {
+                c.args.iter().all(|a| self.operands_known(a)) && self.operand_known(e)
+            }
+            ExprKind::SystemCall(c) => {
+                // The first argument of a cast is its type or size (§6.24.1).
+                let cast = matches!(
+                    c.name.as_str(),
+                    "$__xz_size_cast" | "$__xz_type_cast" | "$__xz_named_cast"
+                );
+                c.args
+                    .iter()
+                    .skip(usize::from(cast))
+                    .all(|a| self.operands_known(a))
+                    && self.operand_known(e)
+            }
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_) => self.operand_known(e),
+            ExprKind::Index { expr: base, .. } => self.select_known(e, base),
+            ExprKind::RangeSelect(r) => self.select_known(e, &r.expr),
+            _ => false,
+        }
+    }
+
+    /// `operands_known` for one operand that is no operator itself.
+    fn operand_known(&mut self, e: &Expression) -> bool {
+        self.expr_max_width(e) > 0 && !self.width_is_guessed(e) && self.expr_signedness(e).is_some()
+    }
+
+    /// `operands_known` for a select `e` of `base` (§11.5.1, §7.4). A select is
+    /// taken as one bit where the type below it isn't known, as for an element
+    /// of an array in an object (`c.arr[1]`). So what is selected must be known
+    /// too, unless the whole select is found, and one bit of a queue or another
+    /// array is no answer.
+    fn select_known(&mut self, e: &Expression, base: &Expression) -> bool {
+        let dotted = self.dotted_operand(e);
+        let mut root = dotted.as_ref().unwrap_or(base);
+        // Down to the name or member that all selects apply to.
+        loop {
+            root = match &root.kind {
+                ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => expr,
+                ExprKind::RangeSelect(r) => &r.expr,
+                _ => break,
+            };
+        }
+        // §7.5, §7.8, §7.10: a width of one bit for an element of these arrays
+        // is the default of a select, not the element's type.
+        let found = match &root.kind {
+            ExprKind::Ident(h) => {
+                let name = Self::hier_raw_name(h);
+                self.expr_max_width(e) != 1
+                    || !(self.queue_vars.is_some_and(|m| m.contains(&name))
+                        || self.dynamic_arrays.is_some_and(|m| m.contains(&name))
+                        || self.assoc_arrays.is_some_and(|m| m.contains_key(&name)))
+            }
+            _ => self.vif_operand(e).is_some() || self.operands_known(root),
+        };
+        found && self.operand_known(e)
+    }
+
+    /// §23.6, §26.3: an operand that a subroutine body spells as member
+    /// accesses on a design name (`bus.p.b`, `s.arr[i]`) or as a package
+    /// variable (`p::v`), in the spelling of other code, which the tables of
+    /// widths and signs have as their key: the members folded into the name
+    /// (`bus.p.b` as one identifier), or the variable's own name. Only in a
+    /// store that counts on its operands (`MemberSizes::All`). None when that
+    /// name isn't found.
+    fn dotted_operand(&self, e: &Expression) -> Option<Expression> {
+        if self.member_sizes.get() != MemberSizes::All || !self.in_subroutine() {
+            return None;
+        }
+        let dotted = self.fold_members(e)?;
+        let h = Self::chain_root_ident(&dotted)?;
+        (self.lookup_signal_id(h).is_some()
+            || self.lookup_array_name(h).is_some()
+            || self.packed_struct_member_target(h).is_some()
+            || self.member_chain_width(&dotted).is_some())
+        .then_some(dotted)
+    }
+
+    /// The folding of `dotted_operand`. None when there is nothing to fold or
+    /// the subroutine binds the name.
+    fn fold_members(&self, e: &Expression) -> Option<Expression> {
+        let kind = match &e.kind {
+            ExprKind::Paren(inner) => return self.fold_members(inner),
+            ExprKind::Index { expr, index } => ExprKind::Index {
+                expr: Box::new(self.fold_members(expr)?),
+                index: index.clone(),
+            },
+            ExprKind::RangeSelect(r) => {
+                let mut r = r.clone();
+                r.expr = Box::new(self.fold_members(&r.expr)?);
+                ExprKind::RangeSelect(r)
+            }
+            ExprKind::Ident(h) => match h.path.as_slice() {
+                [package, name] if name.scoped => self.package_variable(h, package, &name.name)?,
+                _ => return None,
+            },
+            ExprKind::MemberAccess(m) => match (&m.expr.kind, m.scoped) {
+                (ExprKind::Ident(h), true) => match h.path.as_slice() {
+                    [package] => self.package_variable(h, package, &m.member)?,
+                    _ => return None,
+                },
+                (_, true) => return None,
+                (base, false) => {
+                    // §23.6: a plain name is where the folding starts.
+                    let inner = match (self.fold_members(&m.expr), base) {
+                        (Some(inner), _) => inner,
+                        (None, ExprKind::Ident(_)) => (*m.expr).clone(),
+                        _ => return None,
+                    };
+                    // A member of an element (`s.arr[i].b`) stays an access.
+                    match inner.kind {
+                        ExprKind::Ident(mut h) => {
+                            h.path.push(crate::ast::expr::HierPathSegment {
+                                name: m.member.clone(),
+                                selects: Vec::new(),
+                                scoped: false,
+                            });
+                            self.design_name(h)?
+                        }
+                        _ => {
+                            let mut m = m.clone();
+                            m.expr = Box::new(inner);
+                            ExprKind::MemberAccess(m)
+                        }
+                    }
+                }
+            },
+            _ => return None,
+        };
+        Some(Expression::new(kind, e.span))
+    }
+
+    /// `h`, changed by `fold_members`, without what was resolved for its old
+    /// spelling. None when the subroutine binds the name.
+    fn design_name(&self, mut h: Box<HierarchicalIdentifier>) -> Option<ExprKind> {
+        if h.root.is_some()
+            || h.path.iter().any(|s| !s.selects.is_empty())
+            || self.frame_binds(&h.path[0].name.name)
+        {
+            return None;
+        }
+        h.cached_signal_id = crate::ast::cache::SignalCache::new(None);
+        h.cached_resolved_name = crate::ast::cache::NameCache::new();
+        h.bound = crate::ast::binding::Bound::UNSET;
+        Some(ExprKind::Ident(h))
+    }
+
+    /// §26.3: the variable `package::name`, which the identifier `h` begins,
+    /// by its name in the signal table: qualified if another variable has the
+    /// bare one.
+    fn package_variable(
+        &self,
+        h: &HierarchicalIdentifier,
+        package: &crate::ast::expr::HierPathSegment,
+        name: &crate::ast::Identifier,
+    ) -> Option<ExprKind> {
+        let scope = &package.name.name;
+        let qualified = format!("{scope}::{}", name.name);
+        let cell = self
+            .method_admission
+            .as_ref()
+            .and_then(|facts| facts.package_cells.get(&qualified).cloned());
+        let key = cell.or_else(|| {
+            let variable = self.deferred_packages.is_some_and(|p| p.contains(scope))
+                && !self.params.is_some_and(|p| p.contains_key(&qualified));
+            [qualified, name.name.clone()]
+                .into_iter()
+                .find(|k| variable && self.lookup_signal_id_by_name(k).is_some())
+        })?;
+        let mut h = Box::new(h.clone());
+        h.path.truncate(1);
+        h.path[0].selects.clear();
+        h.path[0].name.name = key;
+        self.design_name(h)
+    }
+
+    /// The width of an operand in a store that counts on it
+    /// (`MemberSizes::All`): of the name that `dotted_operand` or `vif_operand`
+    /// finds, or of the member by the declared type of its variable (§7.2.1),
+    /// as in a struct that the layout table leaves out.
+    fn member_operand_width(&self, e: &Expression) -> Option<u32> {
+        if self.member_sizes.get() != MemberSizes::All || !self.in_subroutine() {
+            return None;
+        }
+        // §23.6: the tables have the operand under its dotted name.
+        if let Some(dotted) = self.dotted_operand(e) {
+            return Some(self.expr_max_width(&dotted))
+                .filter(|&w| w > 0)
+                .or_else(|| self.member_chain_width(&dotted));
+        }
+        // §25.9: as wide as the signal of the interface.
+        if let Some(plan) = self.vif_operand(e) {
+            return Some(plan.width);
+        }
+        matches!(e.kind, ExprKind::MemberAccess(_))
+            .then(|| self.member_chain_width(e))
+            .flatten()
+    }
+
+    /// §25.9: the signal of a virtual interface that `e` reads (`vif.data`), in
+    /// a store that counts on its operands (`MemberSizes::All`).
+    fn vif_operand<'e>(&self, e: &'e Expression) -> Option<super::vif::VifReadPlan<'e>> {
+        (self.member_sizes.get() == MemberSizes::All)
+            .then(|| self.vif_expr_plan(e))
+            .flatten()
     }
 
     /// §7.2.1, §10.7: the width of a member of a packed-struct ELEMENT
@@ -573,6 +825,16 @@ impl<'a> BytecodeCompiler<'a> {
     pub(super) fn expr_leaf_signedness(&mut self, e: &Expression) -> Option<bool> {
         if let Some((_, signed)) = self.fixed_element(e) {
             return Some(signed);
+        }
+        // §11.8.1: the sign comes from the declaration that the dotted name has.
+        if let Some(dotted) = self.dotted_operand(e) {
+            return self
+                .expr_leaf_signedness(&dotted)
+                .or_else(|| self.member_chain_signed(&dotted));
+        }
+        // §25.9: the sign of the signal of the interface.
+        if let Some(plan) = self.vif_operand(e) {
+            return Some(plan.signed);
         }
         if !self.local_array_regs.is_empty()
             && let Some((bank, _, _)) = self.local_bank2_elem(e)
@@ -1239,6 +1501,10 @@ impl<'a> BytecodeCompiler<'a> {
         }
         if let Some(q) = self.own_pkg_qualified(expr) {
             return self.expr_max_width(&q);
+        }
+        // §7.2.1: a member is as wide as its declared type.
+        if let Some(width) = self.member_operand_width(expr) {
+            return width;
         }
         // §7.4.2: an element of a two-dimensional local bank.
         if !self.local_array_regs.is_empty()

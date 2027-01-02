@@ -126,7 +126,7 @@ impl<'a> BytecodeCompiler<'a> {
         let saved_reason = self.bail_reason;
         let saved_overflow = self.register_overflow;
         let saved_unresolved = self.lhs_width_unresolved.replace(false);
-        let saved_as_int = self.members_as_int.replace(false);
+        let saved_sizes = self.member_sizes.replace(MemberSizes::Target);
         let loop_depth = (
             self.loop_break_patches.len(),
             self.loop_continue_patches.len(),
@@ -137,7 +137,7 @@ impl<'a> BytecodeCompiler<'a> {
         // §11.5.1, §11.6.1: a target whose part-select bounds did not fold
         // has no known context width; the statement compiled against a guess.
         let unresolved = self.lhs_width_unresolved.replace(saved_unresolved);
-        self.members_as_int.set(saved_as_int);
+        self.member_sizes.set(saved_sizes);
         if strict_ok && !self.register_overflow && !unresolved {
             self.bail_reason = saved_reason;
             self.register_overflow = saved_overflow;
@@ -2670,7 +2670,7 @@ impl<'a> BytecodeCompiler<'a> {
                                 self.bail("For_init_target");
                                 return false;
                             }
-                            self.members_as_int.set(false);
+                            self.member_sizes.set(MemberSizes::Target);
                             // Capture init's lvalue signal_id keyed by leaf
                             // name. The for-loop's step / body expressions
                             // often re-parse bare-ident references that the
@@ -3083,7 +3083,7 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("For_step_target");
                         return false;
                     }
-                    self.members_as_int.set(false);
+                    self.member_sizes.set(MemberSizes::Target);
                 }
                 self.emit(Insn::Jump(loop_start));
                 let end = self.insns.len() as u32;

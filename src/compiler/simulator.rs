@@ -997,6 +997,7 @@ macro_rules! write_sig {
 // §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
 // XZCMBs42: a function lowered from VHDL compiles unless it works on an array sized at run time.
 // §11.5.1: a constant part-select store to a local compiles at any width (s4a).
+// A long block uses the registers of its finished statements again (s52).
 const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs52";
 
 // Register the actual names written to each table, including dynamically

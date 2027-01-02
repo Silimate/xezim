@@ -101,6 +101,8 @@ impl<T> PidVec<T> {
         let tail = self.items.split_off(from);
         let mut head = std::mem::take(&mut self.items).into_iter();
         self.items.reserve(from + tail.len());
+        // `from - head.len()` of the others are out already: take as many as
+        // are still missing before this entry's place, then the entry.
         for (entry, &place) in tail.into_iter().zip(places) {
             let before = place.saturating_sub(from - head.len());
             self.items.extend(head.by_ref().take(before));

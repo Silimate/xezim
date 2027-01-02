@@ -259,6 +259,7 @@ impl EventWaiters {
         }
         for id in Self::term_ids(w) {
             let s = self.sigs.entry(id).or_default();
+            // While a drain holds `entries` every waiter would look gone.
             if !self.draining {
                 s.purge(&self.entries);
             }
@@ -423,6 +424,8 @@ impl EventWaiters {
         };
         let new = self.next;
         self.next += 1;
+        // List it under its new number wherever a drain looks for it. The old
+        // number may stay in a signal's list: no entry has it any more.
         if p.indexed() {
             for id in Self::term_ids(&p.w) {
                 if let Some(s) = self.sigs.get_mut(&id) {

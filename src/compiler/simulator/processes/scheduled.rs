@@ -297,6 +297,8 @@ impl Simulator {
             self.late_resume_epoch += 1;
             return;
         }
+        // §9.4.2.2: the turn of a waiter that counts its events. It goes behind
+        // the processes that ran before this turn; no process runs here.
         if pid == RENEW_PID {
             self.event_waiters.renew(stmts.renewed_seq());
             return;

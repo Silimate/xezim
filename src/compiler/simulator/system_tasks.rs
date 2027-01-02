@@ -4927,6 +4927,8 @@ impl Simulator {
         let mut conts = self.drain_triggered_event_waiters();
         let mut any = false;
         for (pid, cont) in conts.drain(..) {
+            // The turn of a waiter that counts its events runs in the region
+            // of the process that waits (`woken_pid`).
             if self
                 .program_pids
                 .contains(&self.event_waiters.woken_pid(pid, &cont))

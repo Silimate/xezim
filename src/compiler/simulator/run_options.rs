@@ -99,6 +99,7 @@ pub fn set_wake_fifo(enabled: bool) {
     WAKE_FIFO.store(enabled, Ordering::Relaxed);
 }
 
+/// Read once per simulator, into `Simulator::wake_fifo`.
 pub(super) fn wake_fifo() -> bool {
     WAKE_FIFO.load(Ordering::Relaxed)
 }

@@ -3969,6 +3969,8 @@ fn run_main() -> i32 {
             );
         }
     }
+    // §4.7: the order of the processes that wait for one event. Without the
+    // variable, the command line's default set at the start stays.
     match env::var("XEZIM_WAKE_ORDER").as_deref() {
         Err(_) | Ok("") => {}
         Ok("fifo") => xezim::compiler::simulator::set_wake_fifo(true),

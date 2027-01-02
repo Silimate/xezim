@@ -1332,7 +1332,9 @@ impl Simulator {
     #[inline(never)]
     pub(super) fn resolve_deferred_clocking_guards(&mut self) {
         let pending = std::mem::take(&mut self.deferred_clocking_guarded);
+        // The place of each continuation pushed below, for `merge_tail`.
         let mut places = Vec::new();
+        // In the order in which the waiters were held, so `places` ascends.
         for held in pending {
             let (mut waiter, g) = (held.waiter, held.guard);
             // A prior guard can call a function that kills another waiter
@@ -1381,6 +1383,8 @@ impl Simulator {
                 if waiter.value_ctx.is_some() {
                     self.rebase_value_terms(&mut waiter);
                 }
+                // §9.4.2.3: an event whose guard is false is no event, so with
+                // `fifo` the waiter parks again under its old number.
                 let at = held.seq.filter(|_| self.wake_fifo);
                 let seq = self.park_event_waiter_at(waiter, at);
                 // An event used up: see `examine_event_waiter`.
@@ -1394,6 +1398,9 @@ impl Simulator {
                 *self.name_resolve_hint.borrow_mut() = h;
             }
         }
+        // The continuations pushed above stand behind all waiters without a
+        // guard. Move each to the place its waiter had among them (§4.7
+        // leaves the order open; `lifo` keeps them at the end).
         if self.wake_fifo {
             self.deferred_clocking_conts.merge_tail(&places);
         }
@@ -1441,12 +1448,20 @@ impl Simulator {
         }
     }
 
+    /// Hold `waiter` until the clocking block has sampled and its `guard` can
+    /// be judged (§9.4.2.3, §14.13). `resolve_deferred_clocking_guards` needs
+    /// two numbers to keep the order of the waiters with `fifo`: `seq`, the
+    /// number under which a parked waiter parks again when its guard is false,
+    /// and the place for its continuation when the guard is true.
     fn push_held_clocking_waiter(
         &mut self,
         waiter: EventWaiter,
         guard: Rc<Expression>,
         seq: Option<u64>,
     ) {
+        // With `fifo` waiters come here in wake order, and those without
+        // a guard go straight into `deferred_clocking_conts`. So the ones that
+        // are in it now are those that run before this waiter.
         let place = self.deferred_clocking_conts.len();
         self.deferred_clocking_guarded.push(HeldClockingWaiter {
             waiter,
@@ -1497,6 +1512,8 @@ impl Simulator {
         let mut ran_any = false;
         while !self.deferred_clocking_conts.is_empty() {
             let conts = std::mem::take(&mut self.deferred_clocking_conts);
+            // The list that `place` counts in is empty now: a waiter held
+            // before this round goes before all that the round adds to it.
             for h in self.deferred_clocking_guarded.iter_mut() {
                 h.place = 0;
             }
@@ -1504,6 +1521,9 @@ impl Simulator {
                 if self.finished {
                     break;
                 }
+                // §9.4.2.2: the turn of a waiter that counts its events takes
+                // its new place. No process runs, so none of the bookkeeping
+                // below applies.
                 if pid == RENEW_PID {
                     self.run_scheduled_process(pid, &stmts);
                     continue;

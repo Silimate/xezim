@@ -757,6 +757,8 @@ impl Simulator {
         triggered_conts: &mut Vec<(usize, ProcCont)>,
         ranks: &mut Vec<u8>,
     ) {
+        // Most drains wake processes of rank 0 only and keep no list. The first
+        // other rank starts it, with 0 for the processes before it.
         if rank != 0 || !ranks.is_empty() {
             if ranks.capacity() == 0 {
                 *ranks = std::mem::take(&mut self.wake_rank_buf);
@@ -830,6 +832,8 @@ impl Simulator {
         mut ranks: Vec<u8>,
     ) {
         if ranks.len() > 1 && ranks.iter().any(|&r| r != ranks[0]) {
+            // `ranks` is in the order of registration. With `lifo` the caller
+            // has turned `conts` around, so turn `ranks` around as well.
             if !self.wake_fifo {
                 ranks.reverse();
             }

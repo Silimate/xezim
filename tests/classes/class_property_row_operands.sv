@@ -3,12 +3,15 @@
 // two selects and, for the expected value, two variables of the same type.
 // `selects` and `rest` read other properties of a class with parameters;
 // `elements` reads elements of nested unpacked arrays and queues.
+typedef logic signed [7:0] sbyte_t;
+
 interface bus_if;
   logic [7:0] data;
   logic [8:1] shifted;
   logic [3:0][7:0] rows;
   logic [7:0] mem[4];
   logic signed [7:0] smem[4];
+  sbyte_t [3:0] srows;
 endinterface
 
 // The braces make the operands self-determined.
@@ -175,7 +178,8 @@ class param #(int W = 4, type T = logic [7:0]);
   endfunction
 
   function int rest(int r, int k, logic [31:0] flat);
-    int n;
+    int n, wide;
+    int exp = $signed(flat[r*8+:8]);
     for (int i = 0; i < 1; i++) begin
       if (this.rows[r][k] !== flat[r*8+k]) n++;
       if (this.high[k%W+4] !== flat[k%W]) n++;
@@ -187,6 +191,10 @@ class param #(int W = 4, type T = logic [7:0]);
       if (this.word[3:0] !== flat[3:0]) n++;
       if (p.f[k] !== 1'(8'h5a >> k)) n++;
       if (q2[1][0] !== flat[7:0]) n++;
+      wide = vif.srows[r];
+      if (wide !== exp) n++;
+      wide = this.vif.srows[r] >>> 1;
+      if (wide !== exp >>> 1) n++;
     end
     return n;
   endfunction
@@ -238,7 +246,7 @@ module top;
   initial begin
     alone a; heir h; param #(4) p4; param #(6, bit [7:0]) p6; param_heir ph; nested_heir nh;
     checks = 0; errors = 0;
-    bus.data = FLAT; bus.shifted = FLAT; bus.rows = FLAT;
+    bus.data = FLAT; bus.shifted = FLAT; bus.rows = FLAT; bus.srows = FLAT;
     for (int i = 0; i < 4; i++) begin bus.mem[i] = FLAT[i*8+:8]; bus.smem[i] = FLAT[i*8+:8]; end
     a = new; a.peer = a; a.vif = bus; a.fill(FLAT);
     h = new; h.peer = h; h.vif = bus; h.fill(FLAT);

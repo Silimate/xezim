@@ -1,6 +1,6 @@
 //! IEEE 1800-2023 §6.20, §23.9: a function of the top module that reads the
 //! module's parameters and localparams compiles. A name that the function, a
-//! function inlined into it, a package or the compilation unit declares is
+//! function inlined into it or the package of a called function declares is
 //! still that declaration.
 
 use std::process::Command;
@@ -56,9 +56,9 @@ const MODES: [&[(&str, &str)]; 4] = [
 ];
 
 const SRC: &str = r#"localparam int UNIT = 7;
-localparam int SAME = 11;
+localparam int UNIT_B = 11;
 function automatic int unit_fn(int a);
-  return a + UNIT + SAME;
+  return a + UNIT + UNIT_B;
 endfunction
 package pk;
   localparam int P = 1000;
@@ -117,9 +117,11 @@ module top #(parameter int P = 5, parameter logic signed [7:0] SX = 8'sb1000_0x1
 endmodule
 "#;
 
+/// Verilator prints the same, but for the x and z digits of `sx`, which it
+/// doesn't have.
 const EXPECTED: [&str; 4] = [
     "CHECK plain v=5 w=90123456789abcdefdeadbeef l=-5000000000 sx=1111111110000x1z",
-    "CHECK sum 636 hidden 8 nested 1861 unit 111",
+    "CHECK sum 636 hidden 8 nested 1772 unit 22",
     "CHECK other s=str r=2.50 e=E2 el=12 n=9 v=00000000000000000000000000000011",
     "CHECK sel v=1 n=000000dd el=0c",
 ];

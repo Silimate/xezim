@@ -276,10 +276,15 @@ module tb;
 endmodule
 "#;
 
-/// `COUNTED` with its double waits counted, and written out.
+/// `COUNTED` run with its double waits counted, and written out.
 fn counted(order: &str) -> [Vec<String>; 2] {
+    counted_and_written_out(COUNTED).map(|src| run(&src, Some(order)))
+}
+
+/// `src` with its double waits counted, and written out.
+fn counted_and_written_out(src: &str) -> [String; 2] {
     [true, false].map(|repeat| {
-        let mut src = COUNTED.to_string();
+        let mut src = src.to_string();
         for marker in ["TWICE(", "ASSIGN("] {
             while let Some(at) = src.find(marker) {
                 let len = src[at..].find(")) ").expect("end of the marker") + 1;
@@ -293,7 +298,7 @@ fn counted(order: &str) -> [Vec<String>; 2] {
                 src.replace_range(at..at + len + 1, &text);
             }
         }
-        run(&src, Some(order))
+        src
     })
 }
 
@@ -321,6 +326,150 @@ fn lifo_leaves_a_counted_wait_in_its_place() {
     // Clocking events resume their waiters in order (§14.13) whatever is chosen.
     assert_eq!(repeated[6], "T| clocked 13 213 213 13 213 213 ");
     assert_eq!(repeated[7], "T| guarded 31 13 312 13 312 13 ");
+}
+
+/// §9.4.2.3, §14.13: the guard of `@(cb iff en)` is judged after the block
+/// samples, later than `@(cb)` is seen. The digits are the processes in the
+/// order they began to wait; EVENT is the clocking event or its clock edge,
+/// SLOW one that comes with every second of them.
+const CLOCKED: &str = r#"
+module tb;
+  bit clk, slow, en = 1, half;
+  clocking cb @(posedge clk); endclocking
+  clocking cs @(posedge slow); endclocking
+  string first, last, counted, between, skipped, slower, killed, dropped;
+  initial begin
+    #1;
+    fork
+      forever begin @(EVENT iff en); first = {first, "1"}; end
+      forever begin @(EVENT); first = {first, "2"}; end
+      forever begin @(EVENT); last = {last, "1"}; end
+      forever begin @(EVENT iff en); last = {last, "2"}; end
+      forever begin TWICE(@(EVENT iff en)) counted = {counted, "1"}; end
+      forever begin @(EVENT); counted = {counted, "2"}; end
+      forever begin @(EVENT); between = {between, "1"}; end
+      forever begin TWICE(@(EVENT iff en)) between = {between, "2"}; @(EVENT iff en); between = {between, "2"}; end
+      forever begin @(EVENT); between = {between, "3"}; end
+      forever begin @(EVENT iff en); between = {between, "4"}; end
+      forever begin @(EVENT iff half); skipped = {skipped, "1"}; end
+      forever begin @(EVENT); skipped = {skipped, "2"}; end
+      forever begin @(EVENT iff en); skipped = {skipped, "3"}; end
+      forever begin @(EVENT iff half); slower = {slower, "1"}; end
+      forever begin @(SLOW); slower = {slower, "2"}; end
+      begin
+        fork forever begin @(EVENT); killed = {killed, "1"}; end join_none
+        repeat (2) @(posedge clk);
+        disable fork;
+      end
+      forever begin @(EVENT iff en); killed = {killed, "2"}; end
+      forever begin @(EVENT); killed = {killed, "3"}; end
+      forever begin @(EVENT); killed = {killed, "4"}; end
+      begin
+        fork forever begin @(EVENT iff en); dropped = {dropped, "1"}; end join_none
+        repeat (2) @(posedge clk);
+        disable fork;
+      end
+      forever begin @(EVENT iff en); dropped = {dropped, "2"}; end
+      forever begin @(EVENT); dropped = {dropped, "3"}; end
+    join_none
+  end
+  initial begin
+    for (int i = 1; i <= 6; i++) begin
+      half = i % 2 == 0;
+      #5 clk = 1; slow = half;
+      #5 clk = 0; slow = 0;
+      first = {first, " "}; last = {last, " "}; counted = {counted, " "};
+      between = {between, " "}; skipped = {skipped, " "}; slower = {slower, " "};
+      killed = {killed, " "}; dropped = {dropped, " "};
+    end
+    $display("T| first %s", first);
+    $display("T| last %s", last);
+    $display("T| counted %s", counted);
+    $display("T| between %s", between);
+    $display("T| skipped %s", skipped);
+    $display("T| slower %s", slower);
+    $display("T| killed %s", killed);
+    $display("T| dropped %s", dropped);
+    $finish;
+  end
+endmodule
+"#;
+
+/// A guarded clocking event resumes its process in the place it has with the
+/// clock edge itself, counted or not (§9.4.2.2), also after a false guard and
+/// when a process before it was killed (§9.6.3) at that edge.
+#[test]
+fn fifo_keeps_the_place_of_a_guarded_clocking_wait() {
+    let clocked = CLOCKED.replace("EVENT", "cb").replace("SLOW", "cs");
+    let want = [
+        "T| first 12 12 12 12 12 12 ",
+        "T| last 12 12 12 12 12 12 ",
+        "T| counted 2 12 2 12 2 12 ",
+        "T| between 134 1234 1234 134 1234 1234 ",
+        "T| skipped 23 123 23 123 23 123 ",
+        "T| slower  12  12  12 ",
+        "T| killed 1234 234 234 234 234 234 ",
+        "T| dropped 123 23 23 23 23 23 ",
+    ];
+    for src in counted_and_written_out(&clocked) {
+        assert_eq!(run(&src, Some("fifo")), want);
+    }
+    let edge = CLOCKED
+        .replace("EVENT", "posedge clk")
+        .replace("SLOW", "posedge slow");
+    let [edge, _] = counted_and_written_out(&edge);
+    assert_eq!(run(&edge, Some("fifo"))[..6], want[..6]);
+}
+
+/// §9.4.2.3, §9.7: the guard of process 3 calls a function that kills another
+/// process at the third event, before or after that one's guard is judged. The
+/// rest keep their order.
+#[test]
+fn fifo_keeps_the_order_when_a_guard_kills_a_process() {
+    let src = r#"
+module tb;
+  bit clk;
+  int n;
+  string s;
+  process p[6];
+  clocking cb @(posedge clk); endclocking
+  function bit kill_one();
+    if (n == 3) p[KILLED].kill();
+    return 1;
+  endfunction
+  initial begin
+    #1;
+    fork
+      begin p[1] = process::self(); forever begin @(cb iff n > 0); s = {s, "1"}; end end
+      begin p[2] = process::self(); forever begin @(cb); s = {s, "2"}; end end
+      forever begin @(cb iff kill_one()); s = {s, "3"}; end
+      begin p[4] = process::self(); forever begin @(cb); s = {s, "4"}; end end
+      begin p[5] = process::self(); forever begin @(cb iff n > 0); s = {s, "5"}; end end
+    join_none
+  end
+  initial begin
+    repeat (5) begin n++; #5 clk = 1; #5 clk = 0; s = {s, " "}; end
+    $display("T| %s", s);
+    $finish;
+  end
+endmodule
+"#;
+    for (killed, rest) in [("1", "2345"), ("2", "1345"), ("4", "1235"), ("5", "1234")] {
+        let got = run(&src.replace("KILLED", killed), Some("fifo"));
+        assert_eq!(got, [format!("T| 12345 12345 {rest} {rest} {rest} ")]);
+    }
+}
+
+/// Under `lifo` the guarded ones follow the others, in order.
+#[test]
+fn lifo_resumes_guarded_clocking_waits_last() {
+    let clocked = CLOCKED.replace("EVENT", "cb").replace("SLOW", "cs");
+    for src in counted_and_written_out(&clocked) {
+        let got = run(&src, Some("lifo"));
+        assert_eq!(got[0], "T| first 21 21 21 21 21 21 ");
+        assert_eq!(got[1], "T| last 12 12 12 12 12 12 ");
+        assert_eq!(got[2], "T| counted 2 21 2 21 2 21 ");
+    }
 }
 
 /// §4.5, §9.4.2, §23.3.3: a process whose first statement waits for an input

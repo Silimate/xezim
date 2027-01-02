@@ -66,9 +66,15 @@ impl<'a> BytecodeCompiler<'a> {
     /// Compile `stmt`, a whole block or a statement in one. A block that runs
     /// out of registers is rolled back and compiled once more, now using the
     /// registers of its finished statements again; every other block keeps one
-    /// register per value.
+    /// register per value. A statement of an inlined function (§13.4) is no
+    /// block: below a continuous assignment, which compiles as an expression,
+    /// each one would copy the whole state.
     pub fn compile_stmt(&mut self, stmt: &Statement) -> bool {
-        if self.in_block || self.method_mode || self.reuse_from.is_some() {
+        if self.in_block
+            || self.method_mode
+            || self.reuse_from.is_some()
+            || !self.inlining_stack.is_empty()
+        {
             return self.compile_stmt_or_fallback(stmt);
         }
         // A failed try leaves names, kinds and waits behind, so the second one

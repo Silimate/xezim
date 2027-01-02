@@ -207,8 +207,10 @@ impl Simulator {
 
     #[inline]
     pub(super) fn check_monitor(&mut self) {
-        // Idle: the body below would return at once.
-        if self.monitor_paused || self.monitor.is_none() {
+        // Idle: the body below would return at once. `$monitoroff` pauses
+        // only the `$monitor` (§21.2.3); `$fmonitor` tasks have no
+        // on/off counterpart (§21.3.2) and keep printing until `$fclose`.
+        if (self.monitor_paused || self.monitor.is_none()) && self.fmonitors.is_empty() {
             return;
         }
         self.check_monitor_slow()
@@ -216,26 +218,54 @@ impl Simulator {
 
     #[inline(never)]
     fn check_monitor_slow(&mut self) {
-        if self.monitor_paused {
-            return;
+        // No `sync_table_to_hashmap()` here: this runs at the end of
+        // EVERY time slot, and the sync mirrors the whole design
+        // (every signal and array element) into the name-keyed copy
+        // whenever anything was written — O(design) per slot, so a
+        // $monitor beside a 64K-entry memory made simulation ~1000x
+        // slower than the same design without one. Argument reads
+        // consult `signal_table` first (see `lookup_signal_value` /
+        // `get_signal_value_by_name`), exactly as the $strobe drain
+        // already relies on; the mirror is only for dump/inspection
+        // paths, which sync on demand.
+        // LRM §21.2.3: a monitor prints once when armed, then again only
+        // when one of its monitored arguments changes — EXCLUDING the time
+        // functions (otherwise it would print every time step). Snapshot
+        // the non-time argument values and compare against the last print.
+        // The $fmonitor* variants watch args[1..] (args[0] is the file
+        // descriptor) and write to that descriptor instead of stdout;
+        // §21.3.2 allows any number of them beside the one $monitor.
+        let mut jobs: Vec<(
+            String,
+            Vec<Expression>,
+            String,
+            String,
+            Option<Vec<Value>>,
+            Option<usize>,
+        )> = Vec::new();
+        if !self.monitor_paused
+            && let Some((tn, args)) = self.monitor.clone()
+        {
+            jobs.push((
+                tn,
+                args,
+                self.monitor_scope.clone(),
+                self.monitor_m_suffix.clone(),
+                self.monitor_arg_prev.clone(),
+                None,
+            ));
         }
-        if let Some((tn, args)) = self.monitor.clone() {
-            // No `sync_table_to_hashmap()` here: this runs at the end of
-            // EVERY time slot, and the sync mirrors the whole design
-            // (every signal and array element) into the name-keyed copy
-            // whenever anything was written — O(design) per slot, so a
-            // $monitor beside a 64K-entry memory made simulation ~1000x
-            // slower than the same design without one. Argument reads
-            // consult `signal_table` first (see `lookup_signal_value` /
-            // `get_signal_value_by_name`), exactly as the $strobe drain
-            // already relies on; the mirror is only for dump/inspection
-            // paths, which sync on demand.
-            // LRM §21.2.3: $monitor prints once when armed, then again only
-            // when one of its monitored arguments changes — EXCLUDING the time
-            // functions (otherwise it would print every time step). Snapshot
-            // the non-time argument values and compare against the last print.
-            // The $fmonitor* variants watch args[1..] (args[0] is the file
-            // descriptor) and write to that descriptor instead of stdout.
+        for (i, (tn, args, scope, suffix, prev, _raw)) in self.fmonitors.iter().enumerate() {
+            jobs.push((
+                tn.clone(),
+                args.clone(),
+                scope.clone(),
+                suffix.clone(),
+                prev.clone(),
+                Some(i),
+            ));
+        }
+        for (tn, args, scope, suffix, prev, fidx) in jobs {
             let is_file = tn.starts_with("$fmonitor");
             let watch: &[Expression] = if is_file {
                 args.get(1..).unwrap_or(&[])
@@ -247,25 +277,34 @@ impl Simulator {
                 .filter(|a| !Self::is_monitor_time_arg(a))
                 .map(|a| self.eval_expr(a))
                 .collect();
-            let changed = self.monitor_arg_prev.as_deref() != Some(cur.as_slice());
-            if changed {
-                // Reinstall the ARMING scope so a `%m` in the format string
-                // names the instance that armed the monitor, not whatever the
-                // slot-end check happens to run under.
-                let saved_block = std::mem::take(&mut self.m_block_scope);
-                self.m_block_scope = self.monitor_scope.clone();
-                self.monitor_m_active = true;
-                if is_file {
-                    let tn2 = format!("$monitor{}", &tn["$fmonitor".len()..]);
-                    let _ = self.write_file_handle_named(&args, true, &tn2);
-                } else {
-                    let m = self.format_args(&args, &tn);
-                    self.record_output(m.clone());
-                    self.stdout_writeln(&m);
+            if prev.as_deref() == Some(cur.as_slice()) {
+                continue;
+            }
+            // Reinstall the ARMING scope so a `%m` in the format string
+            // names the instance that armed the monitor, not whatever the
+            // slot-end check happens to run under.
+            let saved_block = std::mem::take(&mut self.m_block_scope);
+            let saved_suffix = std::mem::replace(&mut self.monitor_m_suffix, suffix);
+            self.m_block_scope = scope;
+            self.monitor_m_active = true;
+            if is_file {
+                let tn2 = format!("$monitor{}", &tn["$fmonitor".len()..]);
+                let _ = self.write_file_handle_named(&args, true, &tn2);
+            } else {
+                let m = self.format_args(&args, &tn);
+                self.record_output(m.clone());
+                self.stdout_writeln(&m);
+            }
+            self.monitor_m_active = false;
+            self.m_block_scope = saved_block;
+            self.monitor_m_suffix = saved_suffix;
+            match fidx {
+                Some(i) => {
+                    if let Some(m) = self.fmonitors.get_mut(i) {
+                        m.4 = Some(cur);
+                    }
                 }
-                self.monitor_m_active = false;
-                self.m_block_scope = saved_block;
-                self.monitor_arg_prev = Some(cur);
+                None => self.monitor_arg_prev = Some(cur),
             }
         }
     }
@@ -511,20 +550,47 @@ impl Simulator {
     /// array; contested package variables likewise get their own `pkg::name`
     /// storage. `None` when the qualified spelling names no collection
     /// (ordinary package variables hoist bare as before).
+    ///
+    /// #2852: a PACKED parameter with recorded geometry (`packed_full_dims`)
+    /// or an element field layout (`packed_struct_fields`) is likewise a
+    /// qualified object — its element/member selects slice the flat vector,
+    /// so they need the qualified registration to survive resolution. Without
+    /// it `p::P[i]` / `p::P[i].f` stripped to the bare name and bound to a
+    /// same-named local or hoisted signal in the using scope. A scalar packed
+    /// param records neither table and still hoists bare, as before. The
+    /// geometry tables are NOT storage, though: a hit routes reads to the
+    /// qualified key, so that key must also HOLD the value (a `parameters`
+    /// entry or a signal cell). A non-contested package variable records its
+    /// geometry under `pkg::name` while its value hoists under the bare
+    /// name — for it the qualifier must still be stripped.
     pub(super) fn pkg_qual_collection_key(&self, pkg: &str, leaf: &str) -> Option<String> {
         let q = format!("{}::{}", pkg, leaf);
-        (self.has_array_entry(&q)
+        // The four unpacked-collection tables ARE storage: a hit means the
+        // qualified spelling names a cell of its own.
+        if self.has_array_entry(&q)
             || self.has_array_2d_or_nd(&q)
             || self.has_dynamic_array(&q)
-            || self.has_assoc_entry(&q))
-        .then_some(q)
+            || self.has_assoc_entry(&q)
+        {
+            return Some(q);
+        }
+        let geometry = self.module.packed_full_dims.contains_key(&q)
+            || self.module.packed_struct_fields.contains_key(&q)
+            // #2852: an array of a typedef'd enum (`e1_t [1:0] EE`) records only
+            // an element width — its single normalized range is deliberately
+            // left out of `packed_full_dims` — but that width is exactly what
+            // lets the runtime slice `EE[1]` as an element instead of a bit.
+            || self.module.packed_signal_elem_widths.contains_key(&q);
+        let storage = self.module.parameters.contains_key(&q)
+            || self.signal_name_to_id.contains_key(q.as_str());
+        (geometry && storage).then_some(q)
     }
 
     /// §26.3: the name in the parameter table of the constant or enumeration
     /// label that `h` writes with its package (`pkg::NAME`).
     /// `resolve_hier_name` drops the package, and the bare name can be the
     /// constant of another package that some module imports, or no name at
-    /// all. None for an array, whose elements have names of their own
+    /// all. None for an unpacked array, whose elements have names of their own
     /// (`pkg_qual_collection_key`), and for any other name.
     pub(super) fn package_constant_name(&self, h: &HierarchicalIdentifier) -> Option<String> {
         let [pkg, name] = h.path.as_slice() else {
@@ -560,14 +626,17 @@ impl Simulator {
     }
 
     /// `pkg::name`, if the package `pkg` has a constant `name` that is no
-    /// array.
+    /// unpacked array.
     fn package_parameter(&self, pkg: &str, name: &str) -> Option<String> {
         if !self.module.packages.contains(pkg) {
             return None;
         }
         let key = format!("{pkg}::{name}");
         (self.module.parameters.contains_key(key.as_str())
-            && self.pkg_qual_collection_key(pkg, name).is_none())
+            && !(self.has_array_entry(&key)
+                || self.has_array_2d_or_nd(&key)
+                || self.has_dynamic_array(&key)
+                || self.has_assoc_entry(&key)))
         .then_some(key)
     }
 
@@ -640,6 +709,36 @@ impl Simulator {
             && let Some(k) = self.own_clashing_coll(&hier.path[0].name.name)
         {
             return std::borrow::Cow::Owned(k);
+        }
+        // §8.6, §23.9: in a module-scoped class method (where per-node
+        // caching is bypassed), a method local/formal or `this` property
+        // shadows any enclosing module-instance or hierarchical signal of the
+        // same name. Check them before `resolve_hier_name_slow` /
+        // `resolve_hier_name_uncached` scans the design hierarchy (#3039).
+        if hier.root.is_none()
+            && hier.path.len() == 1
+            && self.module_class_method_active()
+        {
+            let leaf = hier.path[0].name.name.as_str();
+            if self
+                .local_stack
+                .last()
+                .is_some_and(|frame| frame.contains_key(leaf))
+            {
+                return std::borrow::Cow::Borrowed(leaf);
+            }
+            if hier.path[0].selects.is_empty()
+                && !self.clashing_class_colls.contains(leaf)
+                && let Some(Some(this_h)) = self.this_stack.last().copied()
+                && this_h != 0
+                && self
+                    .heap
+                    .get(this_h)
+                    .and_then(|o| o.as_ref())
+                    .is_some_and(|inst| inst.read_prop(leaf).is_some())
+            {
+                return std::borrow::Cow::Borrowed(leaf);
+            }
         }
         if !self.pkg_ambiguous_names.is_empty() && hier.path.len() == 1 {
             let leaf = hier.path[0].name.name.as_str();
@@ -870,6 +969,18 @@ impl Simulator {
             && hier.root.is_none()
             && hier.path[0].name.name != "$root"
             && !hier.path[0].name.name.contains("::")
+            // #2852: the `::` test above only sees the single-segment spelling
+            // `p::W`; the parser's two-segment form (`path = [p, W]`) slipped
+            // through, so inside a class method a qualified package read with a
+            // class-static homonym (`p::W[1]` beside `static … W`) took the
+            // class-scope lift and returned the CLASS member. A qualified name
+            // with registered package geometry belongs to the package arm below.
+            && !(hier.path.len() >= 2
+                && hier.path[0].selects.is_empty()
+                && self.module.packages.contains(&hier.path[0].name.name)
+                && self
+                    .pkg_qual_collection_key(&hier.path[0].name.name, &hier.path[1].name.name)
+                    .is_some())
             && self.module_class_method_active()
         {
             return self.resolve_hier_name_uncached(hier);
@@ -904,6 +1015,9 @@ impl Simulator {
                 || self.has_dynamic_array(raw.as_str())
                 || self.has_assoc_entry(raw.as_str())
                 || self.module.struct_members.contains_key(raw.as_str())
+                // §7.2.1: a member of a packed structure is a part of its
+                // variable, not a signal.
+                || hier.path.len() > 1 && self.packed_leaf_of_hier(&raw).is_some()
             {
                 let _ = hier.cached_resolved_name.set(raw.clone());
                 return raw;
@@ -1641,17 +1755,16 @@ impl Simulator {
                 }
             }
         }
-        if hier.path.len() == 1 && !leaf.contains('.') {
+        // A name the running subroutine declares (§13.3, a task's loop variable
+        // `i`) is that local, not a design net: no search among the signals,
+        // parameters and generate iterations (§27.4) that share it.
+        let local = hier.path.len() == 1
+            && (self.local_stack.last()).is_some_and(|l| l.contains_key(leaf.as_str()));
+        if hier.path.len() == 1 && !local && !leaf.contains('.') {
             // An elided input port with this leaf could have been the match
-            // this heuristic picked before the port was left out. A name the
-            // running subroutine declares (§13.3, a task's loop variable `i`)
-            // is that local, not a design net, so it never was.
+            // this heuristic picked before the port was left out.
             if !self.module.elided_port_leaves.is_empty()
                 && self.module.elided_port_leaves.contains(leaf.as_str())
-                && !self
-                    .local_stack
-                    .last()
-                    .is_some_and(|l| l.contains_key(leaf.as_str()))
             {
                 names::report_elided_lookup(&leaf);
             }
@@ -1661,6 +1774,8 @@ impl Simulator {
                 .get(leaf.as_str())
                 .map(|ids| ids.iter().filter_map(|&id| self.name_opt(id)).collect())
                 .unwrap_or_default();
+            self.leaf_name_candidates
+                .set(self.leaf_name_candidates.get().saturating_add(candidates.len() as u64));
             if !candidates.is_empty() {
                 let hint_owned = self.name_resolve_hint.borrow().clone().unwrap_or_default();
                 let mut best: Option<&str> = None;

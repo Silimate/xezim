@@ -136,18 +136,18 @@ module top;
   typedef struct packed { logic v; logic [7:0] a; } r_t;
   typedef r_t [2:0] map_t;
   int three = 3;
-  function automatic int f(map_t m, int n);
+  function automatic int g(map_t m, int n);
     m[1].a = n;
     return m;
   endfunction
-  localparam int A = f('{'{1, 3}, '{0, 4}, '{1, 5}}, 3);
-  localparam int B = f('{default: '0}, 3);
+  localparam int A = g('{'{1, 3}, '{0, 4}, '{1, 5}}, 3);
+  localparam int B = g('{default: '0}, 3);
   localparam int K = C#(6)::f(3);
   initial begin
     $display("constant %h %h %h", A, B, K);
     $display(
-      "run time %h %h %h", f('{'{1, 3}, '{0, 4}, '{1, 5}}, three),
-      f('{default: '0}, three), C#(6)::f(three));
+      "run time %h %h %h", g('{'{1, 3}, '{0, 4}, '{1, 5}}, three),
+      g('{default: '0}, three), C#(6)::f(three));
   end
 endmodule
 "#;

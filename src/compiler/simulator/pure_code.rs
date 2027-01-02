@@ -37,9 +37,9 @@
 //! automatic variable, a class member, a dynamic array, queue or
 //! associative array, a string, a real, a call that does not inline, a
 //! system function other than the pure ones below, an array of the packed
-//! memory arena, a signed literal that `===` or `!==` compares with a wider
-//! operand not known to be signed (the interpreter extends it by its sign,
-//! the compiler with zeros), a fill literal that a cast, `$signed`,
+//! memory arena, a signed literal with a sign in front that `===` or `!==`
+//! compares with a wider operand not known to be signed (the interpreter
+//! extends it by its sign, the compiler with zeros), a fill literal that a cast, `$signed`,
 //! `$unsigned` or a replication gives its own width (the compiler can still
 //! fill the operand beside it), a select with a constant index out of the
 //! range, with an index wider than 32 bits, of a variable whose declared
@@ -1512,16 +1512,16 @@ impl Simulator {
     }
 
     /// Whether the interpreter and a compiled program read `left === right`
-    /// or `left !== right` differently. The interpreter keeps a signed
-    /// literal operand signed (`expr_is_signed_literal`) and extends it by
-    /// its sign, where §11.8.2 makes the comparison unsigned when the other
-    /// operand is, and the compiler extends the literal with zeros. They
-    /// differ when the number (under any parentheses and a sign in front) is
-    /// signed, its top bit is not 0, and the other operand is wider and not
-    /// known to be signed. An operand of unknown width counts as wider.
+    /// or `left !== right` differently. The interpreter keeps a literal with
+    /// a sign in front (`expr_is_negative_literal`) signed and extends its
+    /// number by the number's sign, where §11.8.2 makes the comparison
+    /// unsigned when the other operand is, and the compiler extends it with
+    /// zeros. They differ when the number (under any parentheses) is signed,
+    /// its top bit is not 0, and the other operand is wider and not known to
+    /// be signed. An operand of unknown width counts as wider.
     fn sva_leaf_literal_reads_apart(&mut self, left: &Expression, right: &Expression) -> bool {
         for (lit, other) in [(left, right), (right, left)] {
-            if !Self::expr_is_signed_literal(lit) {
+            if !Self::expr_is_negative_literal(lit) {
                 continue;
             }
             let mut n = lit;

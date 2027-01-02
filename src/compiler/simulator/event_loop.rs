@@ -32,12 +32,14 @@ impl Simulator {
             // The caller's context is moved aside, not cloned: the waiter's
             // context replaces it wholesale and the original comes back
             // untouched afterwards.
+            self.quiet_member_switch = true;
             let saved = self.take_process_context();
             self.restore_process_context(ctx);
             let val = self.wait_condition_true(cond);
             let ctx = self.take_process_context();
             self.process_contexts.insert(waiter_pid, ctx);
             self.restore_process_context(saved);
+            self.quiet_member_switch = false;
             val
         } else if self.process_context_is_default() {
             self.wait_condition_true(cond)
@@ -693,7 +695,11 @@ impl Simulator {
                 if self.cascade_limit_explicit {
                     break;
                 }
-                if (cascade_iter - cascade_limit).is_multiple_of(SAMPLE)
+                // The first sample can only be compared with a later one, so it
+                // waits a window too: a cascade that ends soon (a few deltas
+                // of a long relay) never pays for a hash of the whole state.
+                if cascade_iter - cascade_limit >= SAMPLE
+                    && (cascade_iter - cascade_limit).is_multiple_of(SAMPLE)
                     && self
                         .progress_state_hash(None)
                         .is_some_and(|state| !seen_states.insert(state))
@@ -2413,6 +2419,7 @@ impl Simulator {
             && self.pending_reactive.is_empty()
             && self.nba_region_waiters.is_empty()
             && (self.monitor_paused || self.monitor.is_none())
+            && self.fmonitors.is_empty()
             && self.pending_strobes.is_empty()
             && (!self.vcd_enabled || self.vcd_writer.is_none() || self.vcd_limit_hit)
             && self.xtrace_writer.is_none()
@@ -3090,22 +3097,7 @@ impl Simulator {
         // sample state so subsequent `cb.<sig>` reads see the pre-edge
         // value (`#1step` input skew).
         let _t_cb = profile_timing.then(std::time::Instant::now);
-        self.tick_clocking_blocks();
-        // §14.13: deliver `@(cb.sig)` events for samples just published. The
-        // publish happens after this slot's edge pass, so run one more. An
-        // edge-skew drive made there (§14.3) needs the same pass, after its
-        // combinational fan-out settles.
-        let edge_drove = std::mem::take(&mut self.clocking_edge_drive_dirty);
-        if edge_drove && self.dirty_any {
-            self.settle_combinatorial();
-        }
-        if self.clocking_mirror_dirty || edge_drove {
-            self.clocking_mirror_dirty = false;
-            self.edge_dispatch_phase = "clocking-mirror";
-            self.check_edges();
-            self.edge_dispatch_phase = "active";
-            let _ = self.drain_edge_cascade(cascade_limit);
-        }
+        self.tick_clocking_region(cascade_limit);
         // §16.5, §14.13: the assertions clocked by a clocking input tick now
         // that the blocks have sampled, still in the Observed region.
         self.sva_observed_samples();
@@ -3202,6 +3194,9 @@ impl Simulator {
                     accum.t_edges += t.elapsed().as_nanos() as u64;
                 }
                 let _t_lc = profile_timing.then(std::time::Instant::now);
+                // §4.4.2, §14.13: the clock of a block can change in these
+                // passes too (`always @(c1) v <= !v;`, `clocking c2 @(v)`).
+                self.tick_clocking_region(cascade_limit);
                 self.mature_deferred_observed_if_ready();
                 if self.finished {
                     return;
@@ -3257,6 +3252,30 @@ impl Simulator {
         }
 
         self.loop_iters += 1;
+    }
+
+    /// Advance the clocking blocks whose clocking event occurred, and give
+    /// what they published or drove its own edge pass. That pass can be the
+    /// clocking event of another block, which then samples in this slot too.
+    fn tick_clocking_region(&mut self, cascade_limit: u32) {
+        for _ in 0..=cascade_limit {
+            self.tick_clocking_blocks();
+            // §14.13: deliver `@(cb.sig)` events for samples just published.
+            // The publish happens after this slot's edge pass, so run one
+            // more. An edge-skew drive made there (§14.3) needs the same
+            // pass, after its combinational fan-out settles.
+            let edge_drove = std::mem::take(&mut self.clocking_edge_drive_dirty);
+            if edge_drove && self.dirty_any {
+                self.settle_combinatorial();
+            }
+            if !std::mem::take(&mut self.clocking_mirror_dirty) && !edge_drove {
+                break;
+            }
+            self.edge_dispatch_phase = "clocking-mirror";
+            self.check_edges();
+            self.edge_dispatch_phase = "active";
+            let _ = self.drain_edge_cascade(cascade_limit);
+        }
     }
 
     /// `start`: a `cbStartOfSimulation` routine wrote a value, so the time-0
@@ -3898,6 +3917,9 @@ impl Simulator {
                 // has reached the cap, whatever time its last event ran at,
                 // as `run <t>` does. A run with nothing left keeps its time.
                 if !self.finished && scheduled_time.is_some() && self.time < self.max_time {
+                    // §21.7.3: timestamp port changes in the slot that
+                    // produced them before advancing over an idle interval.
+                    self.dump_slot_end();
                     self.set_sim_time(self.max_time);
                 }
                 break;
@@ -4207,6 +4229,7 @@ impl Simulator {
         chatter!("[PROF] condition_waiter_checks={}", self.cond_waiter_checks);
         chatter!("[PROF] vm_direct_calls={}", self.vm_direct_calls);
         chatter!("[PROF] queue_elem_moves={}", self.queue_elem_moves);
+        chatter!("[PROF] coll_elem_copies={}", self.coll_elem_copies);
         chatter!(
             "[PROF] row_clear_keys={}",
             super::statements::ROW_CLEAR_KEYS.load(std::sync::atomic::Ordering::Relaxed)

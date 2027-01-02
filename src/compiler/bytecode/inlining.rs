@@ -978,6 +978,9 @@ impl<'a> BytecodeCompiler<'a> {
         if matches!(self.inline_pkg_stack.last(), Some(Some(_))) {
             return self.inlined_body_callee(bare);
         }
+        if self.inline_pkg_stack.is_empty() && let Some((pkg, _)) = &self.method_pkg {
+            return self.pkg_body_callee(pkg, bare);
+        }
         let free_fn_pkg = self
             .method_class
             .as_deref()
@@ -997,7 +1000,12 @@ impl<'a> BytecodeCompiler<'a> {
             return None;
         }
         let qualified = format!("{pkg}{suffix}");
-        f.contains_key(&qualified).then_some(qualified)
+        if f.contains_key(&qualified) {
+            return Some(qualified);
+        }
+        // §26.3: a name the package does not declare binds to the one it
+        // imports, as in the body of an inlined package subroutine.
+        self.pkg_body_callee(pkg, bare)
     }
 
     /// §26.3: the table key of a function or task that the inlined body of a
@@ -1009,6 +1017,7 @@ impl<'a> BytecodeCompiler<'a> {
     fn inlined_body_callee(&self, bare: String) -> Option<String> {
         match self.inline_pkg_stack.last() {
             Some(Some(pkg)) => self.pkg_body_callee(pkg, bare),
+            None if self.method_pkg.is_some() => self.scoped_callee_name(bare),
             _ => Some(bare),
         }
     }
@@ -1019,8 +1028,12 @@ impl<'a> BytecodeCompiler<'a> {
             self.functions.is_some_and(|f| f.contains_key(key))
                 || self.tasks.is_some_and(|t| t.contains_key(key))
         };
+        let own = format!("{pkg}::{bare}");
+        if declared(&own) {
+            return Some(own);
+        }
         if let Some(key) = self
-            .pkg_imports
+            .pkg_imports.or(self.method_pkg_imports)
             .and_then(|all| super::package_subroutine_key(all, declared, pkg, &bare))
         {
             return Some(key);
@@ -1229,6 +1242,178 @@ impl<'a> BytecodeCompiler<'a> {
         r
     }
 
+    /// `e` is a call to a pure function returning an unpacked struct.
+    fn is_pure_struct_call(&self, e: &Expression) -> bool {
+        let ExprKind::Call(c) = &e.kind else {
+            return false;
+        };
+        let Some(cn) = self.resolve_sra_callee(&c.func) else {
+            return false;
+        };
+        let Some(cfd) = self.functions.and_then(|f| f.get(&cn)) else {
+            return false;
+        };
+        self.sra_struct_members_of(&cfd.return_type, Some(cn.as_str()))
+            .is_some()
+            && self.fn_is_pure_in(cfd, &cn)
+    }
+
+    /// Inline `f(args)` when `f` returns a scalar and takes or declares
+    /// unpacked structs of scalar members: the scalarized stand-in reads
+    /// `e__V` where the body read `e.V` (§7.2, §13.5). An actual that is a
+    /// call to a pure function returning the struct is passed as one member
+    /// select per member, each of which inlines through
+    /// `compile_struct_member_call`.
+    pub(super) fn compile_struct_scalar_call(
+        &mut self,
+        func: &Expression,
+        args: &[Expression],
+    ) -> Option<RegId> {
+        let name = self.resolve_sra_callee(func)?;
+        let fd_ref = self.functions?.get(&name)?;
+        let mut owned_fd;
+        let fd = if let Some(items) = self.materialize_deferred_fn(&name, fd_ref) {
+            owned_fd = fd_ref.clone();
+            owned_fd.items = items;
+            &owned_fd
+        } else {
+            fd_ref
+        };
+        let scope = Some(name.as_str());
+        let (sfd, sargs) = super::struct_sra::scalarize_scalar_call(
+            fd,
+            args,
+            &|dt| self.sra_struct_members_of(dt, scope),
+            &|ms| self.sra_replication_allowed(ms, scope),
+            &|e| self.is_pure_struct_call(e),
+        )?;
+        let start = self.insns.len();
+        let next = self.next_reg;
+        let saved_reason = self.bail_reason;
+        self.struct_call_fd = Some(sfd);
+        let r = self.compile_pure_call(func, &sargs);
+        self.struct_call_fd = None;
+        if r.is_none() {
+            self.truncate_insns(start);
+            self.next_reg = next;
+            self.bail_reason = saved_reason;
+        }
+        r
+    }
+
+    /// §7.6, §13.5: an input array formal receives a copy of its actual.
+    /// Where the actual of an unsized (`[]`) input formal names a whole
+    /// fixed-size unpacked array of at most 32 elements -- a module array, or
+    /// an array formal of an enclosing inlined call -- spell that copy as the
+    /// ordered pattern of its elements, left to right as declared (§7.6),
+    /// which is the actual the unsized-formal binding takes. The callee then
+    /// binds the elements as registers instead of the call leaving the
+    /// compiled path. None when no actual changes.
+    pub(super) fn expand_array_actuals(
+        &self,
+        ports: &[crate::ast::decl::FunctionPort],
+        args: &[Expression],
+    ) -> Option<Vec<Expression>> {
+        use crate::ast::expr::AssignmentPatternItem;
+        use crate::ast::types::UnpackedDimension;
+        if ports.len() != args.len() {
+            return None;
+        }
+        let mut out: Option<Vec<Expression>> = None;
+        for (i, (p, a)) in ports.iter().zip(args).enumerate() {
+            if !matches!(p.dimensions.as_slice(), [UnpackedDimension::Unsized(_)])
+                || !matches!(p.direction, PortDirection::Input)
+            {
+                continue;
+            }
+            let ExprKind::Ident(h) = &a.kind else {
+                continue;
+            };
+            if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+                continue;
+            }
+            let name = h.path[0].name.name.as_str();
+            let indices: Vec<i64> = if let Some(ab) = self.local_var_array.get(name) {
+                // A register-bound array (an inlined array formal or a fixed
+                // local): its registers hold elements lo, lo+1, ...
+                let ix = (0..ab.regs.len() as i64).map(|k| ab.lo + k);
+                if ab.descending {
+                    ix.rev().collect()
+                } else {
+                    ix.collect()
+                }
+            } else {
+                let scoped = self.scope_hint.as_deref().map(|sc| format!("{sc}.{name}"));
+                let key = if self.arrays.contains_key(name) {
+                    name.to_string()
+                } else if let Some(k) = scoped.filter(|k| self.arrays.contains_key(k.as_str())) {
+                    k
+                } else {
+                    continue;
+                };
+                if self.is_dynamic_collection(&key) {
+                    continue;
+                }
+                let &(lo, hi, _) = self.arrays.get(key.as_str())?;
+                if hi < lo {
+                    continue;
+                }
+                let descending = self
+                    .descending_arrays
+                    .is_some_and(|d| d.contains(key.as_str()));
+                if descending {
+                    (lo..=hi).rev().collect()
+                } else {
+                    (lo..=hi).collect()
+                }
+            };
+            if indices.is_empty() || indices.len() > 32 {
+                continue;
+            }
+            let items: Vec<AssignmentPatternItem> = indices
+                .into_iter()
+                .map(|ix| {
+                    AssignmentPatternItem::Ordered(Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(a.clone()),
+                            index: Box::new(Self::array_actual_index(ix, a.span)),
+                        },
+                        a.span,
+                    ))
+                })
+                .collect();
+            out.get_or_insert_with(|| args.to_vec())[i] =
+                Expression::new(ExprKind::AssignmentPattern(items), a.span);
+        }
+        out
+    }
+
+    /// An integer literal index for `expand_array_actuals`.
+    fn array_actual_index(v: i64, span: crate::ast::Span) -> Expression {
+        use crate::ast::expr::{NumberBase, NumberLiteral, UnaryOp};
+        let lit = Expression::new(
+            ExprKind::Number(Box::new(NumberLiteral::Integer {
+                size: None,
+                signed: true,
+                base: NumberBase::Decimal,
+                value: v.unsigned_abs().to_string(),
+                cached_val: crate::ast::cache::LiteralCache::new(None),
+            })),
+            span,
+        );
+        if v < 0 {
+            Expression::new(
+                ExprKind::Unary {
+                    op: UnaryOp::Minus,
+                    operand: Box::new(lit),
+                },
+                span,
+            )
+        } else {
+            lit
+        }
+    }
+
     /// Inline `f(args)` ONCE when `f` returns an unpacked struct (possibly with
     /// nested unpacked structs, `if`/`case`/`while`/`repeat`/helper locals/
     /// `return '{...}`), returning `(dotted_member_path, reg_id, is_real, width)`
@@ -1275,12 +1460,25 @@ impl<'a> BytecodeCompiler<'a> {
         } else {
             args
         };
+        // §7.6, §13.5: a whole fixed-size array actual of an unsized input
+        // formal is copied element by element (`expand_array_actuals`).
+        let expanded_args;
+        let norm_args: &[Expression] = match self.expand_array_actuals(&fd.ports, norm_args) {
+            Some(v) => {
+                expanded_args = v;
+                &expanded_args
+            }
+            None => norm_args,
+        };
         let scope = Some(name.as_str());
+        // A pure struct-returning call inside the body (`return g(...)`,
+        // `d = g(...)`) splits into member selects (§13.4.2).
         let multi = super::struct_sra::scalarize_multi_call(
             &fd,
             norm_args,
             &|dt| self.sra_struct_members_of(dt, scope),
             &|ms| self.sra_replication_allowed(ms, scope),
+            &|e| self.is_pure_struct_call(e),
         )?;
         let sfd = multi.fd;
         let sargs = multi.args;
@@ -1418,6 +1616,7 @@ impl<'a> BytecodeCompiler<'a> {
                         elem_w,
                         is_real,
                         elem_signed: if is_real { None } else { elem_sign },
+                        descending: false,
                     },
                 ));
                 continue;
@@ -1833,6 +2032,16 @@ impl<'a> BytecodeCompiler<'a> {
         } else {
             args
         };
+        // §7.6, §13.5: a whole fixed-size array actual of an unsized input
+        // formal is copied element by element (`expand_array_actuals`).
+        let expanded_args;
+        let args: &[Expression] = match self.expand_array_actuals(&fd.ports, args) {
+            Some(v) => {
+                expanded_args = v;
+                &expanded_args
+            }
+            None => args,
+        };
         // Whether the callee may be inlined: decided at most once, for the
         // delegation shape below or the inline path after it.
         let mut fn_pure_memo: Option<bool> = None;
@@ -2228,6 +2437,14 @@ impl<'a> BytecodeCompiler<'a> {
         } else {
             items
         };
+        // A scalar return register cannot hold a whole unpacked array.
+        if let crate::ast::types::DataType::TypeReference { name: tn, .. } = &fd.return_type
+            && let Some(table) = self.typedef_unpacked_dims
+            && self.typedef_entry(table, tn, Some(&name)).is_some_and(|(_, dims)| !dims.is_empty())
+        {
+            self.bail("unpacked_array_return");
+            return None;
+        }
         let ret_is_string = self.decl_is_string(&fd.return_type, Some(&name));
         let ret_w = if ret_is_string {
             0
@@ -2284,6 +2501,7 @@ impl<'a> BytecodeCompiler<'a> {
                         elem_w: bank.width,
                         is_real: false,
                         elem_signed: Some(signed),
+                        descending,
                     },
                 ));
                 continue;
@@ -2354,6 +2572,7 @@ impl<'a> BytecodeCompiler<'a> {
                         elem_w,
                         is_real,
                         elem_signed: if is_real { None } else { elem_sign },
+                        descending: false,
                     },
                 ));
                 continue;
@@ -2878,10 +3097,24 @@ impl<'a> BytecodeCompiler<'a> {
         lifetime: &Option<crate::ast::types::Lifetime>,
         decl: &crate::ast::stmt::VarDeclarator,
     ) -> bool {
+        // §6.21: a declaration hiding a frame array of an enclosing scope
+        // keeps the body on the interpreter.
+        if self.frame_array_vars.contains_key(decl.name.name.as_str()) {
+            self.bail("frame_array_shadowed");
+            return false;
+        }
+        if let Some(done) = self.compile_frame_array_decl(data_type, lifetime, decl) {
+            return done;
+        }
         if self.method_mode
-            && let crate::ast::types::DataType::Interface { name, .. } = data_type
             && decl.dimensions.is_empty()
             && decl.init.is_none()
+            && let crate::ast::types::DataType::Interface { name, .. } = match self.typedef_types {
+                Some(types) => {
+                    crate::compiler::elaborate::resolve_typedef_chain(data_type, types)
+                }
+                None => data_type,
+            }
         {
             let slot = self.alloc_reg();
             self.vif_registers
@@ -2897,6 +3130,25 @@ impl<'a> BytecodeCompiler<'a> {
             return false;
         }
 
+        // §6.18: an inlined fixed array retains its typedef dimensions.
+        // Use the same register bank as an explicitly dimensioned local.
+        if decl.dimensions.is_empty()
+            && let crate::ast::types::DataType::TypeReference { name, .. } = data_type
+            && let Some(table) = self.typedef_unpacked_dims
+            && let Some((_, dims)) = self.typedef_entry(table, name, None)
+            && !dims.is_empty()
+        {
+            use crate::ast::types::UnpackedDimension as UD;
+            if dims.iter().all(|d| matches!(d, UD::Range { .. } | UD::Expression { .. })) {
+                let mut array = decl.clone();
+                array.dimensions = dims.clone();
+                return self.compile_stmt_decl_item(stmt_span, data_type, lifetime, &array);
+            }
+            if !self.method_mode {
+                self.bail("VarDecl_typedef_collection");
+                return false;
+            }
+        }
         // §6.18: a local declared through a typedef that carries
         // unpacked dims is a collection too. A queue / unsized
         // array without an initializer takes the local-collection
@@ -2951,6 +3203,16 @@ impl<'a> BytecodeCompiler<'a> {
                 && decl.dimensions.len() == 1
                 && matches!(decl.dimensions[0], UD::Queue { .. } | UD::Unsized(_))
             {
+                // §7.5, §7.10: a typedef may add an entire row. The
+                // scalar collection instructions cannot represent that row.
+                if let crate::ast::types::DataType::TypeReference { name, .. } = data_type
+                    && (self.typedef_coll_dims.contains_key(&type_name_key(name))
+                        || self.typedef_unpacked_dims.is_some_and(|table|
+                            table.get(&type_name_key(name)).is_some_and(|dims| !dims.is_empty())))
+                {
+                    self.bail("unpacked_collection_element");
+                    return false;
+                }
                 let synth = Statement::new(
                     StatementKind::VarDecl {
                         data_type: data_type.clone(),
@@ -3333,7 +3595,18 @@ impl<'a> BytecodeCompiler<'a> {
             return true;
         }
         let is_real = self.decl_is_real(data_type, None);
-        if !d.dimensions.is_empty() {
+        // §6.18: implicit dimensions belong to the element type, after
+        // any dimensions declared on the local itself.
+        let mut shape = d.dimensions.clone();
+        if let crate::ast::types::DataType::TypeReference { name, .. } = data_type
+            && let Some(table) = self.typedef_unpacked_dims
+            && let Some((_, dims)) = self.typedef_entry(
+                table, name, self.inlining_stack.last().map(String::as_str),
+            )
+        {
+            shape.extend_from_slice(dims);
+        }
+        if !shape.is_empty() {
             // A SMALL fixed-shape local array (`real row
             // [0:3]`) — the working-buffer shape every
             // interpolation helper uses — becomes one
@@ -3343,7 +3616,7 @@ impl<'a> BytecodeCompiler<'a> {
             // (queues, big or non-constant shapes) keeps the
             // AST path.
             if d.init.is_some()
-                || !self.bind_local_array(&d.name.name, &d.dimensions, data_type, is_real)
+                || !self.bind_local_array(&d.name.name, &shape, data_type, is_real)
             {
                 self.bail("Expr_Call_local_array");
                 return false;
@@ -3559,8 +3832,8 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// §11.3, §11.4.7, §11.4.11: every call in `e` is evaluated exactly once
     /// and in left-to-right order when `e` runs: none sits in an arm of a
-    /// conditional (a condition with x/z evaluates both arms) or in a system
-    /// call's arguments. The right operand of `&&`, `||` and `->` qualifies:
+    /// conditional (a condition with x/z evaluates both arms) or in the
+    /// arguments of a system call other than a cast. The right operand of `&&`, `||` and `->` qualifies:
     /// it is lowered once, under the left operand's branch.
     pub(super) fn calls_evaluated_once(e: &Expression) -> bool {
         match &e.kind {
@@ -3581,6 +3854,15 @@ impl<'a> BytecodeCompiler<'a> {
             }
             ExprKind::Index { expr, index } => {
                 Self::calls_evaluated_once(expr) && Self::calls_evaluated_once(index)
+            }
+            // §6.24.1: a cast evaluates its operand once.
+            ExprKind::SystemCall(c)
+                if matches!(
+                    c.name.as_str(),
+                    "$__xz_size_cast" | "$__xz_type_cast" | "$__xz_named_cast" | "$signed" | "$unsigned"
+                ) =>
+            {
+                c.args.iter().all(Self::calls_evaluated_once)
             }
             _ => !Self::expr_has_effect(e),
         }

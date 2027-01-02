@@ -3,6 +3,21 @@
 use super::*;
 
 impl<'a> BytecodeCompiler<'a> {
+    /// §7.4.1, §13.5: formal and result registers have their own packed
+    /// shape, just like a declared local. Never borrow a module's stride.
+    fn record_method_dimensions(&mut self, name: &str, r: RegId, width: u32,
+        dt: &crate::ast::types::DataType) {
+        self.note_local_decl_type(r, dt);
+        if let Some(ew) = self.decl_elem_width(dt).filter(|&n| n > 1) {
+            if width < ew || width % ew != 0 || self.decl_outer_dim_unnormalized(dt) {
+                self.bail("packed_outer_dim_method");
+                return;
+            }
+            self.local_var_elem.insert(name.to_owned(), ew);
+            self.record_local_packed_type(r, dt);
+        }
+    }
+
     /// class-perf method-body mode: compile a whole class-method BODY to a
     /// standalone `CompiledBlock`. All-or-nothing — if every statement lowers
     /// to VM bytecode (member access via `this`/class-handle formals, method-
@@ -131,9 +146,8 @@ impl<'a> BytecodeCompiler<'a> {
         new_type_map: &HashMap<String, String>,
         scope_static_receivers: &HashSet<String>,
         handle_local_types: &HashMap<String, String>,
-        string_method_names: &HashSet<String>,
         functions: &'a HashMap<String, FunctionDeclaration>,
-        pkg_enum_consts: &HashMap<String, Value>,
+        pkg_enum_consts: &'a HashMap<String, Value>,
         method_class: &str,
         handle_member_types: &'a HashMap<String, HashMap<String, String>>,
         class_shadow_names: &HashSet<String>,
@@ -298,7 +312,7 @@ impl<'a> BytecodeCompiler<'a> {
                         .map(|i| Self::port_effective_type(ports, i).clone())
                 });
                 if let Some(dt) = &dt {
-                    self.note_local_decl_type(r, dt);
+                    self.record_method_dimensions(name, r, w, dt);
                     if self.vif_registers.contains_key(name) {
                         self.local_kinds.insert(r, LocalKind::Handle);
                     }
@@ -381,9 +395,35 @@ impl<'a> BytecodeCompiler<'a> {
                     self.local_var_is_string.insert(name.clone());
                     self.string_formal_names.insert(name);
                 }
+                // §8.4: a class handle, typed like a class formal. The leaf
+                // rewrite spells it only as an equality operand.
+                LocalKind::Handle => {
+                    self.method_handle_names.insert(name);
+                }
                 _ => {}
             }
             self.method_frame_leaves.push((key, kind));
+        }
+        // §13.4.1: an unpacked-struct result's leaves follow the frame leaves
+        // (the runtime seeds them from the activation's result leaves and
+        // writes them back for the epilogue to pack).
+        let result_leaf_base = leaf_base + self.method_frame_leaves.len();
+        for (j, (key, kind)) in self.method_result_leaves.clone().into_iter().enumerate() {
+            let r = self.alloc_reg();
+            let name = crate::compiler::struct_formal_leaves::leaf_local_name(&key);
+            if r as usize != result_leaf_base + j || self.local_var_regs.contains_key(&name) {
+                self.bail("result_leaf_layout");
+                leaf_layout_ok = false;
+            }
+            let w = match kind {
+                LocalKind::Int { width, .. } => width,
+                _ => 0,
+            };
+            self.local_var_regs.insert(name.clone(), (r, w));
+            self.local_kinds.insert(r, kind);
+            if matches!(kind, LocalKind::Real) {
+                self.local_var_is_real.insert(name);
+            }
         }
         // Step 6: class-typed LOCAL declarations the simulator pre-identified
         // (the compiler cannot see the class table). Stash the names so the
@@ -424,11 +464,10 @@ impl<'a> BytecodeCompiler<'a> {
         // formal / class-typed local, consulted by
         // `method_handle_chain_class` so `sched.m_parent.get_pt()` admits.
         self.method_handle_local_types = handle_local_types.clone();
-        self.method_string_ret_names = string_method_names.clone();
         // class-perf P2: the free-function table, for CallFreeFunction
         // lowering and string-return typing of free callees.
         self.set_functions(functions);
-        self.pkg_enum_consts = pkg_enum_consts.clone();
+        self.pkg_enum_consts = Some(pkg_enum_consts);
         self.static_member_names = static_member_names.clone();
         self.class_const_names = class_const_names.clone();
         self.new_type_map = new_type_map.clone();
@@ -456,10 +495,11 @@ impl<'a> BytecodeCompiler<'a> {
                 // pre=0, post=0). Leave the name unbound: an Ident("new")
                 // read then bails ident_lookup and the whole body falls to
                 // the AST interpreter, which allocates.
-                if rname != "new" {
+                // §13.4.1: an unpacked-struct result lives in its leaves.
+                if rname != "new" && self.method_result_leaves.is_empty() {
                     self.local_var_regs.insert(rname.to_string(), (r, rw));
                     if let Some(dt) = self.method_return_type {
-                        self.note_local_decl_type(r, dt);
+                        self.record_method_dimensions(rname, r, rw, dt);
                     }
                     if !is_class && !is_string && !ret_is_collection && rw > 0 {
                         if let Some(dt) = self.method_return_type {
@@ -547,6 +587,8 @@ impl<'a> BytecodeCompiler<'a> {
             None => (None, None),
         };
 
+        // §13.5: array formals the plan keeps in frame arrays.
+        let leaf_layout_ok = leaf_layout_ok && self.bind_frame_array_formals();
         // Compile every body statement. One the compiler cannot lower runs
         // as a statement fallback where it can carry what it touches;
         // anything else fails the whole body.
@@ -587,8 +629,7 @@ impl<'a> BytecodeCompiler<'a> {
             self.method_this_reg = None;
             self.method_handle_names.clear();
             self.method_handle_local_types.clear();
-            self.method_string_ret_names.clear();
-            self.pkg_enum_consts.clear();
+            self.pkg_enum_consts = None;
             self.functions = None;
             self.function_scope_index = None;
             self.deferred_functions = None;
@@ -655,6 +696,23 @@ impl<'a> BytecodeCompiler<'a> {
         // every fall-through/`return` path executes it.
         for name in writeback_formals {
             if let Some(&(fr, _)) = self.local_var_regs.get(name) {
+                self.emit(Insn::Move(fr, fr));
+            }
+        }
+        // §13.4.1: the same marker for an unpacked-struct result's leaves,
+        // which the runtime reads after the block.
+        // An output, inout or ref struct formal's leaves are read the same way.
+        let frame_leaf_keys: Vec<String> =
+            self.method_frame_leaves.iter().map(|(k, _)| k.clone()).collect();
+        for key in frame_leaf_keys {
+            let name = crate::compiler::struct_formal_leaves::leaf_local_name(&key);
+            if let Some(&(fr, _)) = self.local_var_regs.get(&name) {
+                self.emit(Insn::Move(fr, fr));
+            }
+        }
+        for (key, _) in self.method_result_leaves.clone() {
+            let name = crate::compiler::struct_formal_leaves::leaf_local_name(&key);
+            if let Some(&(fr, _)) = self.local_var_regs.get(&name) {
                 self.emit(Insn::Move(fr, fr));
             }
         }

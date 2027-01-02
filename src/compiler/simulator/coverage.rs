@@ -542,11 +542,20 @@ impl Simulator {
         if !def.items.iter().any(|it| {
             matches!(it, CovergroupItem::Coverpoint(cp)
             if cp.bins.iter().any(|b| b.set_expr.is_some()))
+                || matches!(it, CovergroupItem::Cross(cr) if cr.bins.iter().any(|b| Self::contains_cross_set(&b.select)))
         }) {
             return None;
         }
         let mut bound = Box::new(def.clone());
         for item in &mut bound.items {
+            if let CovergroupItem::Cross(cr) = item {
+                let mut bins = std::mem::take(&mut cr.bins);
+                for bin in &mut bins {
+                    self.bind_cross_set(def, cr, &mut bin.select);
+                }
+                cr.bins = bins;
+                continue;
+            }
             let CovergroupItem::Coverpoint(cp) = item else {
                 continue;
             };
@@ -579,7 +588,22 @@ impl Simulator {
                     .and_then(|name| def.ports.iter().position(|p| p.name.name == name))
                     .and_then(|i| args.get(i))
                     .unwrap_or(set);
-                let values = self.unpacked_item_values(actual).unwrap_or_default();
+                let values = if let Some((array, method, filter, iterator)) = self.locator_call(actual) {
+                    // §19.5.1.2: snapshot an array locator result when
+                    // constructing the group, including a bare q.unique.
+                    let picks = self.locator_indices_named(
+                        &array, &method, filter.as_ref(), iterator.as_deref(),
+                    );
+                    let tmp = self.materialize_locator_temp(&array, &method, &picks);
+                    let values = (0..picks.len())
+                        .filter_map(|i| self.get_signal_value_by_name(&format!("{tmp}[{i}]")))
+                        .collect();
+                    self.cleanup_dyn_storage(&tmp);
+                    self.cleanup_chained_locator_temps();
+                    values
+                } else {
+                    self.unpacked_item_values(actual).unwrap_or_default()
+                };
                 for value in values {
                     let mut value = value.resize_for_assign(width);
                     value.is_signed = signed;
@@ -699,7 +723,9 @@ impl Simulator {
             options: HashMap::default(),
         };
         self.cg_check_cross_with_names(cg_def, owner, &Self::cg_bin_scope(&instance));
+        let cg_name = instance.cg_name.clone();
         self.cg_heap.push(Some(instance));
+        self.apply_pending_covergroup(handle, &cg_name);
 
         // Register automatic sampling if event is present (§19.3/§19.4).
         if let Some(event) = &cg_def.event {
@@ -755,6 +781,21 @@ impl Simulator {
         };
         let mut resolved: Vec<SensitivityId> = Vec::new();
         for (expr, edge, iff) in terms {
+            if let ExprKind::SystemCall(sc) = &expr.kind
+                && sc.name == "$__xz_block_event"
+                && let [when, target] = sc.args.as_slice()
+                && let ExprKind::StringLiteral(kind) = &when.kind
+                && let ExprKind::Ident(h) = &target.kind
+            {
+                let name = h.path.iter().map(|seg| seg.name.name.as_str())
+                    .collect::<Vec<_>>().join(".");
+                let events = self.cg_task_events.entry(name).or_default();
+                let event = (handle, kind == "end");
+                if !events.contains(&event) {
+                    events.push(event);
+                }
+                continue;
+            }
             let expr = Self::cg_subst_refs(&expr, &refs);
             if edge.is_none()
                 && let Some(slot) = self.cg_event_slot(owner, &expr)
@@ -1122,8 +1163,12 @@ impl Simulator {
     ) -> Option<(f64, u64, u64)> {
         let inst = self.cg_heap.get(idx)?.as_ref()?;
         let cg_name = inst.cg_name.clone();
-        // With `merge_instances` an instance reports its type's coverage.
-        if method == "get_inst_coverage" && !self.cg_merge_instances(&cg_name) {
+        // With `merge_instances` an instance reports its type's coverage,
+        // unless `option.get_inst_coverage` enables per-instance tracking
+        // (§19.7).
+        if method == "get_inst_coverage"
+            && (!self.cg_merge_instances(&cg_name) || self.cg_get_inst_coverage(inst))
+        {
             return self
                 .cg_named_item_counts(&cg_name, item, &[inst])
                 .map(|(c, t, w)| (Self::cg_item_pct(c, t, w), c, t));
@@ -1139,8 +1184,10 @@ impl Simulator {
     }
 
     /// §19.8/§19.11 TYPE coverage of one coverpoint or cross: over the
-    /// instances' hits added up with `merge_instances`, else the average of
-    /// the instances, with their bin counts summed.
+    /// union of the instances' bins with `merge_instances` (§19.11.3),
+    /// else the instances' coverages weighted by the item's
+    /// `option.weight` in each instance (§19.11.3), with their bin
+    /// counts summed.
     pub(super) fn cg_type_item_counts(&self, cg_name: &str, item: &str) -> Option<(f64, u64, u64)> {
         let groups = self.cg_type_instances(cg_name);
         let insts: Vec<_> = groups.iter().map(|g| g.as_ref()).collect();
@@ -1148,15 +1195,28 @@ impl Simulator {
             let (c, t, w) = self.cg_named_item_counts(cg_name, item, &insts)?;
             return Some((Self::cg_item_pct(c, t, w), c, t));
         }
-        let (mut pct, mut c, mut t) = (0.0, 0, 0);
+        let (mut pct, mut c, mut t, mut wsum) = (0.0, 0, 0, 0.0);
         for i in &insts {
             let (ic, it, iw) =
                 self.cg_named_item_counts(cg_name, item, std::slice::from_ref(i))?;
-            pct += Self::cg_item_pct(ic, it, iw);
+            pct += iw * Self::cg_item_pct(ic, it, iw);
+            wsum += iw;
             c += ic;
             t += it;
         }
-        Some((pct / insts.len() as f64, c, t))
+        let pct = if wsum > 0.0 {
+            pct / wsum
+        } else {
+            // Every instance weights the item zero: keep the plain mean.
+            let mut mean = 0.0;
+            for i in &insts {
+                let (ic, it, iw) =
+                    self.cg_named_item_counts(cg_name, item, std::slice::from_ref(i))?;
+                mean += Self::cg_item_pct(ic, it, iw);
+            }
+            mean / insts.len() as f64
+        };
+        Some((pct, c, t))
     }
 
     /// Coverage (percent) and covered / total bin counts of instance
@@ -1166,11 +1226,29 @@ impl Simulator {
         let Some(inst) = self.cg_heap.get(handle).and_then(|x| x.as_ref()) else {
             return (0.0, 0, 0);
         };
-        if self.cg_merge_instances(&inst.cg_name) {
+        if self.cg_merge_instances(&inst.cg_name) && !self.cg_get_inst_coverage(inst) {
             return self.cg_type_counts(&inst.cg_name);
         }
         let (c, t) = self.cg_bin_totals(&inst.cg_name, &[inst]);
         (self.calculate_coverage(handle), c, t)
+    }
+
+    /// §19.7 `option.get_inst_coverage`: only applies when
+    /// `type_option.merge_instances` is set; when true,
+    /// `get_inst_coverage` tracks this instance instead of reporting the
+    /// type coverage. Set in the covergroup definition (its expression
+    /// sees the instance's constructor formals); a procedural write is
+    /// honoured too.
+    pub(super) fn cg_get_inst_coverage(&self, inst: &CovergroupInstance) -> bool {
+        if let Some(v) = inst.options.get("get_inst_coverage") {
+            return v.to_u64().unwrap_or(0) != 0;
+        }
+        let Some(def) = self.module.covergroups.get(&inst.cg_name) else {
+            return false;
+        };
+        let scope = Self::cg_bin_scope(inst);
+        self.cg_option_i64(def, &[], "get_inst_coverage", &scope)
+            .is_some_and(|v| v != 0)
     }
 
     /// Type coverage (percent) and bin counts: of the instances' hits added
@@ -1572,7 +1650,7 @@ impl Simulator {
     /// The declared type of the plain name `name` where covergroup
     /// `def` was declared: a constructor/sample formal, a property of
     /// the embedding class, then a design variable.
-    fn cg_name_decl_type(
+    pub(super) fn cg_name_decl_type(
         &self,
         def: &CovergroupDeclaration,
         name: &str,
@@ -1620,7 +1698,7 @@ impl Simulator {
     /// coverpoint commonly samples: a variable, a class property, a
     /// cast, or a function call. `None` when the shape is not typed
     /// here; such a point keeps the width-based automatic bins.
-    fn cg_expr_decl_type(
+    pub(super) fn cg_expr_decl_type(
         &self,
         def: &CovergroupDeclaration,
         e: &Expression,
@@ -2023,21 +2101,39 @@ impl Simulator {
             })
     }
 
-    /// §19.7 `option.at_least` (default 1) of an item.
+    /// §19.7 `option.at_least` (default 1) of an item. §19.11.1: in a
+    /// cumulative computation a bin is covered only when its cumulative
+    /// hit count reaches the maximum `at_least` of all the instances
+    /// being accumulated, each instance's option seeing its own
+    /// constructor formals.
     pub(super) fn cg_at_least(
         &self,
         def: &crate::ast::decl::CovergroupDeclaration,
         item_opts: &[(String, Expression)],
         insts: &[&CovergroupInstance],
     ) -> u64 {
-        let scope = insts
-            .first()
-            .map(|i| Self::cg_bin_scope(i))
-            .unwrap_or_default();
-        let ctor: &[(String, Value)] = &scope;
-        self.cg_inst_option_i64(def, item_opts, "at_least", insts, ctor)
+        if insts.is_empty() {
+            return self
+                .cg_inst_option_i64(def, item_opts, "at_least", insts, &[])
+                .unwrap_or(1)
+                .max(1) as u64;
+        }
+        insts
+            .iter()
+            .map(|i| {
+                let scope = Self::cg_bin_scope(i);
+                self.cg_inst_option_i64(
+                    def,
+                    item_opts,
+                    "at_least",
+                    std::slice::from_ref(i),
+                    &scope,
+                )
+                .unwrap_or(1)
+                .max(1) as u64
+            })
+            .max()
             .unwrap_or(1)
-            .max(1) as u64
     }
 
     /// §19.5.6 / §19.5.7: values of `ignore_bins` and `illegal_bins` are
@@ -2491,6 +2587,116 @@ impl Simulator {
             .collect()
     }
 
+    /// The §19.11.3 name a bin is compared by when instances merge: its
+    /// hit-counter key (`cp.b`, `cp.b[value]`, `cp.b[index]`,
+    /// `cp.b[transition]`) for a declared bin, and its value range for
+    /// an automatic bin (`auto[value]` / `auto[low:high]`; ignored
+    /// values do not rename it).
+    fn cg_bin_identity(bin: &CgBin) -> String {
+        match &bin.key {
+            Some(key) => key.clone(),
+            None => format!("auto{:?}", bin.ranges),
+        }
+    }
+
+    /// §19.11.3 merged counts of a cross over several instances (see
+    /// `cg_item_counts`). `None` when an instance's product space is too
+    /// large to enumerate, leaving the caller on the single-shape path.
+    fn cg_cross_union_counts(
+        &self,
+        def: &crate::ast::decl::CovergroupDeclaration,
+        cr: &crate::ast::decl::Cross,
+        cr_name: &str,
+        insts: &[&CovergroupInstance],
+        at_least: u64,
+    ) -> Option<(u64, u64)> {
+        let user: Vec<&crate::ast::decl::CrossBin> = cr
+            .bins
+            .iter()
+            .filter(|b| matches!(b.kind, crate::ast::decl::CoverBinKind::Bins))
+            .collect();
+        let mut auto: Vec<(Vec<String>, u64)> = Vec::new();
+        let mut nonempty = vec![false; user.len()];
+        for inst in insts {
+            let axes: Vec<CrossAxis> = cr
+                .items
+                .iter()
+                .map(|it| self.cg_cross_axis(def, &it.name, &[*inst], None))
+                .collect();
+            let n_prod = axes
+                .iter()
+                .fold(1u64, |t, a| t.saturating_mul(a.shape.bins.len() as u64));
+            if n_prod == 0 || n_prod > 1 << 20 {
+                return None;
+            }
+            let scope = Self::cg_bin_scope(inst);
+            let ctor: &[(String, Value)] = &scope;
+            let identity = |prod: &[usize]| -> Vec<String> {
+                prod.iter()
+                    .enumerate()
+                    .map(|(k, &j)| Self::cg_bin_identity(&axes[k].shape.bins[j]))
+                    .collect()
+            };
+            // Every automatic product of this instance joins the union,
+            // hit or not; a user bin is in the union when some instance
+            // has a product it selects.
+            let mut prod = vec![0usize; axes.len()];
+            'enumerate: loop {
+                match self.cg_cross_owner(cr, &axes, &prod, ctor, None) {
+                    CrossOwner::Excluded(_) => {}
+                    CrossOwner::Auto => {
+                        let id = identity(&prod);
+                        if !auto.iter().any(|(n, _)| *n == id) {
+                            auto.push((id, 0));
+                        }
+                    }
+                    CrossOwner::User(js) => {
+                        for j in js {
+                            nonempty[j] = true;
+                        }
+                    }
+                }
+                for k in (0..prod.len()).rev() {
+                    prod[k] += 1;
+                    if prod[k] < axes[k].shape.bins.len() {
+                        continue 'enumerate;
+                    }
+                    prod[k] = 0;
+                }
+                break;
+            }
+            for (t, &c) in inst.cross_hits.get(cr_name).into_iter().flatten() {
+                for prod in Self::cg_tuple_products(&axes, t) {
+                    if matches!(
+                        self.cg_cross_owner(cr, &axes, &prod, ctor, None),
+                        CrossOwner::Auto
+                    ) {
+                        let id = identity(&prod);
+                        match auto.iter_mut().find(|(n, _)| *n == id) {
+                            Some((_, h)) => *h += c,
+                            None => auto.push((id, c)),
+                        }
+                    }
+                }
+            }
+        }
+        let mut covered = auto.iter().filter(|(_, c)| *c >= at_least).count() as u64;
+        for (j, b) in user.iter().enumerate() {
+            let key = format!("{}.{}", cr_name, b.name.name);
+            if nonempty[j]
+                && insts
+                    .iter()
+                    .filter_map(|i| i.cross_bin_hits.get(&key))
+                    .sum::<u64>()
+                    >= at_least
+            {
+                covered += 1;
+            }
+        }
+        let total = auto.len() as u64 + nonempty.iter().filter(|&&n| n).count() as u64;
+        Some((covered, total))
+    }
+
     /// Covered and total bin counts, and the weight, of one covergroup item
     /// over `insts` (§19.8/§19.11). `None` for option items.
     pub(super) fn cg_item_counts(
@@ -2508,9 +2714,39 @@ impl Simulator {
             CovergroupItem::Coverpoint(cp) => {
                 let at_least = self.cg_at_least(def, &cp.options, insts);
                 let cp_name = Self::cg_point_name(cp);
-                let shape = self.cg_point_shape(def, cp, insts, None);
-                let hits = Self::cg_shape_hits(&cp_name, &shape, insts);
-                let covered = hits.iter().filter(|&&c| c >= at_least).count() as u64;
+                // §19.11.3: with several instances the bins are the union
+                // of the instances' bins, compared by bin name — an array
+                // bin `b[value]`, a fixed-array bin `b[index]`, a scalar
+                // or transition bin by its name, an automatic bin by its
+                // `auto[value]` / `auto[low:high]` range. Each instance's
+                // shape sees its own constructor formals (its bin ranges
+                // and `auto_bin_max`), and an overlapping bin's cumulative
+                // count is the sum over the instances containing it.
+                let (covered, total) = if insts.len() > 1 {
+                    let mut union: Vec<(String, u64)> = Vec::new();
+                    for inst in insts {
+                        let shape = self.cg_point_shape(def, cp, &[*inst], None);
+                        let hits = Self::cg_shape_hits(&cp_name, &shape, &[*inst]);
+                        for (bin, &h) in shape.bins.iter().zip(&hits) {
+                            let id = Self::cg_bin_identity(bin);
+                            match union.iter_mut().find(|(n, _)| *n == id) {
+                                Some((_, c)) => *c += h,
+                                None => union.push((id, h)),
+                            }
+                        }
+                    }
+                    (
+                        union.iter().filter(|(_, c)| *c >= at_least).count() as u64,
+                        union.len() as u64,
+                    )
+                } else {
+                    let shape = self.cg_point_shape(def, cp, insts, None);
+                    let hits = Self::cg_shape_hits(&cp_name, &shape, insts);
+                    (
+                        hits.iter().filter(|&&c| c >= at_least).count() as u64,
+                        shape.bins.len() as u64,
+                    )
+                };
                 // §19.7 option.weight (default 1) weights this coverpoint in
                 // the covergroup's mean.
                 let weight = cp
@@ -2523,7 +2759,7 @@ impl Simulator {
                     })
                     .unwrap_or(1)
                     .max(0) as f64;
-                Some((covered, shape.bins.len() as u64, weight))
+                Some((covered, total, weight))
             }
             CovergroupItem::Cross(cr) => {
                 let cr_name = Self::cg_cross_name(cr);
@@ -2538,6 +2774,18 @@ impl Simulator {
                     })
                     .unwrap_or(1)
                     .max(0) as f64;
+                // §19.11.3: with several instances the cross bins are the
+                // union over the instances, an automatic cross bin named
+                // by its product of axis bin names and a user bin by its
+                // name; overlapping bins' counts add up. Each instance's
+                // axes see its own constructor formals.
+                if insts.len() > 1 {
+                    if let Some((covered, total)) =
+                        self.cg_cross_union_counts(def, cr, &cr_name, insts, at_least)
+                    {
+                        return Some((covered, total, weight));
+                    }
+                }
                 // §19.6 automatic cross bins: the Cartesian product of the
                 // crossed items' bins; a sampled tuple hits the product of
                 // the bins each of its values falls into. §19.6.1: the
@@ -2707,11 +2955,52 @@ impl Simulator {
             CrossSelect::Or(a, b) => {
                 self.cg_select(a, cr, axes, prod, ctor) || self.cg_select(b, cr, axes, prod, ctor)
             }
-            CrossSelect::With(a, e) => {
+            CrossSelect::With(a, e, policy) => {
                 self.cg_select(a, cr, axes, prod, ctor)
-                    && self.cg_with_holds(e, cr, axes, prod, ctor)
+                    && self.cg_with_holds(e, cr, axes, prod, ctor, policy.as_ref())
+            }
+            CrossSelect::Set { .. } => false,
+            CrossSelect::Tuples { tuples, matches } => {
+                let needed = self.cg_match_count(matches.as_ref(), axes, prod, ctor);
+                let mut seen = HashSet::default();
+                for row in tuples {
+                    let values: Option<Vec<_>> = row.iter()
+                        .map(|e| self.cg_const_i64(e, ctor)).collect();
+                    if let Some(vs) = values
+                        && vs.len() == prod.len()
+                        && vs.iter().enumerate().all(|(k, &v)| {
+                            let shape = &axes[k].shape;
+                            Self::cg_in_ranges(v, &shape.bins[prod[k]].ranges)
+                                && !Self::cg_in_ranges(v, &shape.excl)
+                        }) {
+                        seen.insert(vs);
+                        if seen.len() >= needed { return true; }
+                    }
+                }
+                false
             }
             CrossSelect::All => true,
+        }
+    }
+
+    // §19.6.1.2: matches $ requires every distinct tuple in this product.
+    fn cg_match_count(&self, policy: Option<&crate::ast::decl::CrossMatches>,
+        axes: &[CrossAxis], prod: &[usize], ctor: &[(String, Value)]) -> usize {
+        use crate::ast::decl::CrossMatches;
+        match policy {
+            None => 1,
+            Some(CrossMatches::Count(e)) => self.cg_const_i64(e, ctor).unwrap_or(1).max(1) as usize,
+            Some(CrossMatches::All) => prod.iter().enumerate().fold(1usize, |n,(k,&b)| {
+                let shape = &axes[k].shape;
+                let mut total = 0i128;
+                for &(l,h) in &shape.bins[b].ranges {
+                    total += h as i128 - l as i128 + 1;
+                    for &(a,z) in &shape.excl {
+                        total -= (z.min(h) as i128 - a.max(l) as i128 + 1).max(0);
+                    }
+                }
+                n.saturating_mul(usize::try_from(total).unwrap_or(usize::MAX))
+            }),
         }
     }
 
@@ -2724,24 +3013,93 @@ impl Simulator {
         axes: &[CrossAxis],
         prod: &[usize],
         ctor: &[(String, Value)],
+        policy: Option<&crate::ast::decl::CrossMatches>,
     ) -> bool {
+        let mut needed = self.cg_match_count(policy, axes, prod, ctor);
         const MAX_VALUES: usize = 256;
         const MAX_TUPLES: usize = 1 << 16;
+        // A crossed implicit coverpoint over a wide type (`cross a, b`
+        // with `int a, b`) has automatic bins spanning millions of
+        // values each; enumerating the first MAX_VALUES of every bin
+        // for every product of bins made `get_coverage` effectively
+        // hang (§19.6.1.2). Small bins still enumerate exactly. For a
+        // wide bin, probe the values a `with` expression can
+        // distinguish at a boundary: range ends, -1/0/1, the other
+        // axes' range ends clamped into this bin (where an equality
+        // or ordering against another crossed item can change), and
+        // the expression's own constants +-1.
+        let mut consts: Vec<i64> = Vec::new();
+        fn collect_consts(e: &Expression, out: &mut Vec<i64>) {
+            match &e.kind {
+                ExprKind::Number(_) => {
+                    if let Some(v) =
+                        super::elaborate::const_eval_i64_with_params(e, None)
+                    {
+                        out.push(v);
+                    }
+                }
+                ExprKind::Unary { operand, .. } => collect_consts(operand, out),
+                ExprKind::Binary { left, right, .. } => {
+                    collect_consts(left, out);
+                    collect_consts(right, out);
+                }
+                ExprKind::Paren(inner) => collect_consts(inner, out),
+                ExprKind::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => {
+                    collect_consts(condition, out);
+                    collect_consts(then_expr, out);
+                    collect_consts(else_expr, out);
+                }
+                _ => {}
+            }
+        }
+        collect_consts(e, &mut consts);
         let sets: Vec<Vec<i64>> = prod
             .iter()
             .enumerate()
             .map(|(k, &b)| {
-                let mut vs = Vec::new();
-                'fill: for &(l, h) in &axes[k].shape.bins[b].ranges {
-                    let mut v = l;
-                    while v <= h {
-                        if vs.len() >= MAX_VALUES {
-                            break 'fill;
+                let ranges = &axes[k].shape.bins[b].ranges;
+                let total: i128 = ranges
+                    .iter()
+                    .map(|&(l, h)| h as i128 - l as i128 + 1)
+                    .sum();
+                let mut vs: Vec<i64> = Vec::new();
+                let push = |v: i64, vs: &mut Vec<i64>| {
+                    if Self::cg_in_ranges(v, ranges)
+                        && !Self::cg_in_ranges(v, &axes[k].shape.excl)
+                        && !vs.contains(&v)
+                    {
+                        vs.push(v);
+                    }
+                };
+                if total <= MAX_VALUES as i128 {
+                    for &(l, h) in ranges {
+                        for v in l..=h {
+                            push(v, &mut vs);
                         }
-                        if !Self::cg_in_ranges(v, &axes[k].shape.excl) {
-                            vs.push(v);
+                    }
+                } else {
+                    for &(l, h) in ranges {
+                        for v in [l, l.saturating_add(1), h.saturating_sub(1), h, -1, 0, 1] {
+                            push(v.clamp(l, h), &mut vs);
                         }
-                        v += 1;
+                        for (j, &bj) in prod.iter().enumerate() {
+                            if j != k {
+                                for &(ol, oh) in &axes[j].shape.bins[bj].ranges {
+                                    for v in [ol.saturating_sub(1), ol, ol.saturating_add(1), oh.saturating_sub(1), oh, oh.saturating_add(1)] {
+                                        push(v.clamp(l, h), &mut vs);
+                                    }
+                                }
+                            }
+                        }
+                        for &c in &consts {
+                            for v in [c.saturating_sub(1), c, c.saturating_add(1), c.saturating_neg()] {
+                                push(v.clamp(l, h), &mut vs);
+                            }
+                        }
                     }
                 }
                 vs
@@ -2759,7 +3117,8 @@ impl Simulator {
             if super::elaborate::const_eval_i64_with_params(e, Some(&params))
                 .is_some_and(|v| v != 0)
             {
-                return true;
+                needed = needed.saturating_sub(1);
+                if needed == 0 { return true; }
             }
             let mut k = idx.len();
             loop {
@@ -3252,6 +3611,16 @@ impl Simulator {
         guard: Option<&Expression>,
     ) -> bool {
         self.sample_covergroup_with(handle, HashMap::default(), guard)
+    }
+
+    pub(super) fn sample_task_events(&mut self, name: &str, end: bool) {
+        if let Some(events) = self.cg_task_events.get(name).cloned() {
+            for (handle, on_end) in events {
+                if end == on_end {
+                    self.sample_covergroup_guarded(handle, None);
+                }
+            }
+        }
     }
 
     /// Sample every covergroup waiting on a fired event.

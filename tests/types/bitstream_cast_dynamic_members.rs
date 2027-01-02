@@ -7,14 +7,7 @@
 //! every later one is emptied. `$bits` of such a struct (§20.6.2) is
 //! the size of what it holds now.
 
-fn lines(src: &str) -> Vec<String> {
-    let sim = xezim::simulate(src, 100_000).expect("simulate");
-    sim.output
-        .iter()
-        .filter_map(|line| line.message.strip_prefix("T|"))
-        .map(str::to_string)
-        .collect()
-}
+use crate::sim_output::tagged_payloads as lines;
 
 /// Casting bits into a struct with a dynamic member sizes that member
 /// greedily, wherever it sits; a second dynamic member stays empty.
@@ -68,6 +61,16 @@ endmodule
 /// associative array packs the members and entries in order.
 #[test]
 fn cast_from_dynamic_member_struct_class_assoc() {
+    // The bare `p = bit[31:0]'(h)` line casts a CLASS HANDLE to an integral.
+    // IEEE 1800-2023 §6.22.5 treats class handles as type incompatible with
+    // all other types, so strict xezim rejects it. The optional
+    // extension accepts it and yields the handle's
+    // value. This test exercises the optional extension under
+    // `--relax-class-handle-cast` and resets so the rest of the suite sees
+    // the strict default (see also
+    // `bitstream_cast_dynamic_members_strict::class_handle_cast_rejected`).
+    let _g = crate::bitstream_cast_dynamic_members_strict::RELAX_CAST_LOCK.lock().unwrap();
+    xezim::compiler::simulator::set_relax_class_handle_cast(true);
     let got = lines(
         r#"
 module top;
@@ -106,9 +109,9 @@ module top;
 endmodule
 "#,
     );
-    assert_eq!(
-        got,
-        [
+    xezim::compiler::simulator::set_relax_class_handle_cast(false);
+    drop(_g);
+    assert_eq!(got, [
             "20 1011 67",
             "ffff0043 32",
             "0102 2 00 67",

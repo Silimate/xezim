@@ -57,6 +57,10 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return bank.width;
         }
+        // §7.4, §7.5: an element of a frame array.
+        if let Some(var) = self.frame_array_elem(lhs) {
+            return var.width;
+        }
         // §7.2.1: a member of a register-backed packed-struct local, formal
         // or return variable (`r.data = v`) is as wide as the member. It is
         // no signal, so the lookups below fell to the 32-bit default and the
@@ -152,6 +156,8 @@ impl<'a> BytecodeCompiler<'a> {
                     self.signal_widths[id]
                 } else if let Some((_, _, mw)) = self.packed_struct_member_target(hier) {
                     mw
+                } else if let Some((w, _)) = self.class_member_expr_width_signed(lhs) {
+                    w
                 } else {
                     let raw = Self::hier_raw_name(hier);
                     self.widths.declared_width(&raw).unwrap_or(32)
@@ -337,9 +343,12 @@ impl<'a> BytecodeCompiler<'a> {
                                 .get(&member.name)
                                 .copied()
                         })
+                        .or_else(|| self.class_member_expr_width_signed(lhs).map(|(w, _)| w))
                         .unwrap_or(0)
                 } else {
-                    self.member_signal_width(lhs)
+                    self.class_member_expr_width_signed(lhs)
+                        .map(|(w, _)| w)
+                        .unwrap_or_else(|| self.member_signal_width(lhs))
                 }
             }
             // §7.2, §7.4.2: a member select through constant element selects
@@ -349,6 +358,7 @@ impl<'a> BytecodeCompiler<'a> {
                 .packed_const_member_path_target(lhs)
                 .map(|(_, _, _, _, w)| w)
                 .or_else(|| self.packed_elem_member_width(lhs))
+                .or_else(|| self.class_member_expr_width_signed(lhs).map(|(w, _)| w))
                 .unwrap_or_else(|| self.member_signal_width(lhs)) },
             _ => 32,
         }
@@ -466,6 +476,15 @@ impl<'a> BytecodeCompiler<'a> {
         if let Some((width, _)) = self.fixed_element(e) {
             return width;
         }
+        if let ExprKind::MemberAccess(member) = &e.kind
+            && let ExprKind::Ident(base) = &member.expr.kind
+            && base.path.len() == 1 && base.path[0].selects.is_empty()
+            && !self.local_var_regs.contains_key(&base.path[0].name.name)
+            && let Some(id) = self.lookup_signal_id_by_name(
+                &format!("{}.{}", base.path[0].name.name, member.member.name))
+        {
+            return self.signal_widths[id];
+        }
         super::elaborate::expression_self_width(e, self)
     }
 
@@ -579,6 +598,9 @@ impl<'a> BytecodeCompiler<'a> {
         {
             return bank.signed;
         }
+        if let Some(var) = self.frame_array_elem(e) {
+            return var.signed;
+        }
         if let Some((_, m)) = self.formal_struct_member(e) {
             return Some(m.signed);
         }
@@ -587,6 +609,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
         if self.formal_member_chain(e).is_some() {
             return Some(false);
+        }
+        // §11.8.1: before the arms below, which know a property by its whole
+        // value: a row or a bit of a signed one is unsigned.
+        if let Some(signed) = self.class_select_signed(e) {
+            return Some(signed);
         }
         match &e.kind {
             ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  signed, ..  } = &**bx_number else { unreachable!() }; Some(*signed) },
@@ -643,6 +670,10 @@ impl<'a> BytecodeCompiler<'a> {
                     // The layout map above omits mixed 2-state/4-state structs,
                     // so resolve a flattened member's declared sign directly.
                     Some(signed)
+                } else if self.lookup_signal_id(h).is_none()
+                    && let Some((_, signed)) = self.class_member_expr_width_signed(e)
+                {
+                    Some(signed)
                 } else {
                     self.named_operand_signedness(h)
                 };
@@ -676,14 +707,22 @@ impl<'a> BytecodeCompiler<'a> {
                     return Some(plan.signed);
                 }
                 if self.handle_member_width(base, &member.name).is_none() {
-                    // Not a class member: a packed member read, which
-                    // stamps the sign `packed_member_read_signed` gives.
-                    return self.packed_member_read_signed(e);
+                    // Not an admitted handle member: check module/free-fn class
+                    // member or packed member read.
+                    return self
+                        .class_member_expr_width_signed(e)
+                        .map(|(_, signed)| signed)
+                        .or_else(|| self.packed_member_read_signed(e))
+                        .or_else(|| self.member_signal(e).and_then(|(id, _)| self.signal_signed.get(id).copied()));
                 }
                 let class = self.method_handle_chain_class(base)?;
                 Some(self.class_field_signed(&class, &member.name))
             }
-            ExprKind::MemberAccess(_) => self.packed_member_read_signed(e),
+            ExprKind::MemberAccess(_) => self
+                .class_member_expr_width_signed(e)
+                .map(|(_, signed)| signed)
+                .or_else(|| self.packed_member_read_signed(e))
+                .or_else(|| self.member_signal(e).and_then(|(id, _)| self.signal_signed.get(id).copied())),
             // Part-selects, concatenations and replications are UNSIGNED
             // regardless of their operands (§11.8.1).
             ExprKind::Index { .. } if self.packed_named_select_signed(e) => Some(true),
@@ -1001,6 +1040,235 @@ impl<'a> BytecodeCompiler<'a> {
             .copied()
     }
 
+    fn var_class_name(&self, name: &str) -> Option<String> {
+        use crate::ast::types::DataType;
+        let classes = self.classes?;
+        if classes.is_empty() {
+            return None;
+        }
+        let resolve_class_dt = |dt: &DataType, scope: Option<&str>| -> Option<String> {
+            let DataType::TypeReference { name: ty, .. } = self.resolved_decl_type(dt, scope)
+            else {
+                return None;
+            };
+            let qual = ty.qualified();
+            if classes.contains_key(&qual) {
+                return Some(qual);
+            }
+            let bare = &ty.name.name;
+            classes.contains_key(bare).then(|| bare.clone())
+        };
+        if self.method_mode {
+            if name == "this" {
+                return self.method_class.clone();
+            }
+            if let Some(cls) = self.method_handle_local_types.get(name) {
+                return Some(cls.clone());
+            }
+            if self.local_var_regs.contains_key(name) {
+                if let Some(ports) = self.method_formal_types
+                    && let Some(port) = ports.iter().find(|p| p.name.name == name)
+                {
+                    return resolve_class_dt(&port.data_type, self.method_class.as_deref());
+                }
+                return None;
+            }
+            if self.bare_member_names.contains(name)
+                && let Some(cls) = self.method_class.as_deref()
+                && let Some((_, dt)) = self.class_field_decl(cls, name)
+                && let Some(field_cls) = resolve_class_dt(dt, Some(cls))
+            {
+                return Some(field_cls);
+            }
+        }
+        let types = self.var_decl_types?;
+        let lookup = |key: &str| {
+            let dt = types.get(key)?;
+            let scope = key.rsplit_once('.').map(|(s, _)| s);
+            resolve_class_dt(dt, scope)
+        };
+        if let Some(scope) = self.scope_hint.as_deref()
+            && let Some(found) = super::with_dotted(scope, name, lookup)
+        {
+            return Some(found);
+        }
+        lookup(name).or_else(|| {
+            let top = self.top_module_name.as_deref()?;
+            let bare = name.strip_prefix(top)?.strip_prefix('.')?;
+            lookup(bare)
+        })
+    }
+
+    fn class_field_decl<'b>(
+        &'b self,
+        class: &str,
+        field: &str,
+    ) -> Option<(
+        &'b crate::compiler::elaborate::ElaboratedClass,
+        &'b crate::ast::types::DataType,
+    )> {
+        let classes = self.classes?;
+        let mut cur = Some(class);
+        for _ in 0..64 {
+            let cd = classes.get(cur?)?;
+            if cd.properties.contains_key(field) {
+                let dt = cd.property_types.get(field)?;
+                return Some((cd, dt));
+            }
+            cur = cd.extends.as_deref();
+        }
+        None
+    }
+
+    fn class_dt_has_unresolved_param_dims(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        dt: &crate::ast::types::DataType,
+    ) -> bool {
+        use crate::ast::types::{DataType, PackedDimension};
+        if cd.param_order.is_empty() && cd.type_param_names.is_empty() {
+            return false;
+        }
+        match dt {
+            DataType::TypeReference { name, .. } => {
+                !name.has_scope() && cd.type_param_names.contains(&name.name.name)
+            }
+            DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } => {
+                dimensions.iter().any(|d| match d {
+                    PackedDimension::Range { left, right, .. } => {
+                        crate::compiler::elaborate::const_eval_i64_with_params(left, self.params)
+                            .is_none()
+                            || crate::compiler::elaborate::const_eval_i64_with_params(
+                                right,
+                                self.params,
+                            )
+                            .is_none()
+                    }
+                    PackedDimension::Unsized(_) => true,
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_class_member_width_signed(
+        &self,
+        class: &str,
+        path: &[&str],
+    ) -> Option<(u32, bool)> {
+        use crate::ast::types::DataType;
+        let classes = self.classes?;
+        let (&first, rest) = path.split_first()?;
+        let (cd, mut dt) = self.class_field_decl(class, first)?;
+        if cd.array_properties.contains_key(first)
+            || cd.array_nd_properties.contains_key(first)
+            || cd.queue_properties.contains_key(first)
+            || cd.assoc_properties.contains_key(first)
+            || cd.string_properties.contains(first)
+        {
+            return None;
+        }
+        if rest.is_empty() {
+            let sig = cd.properties.get(first)?;
+            if sig.is_real || self.class_dt_has_unresolved_param_dims(cd, dt) {
+                return None;
+            }
+            let signed = self.decl_signedness(dt, None)?;
+            let w = self.decl_width_in(dt, None);
+            let w = if w > 0 { w } else { sig.width };
+            return (w > 0).then_some((w, signed));
+        }
+        for (idx, &seg) in rest.iter().enumerate() {
+            let resolved = self.resolved_decl_type(dt, None);
+            if let DataType::TypeReference { name: ty, .. } = resolved {
+                let next_cls = if classes.contains_key(&ty.qualified()) {
+                    Some(ty.qualified())
+                } else if classes.contains_key(&ty.name.name) {
+                    Some(ty.name.name.clone())
+                } else {
+                    None
+                };
+                if let Some(next_cls) = next_cls {
+                    return self.resolve_class_member_width_signed(&next_cls, &rest[idx..]);
+                }
+            }
+            let DataType::Struct(su) = resolved else {
+                return None;
+            };
+            let m = su.members.iter().find(|m| {
+                m.declarators
+                    .iter()
+                    .any(|d| d.name.name == seg && d.dimensions.is_empty())
+            })?;
+            dt = &m.data_type;
+        }
+        let signed = self.decl_signedness(dt, None)?;
+        let w = self.decl_width_in(dt, None);
+        (w > 0).then_some((w, signed))
+    }
+
+    /// §11.6.1, §11.8.1: declared bit width and signedness of a class-property
+    /// or struct-member-of-class-property operand (`o.addr`, `o.u`, `o.s.f`),
+    /// usable both in and outside `method_mode` (e.g. `always` blocks and free
+    /// functions).
+    pub(super) fn class_member_expr_width_signed(
+        &self,
+        expr: &Expression,
+    ) -> Option<(u32, bool)> {
+        if self.classes.is_none_or(|c| c.is_empty()) {
+            return None;
+        }
+        let mut members: Vec<&str> = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                ExprKind::MemberAccess(ma) => {
+                    members.push(ma.member.name.as_str());
+                    cur = &ma.expr;
+                }
+                ExprKind::Paren(inner) => cur = inner,
+                _ => break,
+            }
+        }
+        match &cur.kind {
+            ExprKind::This if self.method_mode && !members.is_empty() => {
+                members.reverse();
+                let cls = self.method_class.as_deref()?;
+                self.resolve_class_member_width_signed(cls, &members)
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none() && h.path.iter().all(|s| s.selects.is_empty()) =>
+            {
+                let mut segs: Vec<&str> = h.path.iter().map(|s| s.name.name.as_str()).collect();
+                segs.extend(members.into_iter().rev());
+                if segs.len() < 2 {
+                    return None;
+                }
+                if let Some(cls) = self.var_class_name(segs[0]) {
+                    return self.resolve_class_member_width_signed(&cls, &segs[1..]);
+                }
+                if self.method_mode
+                    && !self.local_var_regs.contains_key(segs[0])
+                    && self.bare_member_names.contains(segs[0])
+                    && let Some(cls) = self.method_class.as_deref()
+                {
+                    return self.resolve_class_member_width_signed(cls, &segs);
+                }
+                None
+            }
+            _ => {
+                if !self.method_mode || members.is_empty() {
+                    return None;
+                }
+                let cls = self
+                    .method_handle_chain_class(cur)
+                    .filter(|c| c != UNTYPED)?;
+                members.reverse();
+                self.resolve_class_member_width_signed(&cls, &members)
+            }
+        }
+    }
+
     fn class_method_return_type(&self, func: &Expression) -> Option<(u32, bool)> {
         if !self.method_mode {
             return None;
@@ -1085,33 +1353,11 @@ impl<'a> BytecodeCompiler<'a> {
             // width: `int'(sb) >> 1` into 64 bits shifted at 32 and
             // zero-filled the top (§11.4.10, §11.6.1). How the cast is then
             // extended follows the sign of the whole expression (§11.8.2).
-            "$__xz_type_cast" => self.integral_cast_width(args),
+            "$__xz_type_cast" => Self::integral_cast_type(args).map(|dt| {
+                crate::compiler::elaborate::resolve_type_width(dt, self.params, None).max(1)
+            }),
             _ => None,
         }
-    }
-
-    /// §6.24.1: the width of a cast to an integral type: a keyword type's own
-    /// (`shortint'(x)` is 16 bits), or a vector type's packed dimensions when
-    /// every bound folds here to the width the cast itself is given. A
-    /// dimension that does not fold (a name with no value here) leaves the
-    /// width unknown: a wrong one would resize the operators around the cast.
-    fn integral_cast_width(&self, args: &[Expression]) -> Option<u32> {
-        let dt = Self::integral_cast_type(args)?;
-        let w = crate::compiler::elaborate::resolve_type_width(dt, self.params, None);
-        if let crate::ast::types::DataType::IntegerVector { dimensions, .. } = dt {
-            let mut folded = 1u64;
-            for d in dimensions {
-                let crate::ast::types::PackedDimension::Range { left, right, .. } = d else {
-                    return None;
-                };
-                let (l, r) = (self.eval_const_bound(left)?, self.eval_const_bound(right)?);
-                folded = folded.checked_mul(l.abs_diff(r).checked_add(1)?)?;
-            }
-            if folded != u64::from(w) {
-                return None;
-            }
-        }
-        Some(w.max(1))
     }
 
     /// The target of a cast to an integral type (`shortint'(x)`, `int'(x)`,
@@ -1234,6 +1480,16 @@ impl<'a> BytecodeCompiler<'a> {
     }
 
     pub(super) fn expr_max_width(&self, expr: &Expression) -> u32 {
+        if matches!(expr.kind, ExprKind::Index { .. })
+            && let Some(dims) = self.scoped_cell_dims(expr)
+        {
+            return dims
+                .iter()
+                .try_fold(1u32, |w, &(l, r)| {
+                    w.checked_mul(u32::try_from(l.abs_diff(r)).ok()?.checked_add(1)?)
+                })
+                .unwrap_or(1);
+        }
         if let Some((width, _)) = self.fixed_element(expr) {
             return width;
         }
@@ -1245,6 +1501,10 @@ impl<'a> BytecodeCompiler<'a> {
             && let Some((bank, _, _)) = self.local_bank2_elem(expr)
         {
             return bank.width;
+        }
+        // §7.4, §7.5: an element of a frame array.
+        if let Some(var) = self.frame_array_elem(expr) {
+            return var.width;
         }
         if let Some((_, m)) = self.formal_struct_member(expr) {
             return m.width;
@@ -1283,12 +1543,17 @@ impl<'a> BytecodeCompiler<'a> {
                 // width too; 0 here sized `(burst << 3) != line` (members on
                 // both sides) at one bit and truncated the shift.
                 .or_else(|| self.bare_member_width(hier))
+                .or_else(|| self.class_member_expr_width_signed(expr).map(|(w, _)| w))
                 .or_else(|| self.constant_width(hier))
+                .or_else(|| self.class_select_width(expr))
                 .unwrap_or(0),
             ExprKind::MemberAccess(bx_member_access9) if self.method_mode => { let (base, member) = (&bx_member_access9.expr, &bx_member_access9.member); self
                 .handle_member_width(base, &member.name)
                 .or_else(|| self.class_scoped_enum(base, &member.name).map(|v| v.width))
                 .or_else(|| self.member_constant(expr).map(|v| v.width))
+                .or_else(|| self.class_member_expr_width_signed(expr).map(|(w, _)| w))
+                // §7.2.1: a member of a struct property (`this.s.m`).
+                .or_else(|| self.class_select_width(expr))
                 .unwrap_or(0) },
             ExprKind::Number(n) => self.eval_number_static(n).map(|v| v.width).unwrap_or(32),
             ExprKind::Binary { op, left, right } => {
@@ -1454,6 +1719,13 @@ impl<'a> BytecodeCompiler<'a> {
             {
                 8
             }
+            // §7.4.1, §11.6.1: a select of a class property is as wide as the
+            // dimensions that are left (`this.v[r]`, `h.s.m[1]`, `q[i][r]`).
+            // The collection arms below answer for an unpacked array's
+            // element, which for a packed property is all of it.
+            ExprKind::Index { .. } if self.class_select_width(expr).is_some() => {
+                self.class_select_width(expr).unwrap_or(1)
+            }
             // §7.4.1: an element select of a register-backed packed local
             // (`t[2]`, `t3[1][2]`) is the element its dimension holds; the
             // design's tables below describe signals, and a block local
@@ -1520,6 +1792,7 @@ impl<'a> BytecodeCompiler<'a> {
                     .member_coll_elem_index_width(root)
                     .or_else(|| self.multi_dim_unpacked_elem_width(expr).filter(|&w| w > 0))
                     .or_else(|| self.unpacked_elem_select_width(base, index))
+                    .or_else(|| self.chained_packed_select_width(expr))
                     // §7.4.1: an element of a member (`a.R[1].t[1][2]`).
                     .or_else(|| self.member_chain_width(expr))
                     .unwrap_or(1),
@@ -1533,15 +1806,30 @@ impl<'a> BytecodeCompiler<'a> {
                         .get(&member.name)
                         .map(|dims| dims.iter().map(|(l, r)| (l - r).abs() as u32 + 1).product())
                         .or_else(|| self.member_elem_plan_width(&member.name, true))
+                        .or_else(|| {
+                            self.method_mode
+                                .then(|| self.struct_leaf(expr).map(|l| l.width))
+                                .flatten()
+                        })
                         .unwrap_or(1)
                 }
                 // A collection reached through a handle has the element
                 // width of the receiver's declared class.
                 // §7.4.1: an element of a member with several packed
                 // dimensions (`a.R[1].m[1]`) is that element.
+                // §25.9: an element of an interface's array (`vif.mem[i]`).
                 ExprKind::MemberAccess(_bx_member_access11) => self
                     .member_coll_elem_width(base)
                     .or_else(|| self.member_chain_width(expr))
+                    .or_else(|| {
+                        self.method_mode
+                            .then(|| {
+                                self.struct_leaf(expr)
+                                    .map(|l| l.width)
+                                    .or_else(|| self.vif_expr_plan(expr).map(|p| p.width))
+                            })
+                            .flatten()
+                    })
                     .unwrap_or(1),
                 _ => 1,
             },
@@ -1553,6 +1841,16 @@ impl<'a> BytecodeCompiler<'a> {
             // `base.member` in MemberAccess spelling — the same packed-struct
             // member width as the dotted-Ident form above.
             ExprKind::MemberAccess(bx_member_access12) => {let (base, member) = (&bx_member_access12.expr, &bx_member_access12.member);
+                if let Some((w, _)) = self.class_member_expr_width_signed(expr) {
+                    return w;
+                }
+                // §7.2, §11.6: a flattened unpacked member has its own
+                // width just like the equivalent dotted identifier.
+                if let Some((id, _)) = self.member_signal(expr)
+                    && let Some(&width) = self.signal_widths.get(id)
+                {
+                    return width;
+                }
                 // §7.2.1: a member reached through an element select
                 // (`a.R[k].d`, `u[1].n.h`) has its declared type's width.
                 let ExprKind::Ident(bh) = &base.kind else {
@@ -1650,7 +1948,7 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.params?
             .get(key.as_str())
-            .or_else(|| self.pkg_enum_consts.get(&key))
+            .or_else(|| self.pkg_enum_consts.and_then(|m| m.get(&key)))
             .filter(|v| !v.is_real)
             .cloned()
     }

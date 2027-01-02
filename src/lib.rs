@@ -240,6 +240,8 @@ fn design_cache_key_for(
 ) {
     let mut hash = CacheHash::new();
     hash.bytes(XEZIM_BYTECODE_MAGIC);
+    // Re-elaborate cached port defaults, switch terminals and timed expect statements.
+    hash.text("port-defaults-switch-slices-expect-ranges-v2");
     // §23.9, §27.4: generated continuous assignments retain the bound delay operands.
     hash.text("class-scope-member-marker-v1");
     hash.text("generate-continuous-delay-binding-v1");
@@ -252,7 +254,7 @@ fn design_cache_key_for(
     // diagnostics (§3.13, §6.18, §25.3, §26.2) were added.
     hash.text("qualified-package-array-storage-and-pr-validation-v3");
     // §6.20.2, §27.5: preserve resolved parameter bounds and generated types.
-    hash.text("scoped-value-parameter-types-v2");
+    hash.text("scoped-value-parameter-types-v4");
     // §11.2.1/§27.5: validate folded indices in package parameter generate conditions.
     hash.text("scoped-generate-constant-selects-v1");
     hash.text("constant-methods-v1");
@@ -272,6 +274,7 @@ fn design_cache_key_for(
     hash.bytes(&[sv_parser::strict_checks() as u8]);
     // §5.6.1, §23.6: distinguish escaped ports from hierarchical paths.
     hash.text("escaped-port-path-resolution-v1");
+    hash.text("class-arguments-v1");
     // Revalidate constructor arguments and refresh packed port layouts and folded $itor.
     hash.text("constructor-arguments-packed-port-layout-itor-v1");
     // §23.3.2: re-elaborate so the warning for a port left out of a
@@ -338,6 +341,10 @@ fn design_cache_key_for(
     // zero-fills or space-pads — a cached design must not serve the
     // other mode.
     hash.bytes(&[compiler::simulator::relax_format_zero_pad() as u8]);
+    // §6.22.5: whether class-handle→integral casts are accepted (relax) or
+    // rejected (strict) changes which designs elaborate, so a cached design
+    // must not serve the other mode.
+    hash.bytes(&[compiler::simulator::relax_class_handle_cast() as u8]);
     // An opt-in relaxation or keyword set accepts other source.
     for f in relax_flags() {
         hash.bytes(&[f.get() as u8]);
@@ -379,10 +386,13 @@ fn design_cache_key_for(
         hash.text(dir);
     }
     for (name, value) in defines {
-        let body = value.as_deref().unwrap_or_default();
-        pp.define(
+        pp.define_command_line(
             name.clone(),
-            preprocessor::MacroDef::from_command_line(name, body),
+            preprocessor::MacroDef {
+                name: name.clone(),
+                params: None,
+                body: value.clone().unwrap_or_default(),
+            },
         );
         hash.text(name);
         hash.text(value.as_deref().unwrap_or(""));
@@ -425,19 +435,23 @@ fn design_cache_key_for(
     // function-like definitions). Under `--carry-lib-macros` it also starts
     // from the macros of the library files read before it, in an order only
     // elaboration knows; this text leaves those out.
-    let inherited = if macro_carry == xezim_core::LibraryMacroCarry::None {
+    let (inherited, cli_names) = if macro_carry == xezim_core::LibraryMacroCarry::None {
         let mut cli_pp = preprocessor::Preprocessor::new();
         for (name, value) in defines {
-            let body = value.as_deref().unwrap_or_default();
-            cli_pp.define(
+            cli_pp.define_command_line(
                 name.clone(),
-                preprocessor::MacroDef::from_command_line(name, body),
+                preprocessor::MacroDef {
+                    name: name.clone(),
+                    params: None,
+                    body: value.clone().unwrap_or_default(),
+                },
             );
         }
-        std::borrow::Cow::Owned(cli_pp.snapshot_defines())
+        (std::borrow::Cow::Owned(cli_pp.snapshot_defines()), cli_pp.command_line_names().clone())
+    } else if let Some(source) = pre {
+        (std::borrow::Cow::Borrowed(&source.macro_defines), source.command_line_names.clone())
     } else {
-        pre.map(|source| std::borrow::Cow::Borrowed(&source.macro_defines))
-            .unwrap_or_else(|| std::borrow::Cow::Owned(pp.snapshot_defines()))
+        (std::borrow::Cow::Owned(pp.snapshot_defines()), pp.command_line_names().clone())
     };
     for path in dependencies {
         hash.text(&path.to_string_lossy());
@@ -448,9 +462,7 @@ fn design_cache_key_for(
                 for dir in include_dirs {
                     dep_pp.add_include_dir(std::path::PathBuf::from(dir));
                 }
-                for (name, definition) in inherited.iter() {
-                    dep_pp.define(name.clone(), definition.clone());
-                }
+                dep_pp.inherit_defines(&inherited, &cli_names);
                 hash.text(&dep_pp.preprocess_file(&source, Some(&path)));
             }
             Err(err) => hash.text(&format!("<unreadable:{:?}>", err.kind())),
@@ -1248,10 +1260,13 @@ fn reinstall_ooc_constraint_bodies(
         pp.add_include_dir(std::path::PathBuf::from(dir));
     }
     for (name, val) in defines {
-        let body = val.as_deref().unwrap_or_default();
-        pp.define(
+        pp.define_command_line(
             name.clone(),
-            preprocessor::MacroDef::from_command_line(name, body),
+            preprocessor::MacroDef {
+                name: name.clone(),
+                params: None,
+                body: val.clone().unwrap_or_default(),
+            },
         );
     }
     for (i, source) in sources.iter().enumerate() {
@@ -1283,7 +1298,7 @@ fn reinstall_ooc_constraint_bodies(
                 .get_mut(class_name)
                 .map(std::sync::Arc::make_mut)
             {
-                if let Some(con) = cd.constraints.get_mut(constraint_name) {
+                if let Some(con) = std::sync::Arc::make_mut(&mut cd.constraints).get_mut(constraint_name) {
                     // The prototype may be shared with other copies of the
                     // class; the body belongs to this one.
                     let con = std::sync::Arc::make_mut(con);
@@ -1714,7 +1729,9 @@ fn simulate_multi_inner(
                 eprintln!("{w}");
             }
             if !lint.errors.is_empty() {
-                return Err(lint.errors.join("; "));
+                // One message a line: `report_fatal_error` looks for a
+                // message's own location line by line.
+                return Err(lint.errors.join("\n"));
             }
             if cache.is_some() && !lint.warnings.is_empty() {
                 diags_through_lint = xezim_core::elab_diag_capture_take();

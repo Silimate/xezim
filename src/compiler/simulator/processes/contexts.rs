@@ -121,6 +121,7 @@ impl Simulator {
         if self.static_frame_copies {
             self.sync_static_frames(true);
         }
+        self.park_struct_members(!self.quiet_member_switch);
         // The ref stacks leave with the context; nothing can redirect until
         // a context is restored or a new ref frame is pushed.
         self.ref_redirect_hot = false;
@@ -156,6 +157,8 @@ impl Simulator {
     }
 
     pub(in crate::compiler::simulator) fn restore_process_context(&mut self, ctx: ProcessContext) {
+        // A context replaced where it stands was not taken first.
+        self.park_struct_members(!self.quiet_member_switch);
         self.this_stack = ctx.this_stack;
         self.local_stack = ctx.local_stack;
         self.block_scope_saves = ctx.block_scope_saves;
@@ -178,6 +181,7 @@ impl Simulator {
         self.task_cleanup = ctx.task_cleanup;
         self.local_dyn = ctx.local_dyn;
         self.formal_dyn = ctx.formal_dyn;
+        self.unpark_struct_members();
         self.static_local_syncs = ctx.static_local_syncs;
         self.method_local_base = ctx.method_local_base;
         self.current_static_task = ctx.current_static_task;
@@ -363,6 +367,7 @@ impl Simulator {
             .chain(ctx.formal_dyn.iter())
             .flat_map(|frame| frame.iter().map(|(_, key)| key))
             .filter(|key| key.starts_with('@'))
+            .chain(ctx.queue_frame_saves.iter().flatten().filter_map(|(_, s)| s.owner.as_ref()))
             .cloned()
             .collect();
         // Index the child under every activation it holds, for the sibling
@@ -471,8 +476,10 @@ impl Simulator {
         }
         let needs_wait_check = !self.condition_waiters.is_empty();
         let mut written = Vec::new();
+        let mut vif_changed_pids = Vec::new();
         let mut visits = 0;
         let local_stack = &self.local_stack;
+        let local_iface_aliases = &self.local_iface_aliases;
         let local_gen_stack = &self.local_gen_stack;
         let block_scope_saves = &self.block_scope_saves;
         let fork_gen_pids = &self.fork_gen_pids;
@@ -517,6 +524,40 @@ impl Simulator {
                 let Some(other_frame) = other.local_stack.get(i) else {
                     continue;
                 };
+                if let Some(Some(parent_vifs)) = local_iface_aliases.get(i) {
+                    let needs_sync = match other
+                        .local_iface_aliases
+                        .get(i)
+                        .and_then(Option::as_deref)
+                    {
+                        Some(other_vifs) => parent_vifs.bindings != other_vifs.bindings,
+                        None => !parent_vifs.bindings.is_empty(),
+                    };
+                    if needs_sync {
+                        if let Some(other_vifs) = other.local_iface_aliases.get_mut(i) {
+                            let mut changed_vifs = Vec::new();
+                            if let Some(ov) = other_vifs.as_deref() {
+                                for (k, v) in &parent_vifs.bindings {
+                                    if ov.bindings.get(k) != Some(v) {
+                                        changed_vifs.push(k.clone());
+                                    }
+                                }
+                                for k in ov.bindings.keys() {
+                                    if !parent_vifs.bindings.contains_key(k) {
+                                        changed_vifs.push(k.clone());
+                                    }
+                                }
+                            } else {
+                                changed_vifs.extend(parent_vifs.bindings.keys().cloned());
+                            }
+                            *other_vifs = Some(parent_vifs.clone());
+                            if needs_wait_check && !changed_vifs.is_empty() {
+                                written.extend(changed_vifs);
+                                vif_changed_pids.push(child_pid);
+                            }
+                        }
+                    }
+                }
                 if LocalFrame::ptr_eq(frame, other_frame) {
                     continue;
                 }
@@ -577,6 +618,12 @@ impl Simulator {
         self.fork_sync_visits += visits;
         if !written.is_empty() {
             self.promote_condition_waiters_for_names(&written);
+        }
+        for pid in vif_changed_pids {
+            if self.condition_waiters.contains_pid(pid) {
+                self.unindex_cond_waiter(pid);
+                self.cond_waiter_gate.insert(pid, None);
+            }
         }
     }
 

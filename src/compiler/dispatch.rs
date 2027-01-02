@@ -217,6 +217,7 @@ impl Opcode {
             Insn::Move(_, _) => Self::Move,
             Insn::StmtFallback(_) => Self::StmtFallback,
             Insn::InitLocalColl(_) => Self::StmtFallback,
+            Insn::FrameArray(_) => Self::StmtFallback,
             Insn::EvalExprFallback(..)
             | Insn::QueuePop(..)
             | Insn::StoreDynElem(..)
@@ -283,7 +284,11 @@ impl Opcode {
             Insn::Cast(..) => Self::Cast,
             Insn::ForeachKeys(..) => Self::ForeachKeys,
             Insn::ForeachNext(..) => Self::ForeachNext,
-            Insn::RetCollection(..) => Self::Nop, // census: no register ops
+            Insn::RetCollection(..)
+            | Insn::CopyLocalQueue(..)
+            | Insn::TriggerMember(..)
+            | Insn::ConcatMemberQueues(..)
+            | Insn::ScopedTime(..) => Self::Nop, // census: no register ops
             Insn::AssignPendingColl(..) => Self::Nop, // census only; exec via generic match
         }
     }

@@ -31,6 +31,8 @@ impl Simulator {
         self.string_signals.contains(name)
             || self.string_signals.contains(leaf)
             || self.string_signals.contains(base)
+            // §7.12.2: a collection formal has a per-call storage key.
+            || self.module.var_decl_types.get(name).is_some_and(|dt| self.method_return_is_string(dt))
     }
 
     /// §7.8, §6.18: the element type `dt` of associative array `name` is a
@@ -326,10 +328,33 @@ impl Simulator {
     /// not exist yields the element type's default — null for a class
     /// handle, otherwise as `assoc_missing_elem_value`.
     pub(super) fn coll_missing_elem_value(&self, name: &str) -> Option<Value> {
-        if self.coll_elem_is_class_handle(name) {
+        if self.coll_elem_is_class_handle(name) || self.coll_elem_is_chandle(name) {
             return Some(Value::zero(32));
         }
         self.assoc_missing_elem_value(name)
+    }
+
+    /// §7.4.6, Table 7-1: whether the elements of `name` are chandles,
+    /// whose invalid-index read is `null` like a class handle's.
+    pub(super) fn coll_elem_is_chandle(&self, name: &str) -> bool {
+        use crate::ast::types::{DataType, SimpleType};
+        let leaf = name.rsplit('.').next().unwrap_or(name);
+        let root = name.split('[').next().unwrap_or(name);
+        let dt = self
+            .module
+            .var_decl_types
+            .get(name)
+            .or_else(|| self.module.var_decl_types.get(leaf))
+            .or_else(|| self.module.var_decl_types.get(root));
+        dt.is_some_and(|d| {
+            matches!(
+                super::elaborate::resolve_typedef_chain(d, &self.module.typedef_types),
+                DataType::Simple {
+                    kind: SimpleType::Chandle,
+                    ..
+                }
+            )
+        })
     }
 
     /// §7.8.6: the value a read of a NONEXISTENT associative-array element
@@ -2274,7 +2299,8 @@ impl Simulator {
             | ExprKind::MemberAccess(_) => self
                 .fold_package_const_expr(e)
                 .or_else(|| self.fold_design_param_expr(e))
-                .or_else(|| self.fold_design_time_expr(e)),
+                .or_else(|| self.fold_design_time_expr(e))
+                .or_else(|| self.scoped_type_fragment(e)),
             ExprKind::Ident(hier)
                 if hier.path.len() == 2
                     && self
@@ -2445,16 +2471,7 @@ impl Simulator {
             if !type_args.is_empty() {
                 return None;
             }
-            let synth = crate::ast::types::TypeName {
-                scopes: Vec::new(),
-                name: crate::ast::Identifier {
-                    name: tn.name.name.clone(),
-                    span: crate::ast::Span::dummy(),
-                },
-                span: crate::ast::Span::dummy(),
-                bound: Default::default(),
-            };
-            return self.resolve_typeref_class_name(&synth);
+            return self.resolve_typeref_class_name(tn);
         }
         None
     }
@@ -2517,6 +2534,16 @@ impl Simulator {
             };
             if !type_args.is_empty() {
                 return (cur != name).then_some(cur);
+            }
+            if !tn.scopes.is_empty() {
+                let qual = tn.qualified();
+                if self.module.classes.contains_key(&qual) {
+                    return Some(qual);
+                }
+                if qual != cur && self.lookup_typedef_target(&qual).is_some() {
+                    cur = qual;
+                    continue;
+                }
             }
             let next = tn.name.name;
             if self.module.classes.contains_key(&next) {
@@ -2617,6 +2644,30 @@ impl Simulator {
         spec
     }
 
+    /// §26.3, §8.25: the class or typedef that `pkg::name` names as the type
+    /// argument of a specialization (`typedef holder #(pkg::item) holder_t;`).
+    fn scoped_type_fragment(&self, e: &Expression) -> Option<String> {
+        let ExprKind::MemberAccess(m) = &e.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &m.expr.kind else {
+            return None;
+        };
+        let [pkg] = h.path.as_slice() else {
+            return None;
+        };
+        if !pkg.selects.is_empty() || !self.module.packages.contains(&pkg.name.name) {
+            return None;
+        }
+        let qualified = format!("{}::{}", pkg.name.name, m.member.name);
+        let name = Some(qualified.as_str())
+            .filter(|c| {
+                self.module.classes.contains_key(*c) || self.module.typedef_types.contains_key(*c)
+            })
+            .or_else(|| Some(m.member.name.as_str()).filter(|c| self.module.classes.contains_key(*c)))?;
+        Some(name.to_string())
+    }
+
     /// Build a specialization `(base_class, signature)` from a typedef's
     /// `DataType` (a `TypeReference` with type args). Shared by the module-
     /// scoped `resolve_typedef_spec` and the class-scoped
@@ -2686,6 +2737,39 @@ impl Simulator {
                                 return Some(format!("{}#({})", tb, ts));
                             }
                         }
+                    }
+                }
+                if let ExprKind::SystemCall(sc) = &e.kind
+                    && sc.name == "$bits"
+                    && sc.args.len() == 1
+                {
+                    if let ExprKind::Ident(h) = &sc.args[0].kind
+                        && h.path.len() >= 1
+                        && h.path.iter().all(|s| s.selects.is_empty())
+                    {
+                        let key = h
+                            .path
+                            .iter()
+                            .map(|s| s.name.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        if let Some(&w) = self.module.typedefs.get(&key) {
+                            return Some(w.to_string());
+                        }
+                    } else if let ExprKind::MemberAccess(ma) = &sc.args[0].kind
+                        && let ExprKind::Ident(h) = &ma.expr.kind
+                        && h.path.len() == 1
+                    {
+                        let key = format!("{}::{}", h.path[0].name.name, ma.member.name);
+                        if let Some(&w) = self.module.typedefs.get(&key) {
+                            return Some(w.to_string());
+                        }
+                    }
+                    if let Some(v) = super::elaborate::const_eval_i64_with_params(
+                        e,
+                        Some(&self.module.parameters),
+                    ) {
+                        return Some(v.to_string());
                     }
                 }
                 let frag = match self.expr_to_spec_fragment(e) {
@@ -3742,6 +3826,47 @@ impl Simulator {
         Some((id, off))
     }
 
+    /// The member `name` of the packed structure `base`, `w` bits from `off`
+    /// of its value `whole`, with the member's declared type.
+    fn packed_leaf_value(&self, name: &str, base: &str, whole: &Value, off: u32, w: u32) -> Value {
+        let mut v = whole.range_select((off + w - 1) as usize, off as usize);
+        // §7.2.1: the slice is a raw bit pattern — re-stamp the
+        // member's DECLARED signedness (`int s` in a packed struct
+        // printed as unsigned without this).
+        if let Some(field) = name.strip_prefix(&format!("{}.", base)) {
+            if w == 64 && self.union_real_member(base, field) {
+                return Self::union_real_read(v);
+            }
+            if self.struct_member_signed(base, field) {
+                v.is_signed = true;
+            }
+            // §7.2.1: a 2-state member of a 4-state struct reads
+            // its x/z bits as 0.
+            if v.has_xz()
+                && !self.mixed_packed_vars.is_empty()
+                && self.packed_member_two_state(base, field)
+            {
+                let signed = v.is_signed;
+                v = v.to_two_state();
+                v.is_signed = signed;
+            }
+        }
+        v
+    }
+
+    /// §23.3.3, §7.2.1: the value of a port actual of the parent that is a
+    /// member of a packed structure (`mark_actual_rooted` in core). The
+    /// structure is the parent's, whatever the child declares.
+    pub(super) fn parent_packed_member(&self, hier: &HierarchicalIdentifier) -> Option<Value> {
+        if hier.path.iter().any(|s| !s.selects.is_empty()) {
+            return None;
+        }
+        let name = self.resolve_hier_name(hier);
+        let (base, off, w) = self.packed_leaf_of_hier(&name)?;
+        let id = *self.signal_name_to_id.get(base.as_str())?;
+        Some(self.packed_leaf_value(&name, &base, &self.signal_table[id], off, w))
+    }
+
     pub(super) fn packed_leaf_of_hier(&self, full: &str) -> Option<(String, u32, u32)> {
         // §7.2.1: try EVERY split point, longest base first. `a.b.c.d` may be
         // the signal `a.b` with the field path `c.d` — the layout records a
@@ -3881,29 +4006,7 @@ impl Simulator {
             // §13.5.2: an aliased `ref` formal's member is the actual's.
             let aliased = self.ref_alias_base_value(&base);
             if let Some(cur) = aliased.or_else(|| self.get_local_or_signal(&base)) {
-                let mut v = cur.range_select((off + w - 1) as usize, off as usize);
-                // §7.2.1: the slice is a raw bit pattern — re-stamp the
-                // member's DECLARED signedness (`int s` in a packed struct
-                // printed as unsigned without this).
-                if let Some(field) = name.strip_prefix(&format!("{}.", base)) {
-                    if w == 64 && self.union_real_member(&base, field) {
-                        return Some(Self::union_real_read(v));
-                    }
-                    if self.struct_member_signed(&base, field) {
-                        v.is_signed = true;
-                    }
-                    // §7.2.1: a 2-state member of a 4-state struct reads
-                    // its x/z bits as 0.
-                    if v.has_xz()
-                        && !self.mixed_packed_vars.is_empty()
-                        && self.packed_member_two_state(&base, field)
-                    {
-                        let signed = v.is_signed;
-                        v = v.to_two_state();
-                        v.is_signed = signed;
-                    }
-                }
-                return Some(v);
+                return Some(self.packed_leaf_value(name, &base, &cur, off, w));
             }
         }
         if self.has_any_assoc_tables()
@@ -4810,6 +4913,18 @@ impl Simulator {
         {
             return self.obj_rng.get_mut(&h).unwrap();
         }
+        // Unseeded object: draw from the object's own default stream (§18.14.1)
+        // so sibling objects stay isolated, while still letting an explicitly
+        // seeded enclosing object (`obj_rng`) govern its nested members.
+        if let Some(h) = self
+            .obj_rng_stack
+            .iter()
+            .rev()
+            .copied()
+            .find(|h| self.obj_default_rng.contains_key(h))
+        {
+            return self.obj_default_rng.get_mut(&h).unwrap();
+        }
         // No private stream — fall through to the calling process's stream.
         self.process_rng(self.current_pid)
     }
@@ -4867,7 +4982,10 @@ impl Simulator {
                 let existing = if is_process {
                     self.proc_rng.get(&key).copied()
                 } else {
-                    self.obj_rng.get(&key).copied()
+                    self.obj_rng
+                        .get(&key)
+                        .or_else(|| self.obj_default_rng.get(&key))
+                        .copied()
                 };
                 let stream = existing.unwrap_or_else(|| {
                     if is_process { *self.process_rng(key) } else { *self.cur_rng() }
@@ -5977,7 +6095,7 @@ impl Simulator {
     /// Record a local's declared shape under its storage name: a per-call
     /// key (`@l#n`) replaces any earlier one; a bare name never overrides a
     /// same-named module-scope collection's own shape.
-    fn register_local_shape(&mut self, name: &str, shape: CollShape) {
+    pub(super) fn register_local_shape(&mut self, name: &str, shape: CollShape) {
         // A one-dimensional local (`int q[$]`) has no rows to type.
         if shape.dims.len() < 2 {
             return;
@@ -6164,6 +6282,9 @@ impl Simulator {
             self.deferred_collection_cleanup.insert(key.to_string());
             return;
         }
+        if self.parked_members.remove(key).is_some() {
+            return;
+        }
         if let Some(owner) = super::heap_gc::StorageOwner::of(key) {
             self.signals.release_storage_owner(owner);
             self.widths.release_storage_owner(owner);
@@ -6286,6 +6407,24 @@ impl Simulator {
         {
             return false;
         }
+        let mut save = self.read_queue_local(name, take);
+        // §6.21: the activation's own members are set aside while its process
+        // does not run (`park_struct_members`).
+        if name.contains('.') {
+            save.owner = Some(format!("@{name}#{}", self.next_dyn_id));
+            self.next_dyn_id += 1;
+            self.has_member_owners = true;
+        }
+        let mut key = self.queue_name_pool.pop().unwrap_or_default();
+        key.clear();
+        key.push_str(name);
+        self.queue_frame_saves.last_mut().unwrap().push((key, save));
+        true
+    }
+
+    /// The storage and registration of the collection `name`, for
+    /// `write_queue_local`; `take` moves the registrations out.
+    fn read_queue_local(&mut self, name: &str, take: bool) -> QueueLocalSave {
         let mut size_key = std::mem::take(&mut self.queue_key_scratch);
         size_key.clear();
         size_key.push_str(name);
@@ -6300,7 +6439,8 @@ impl Simulator {
         }
         self.queue_key_scratch = size_key;
         let (shape, rows) = self.member_rows_save(name, &signals);
-        let save = if take {
+        let cells = self.member_cells_save(name);
+        if take {
             QueueLocalSave {
                 signals,
                 arrays_entry: class_metadata!(self.module.arrays, remove(name)),
@@ -6313,6 +6453,9 @@ impl Simulator {
                 assoc_table: class_metadata!(self.assoc_tables, remove(name)),
                 shape,
                 rows,
+                cells,
+                run: None,
+                owner: None,
             }
         } else {
             QueueLocalSave {
@@ -6327,13 +6470,11 @@ impl Simulator {
                 assoc_table: self.assoc_tables.get(name).cloned(),
                 shape,
                 rows,
+                cells,
+                run: None,
+                owner: None,
             }
-        };
-        let mut key = self.queue_name_pool.pop().unwrap_or_default();
-        key.clear();
-        key.push_str(name);
-        self.queue_frame_saves.last_mut().unwrap().push((key, save));
-        true
+        }
     }
 
     /// §7.4.5: the shape and rows `save_queue_local` keeps for a struct member
@@ -6361,6 +6502,79 @@ impl Simulator {
             })
             .collect();
         (Some(shape), rows)
+    }
+
+    /// The first signal-table cell of the module variable's struct member
+    /// `name` (`v.q`) and its highest index: the elaborator gives such a queue
+    /// or dynamic array cells for its first elements.
+    fn member_cells(&self, name: &str) -> Option<(usize, u64)> {
+        if !name.contains('.') || !self.has_dynamic_array(name) {
+            return None;
+        }
+        match self.array_first_id.get(name) {
+            Some(&(first, 0, hi)) if !is_packed_id(first) && hi >= 0 => Some((first, hi as u64)),
+            _ => None,
+        }
+    }
+
+    /// §7.2, §13.5: the elements `save_queue_local` keeps for a struct member
+    /// whose elements are in the signal table.
+    fn member_cells_save(&self, name: &str) -> Option<Vec<Value>> {
+        let (first, hi) = self.member_cells(name)?;
+        let n = self.get_queue_size(name).min(hi + 1) as usize;
+        Some(self.signal_table[first..first + n].to_vec())
+    }
+
+    /// Put back what `member_cells_save` kept. `used` is the callee's size: its
+    /// further elements are emptied.
+    fn restore_member_cells(
+        &mut self,
+        name: &str,
+        cells: Vec<Value>,
+        used: u64,
+        size: Value,
+        wake: bool,
+    ) {
+        let Some(&(first, _, hi)) = self.array_first_id.get(name) else {
+            return;
+        };
+        let kept = cells.len();
+        for (i, v) in cells.into_iter().enumerate() {
+            self.restore_cell(first + i, v, wake);
+        }
+        for i in kept..used.min(hi as u64 + 1) as usize {
+            let id = first + i;
+            let v = Value::zero(self.signal_widths[id].max(1));
+            self.restore_cell(id, v, wake);
+        }
+        let size_key = Self::name_with_suffix(name, ".size");
+        let size_id = self.signal_name_to_id.get(size_key.as_str()).copied();
+        if let Some(id) = size_id {
+            self.restore_cell(id, size, wake);
+        }
+    }
+
+    /// `store_named_cell`; without `wake` the cell changes unseen.
+    fn restore_cell(&mut self, id: usize, mut v: Value, wake: bool) {
+        if wake {
+            self.store_named_cell(id, v);
+            return;
+        }
+        let w = self.signal_widths[id];
+        if v.width != w && w != 0 && !self.signal_is_string.get(id).copied().unwrap_or(false) {
+            v = v.resize(w);
+        }
+        if !v.is_real {
+            v.is_signed = self.signal_signed[id];
+        }
+        let (bits, xz) = v.raw_bits();
+        if let Some(slot) = self.signal_has_xz.get_mut(id) {
+            *slot = u8::from(xz != 0);
+        }
+        if let Some(slot) = self.signal_inline_bits.get_mut(id) {
+            *slot = [bits, xz];
+        }
+        self.signal_table[id] = v;
     }
 
     /// Put back what `member_rows_save` kept, in place of the callee's.
@@ -6511,7 +6725,6 @@ impl Simulator {
         // The popped frame is owned, so iterating it holds no borrow of
         // `self`.
         let mut frame = frame;
-        let mut size_key = std::mem::take(&mut self.queue_key_scratch);
         for (name, save) in frame.drain(..) {
             if save.width_only {
                 match save.width {
@@ -6530,98 +6743,28 @@ impl Simulator {
                 }
                 continue;
             }
-            size_key.clear();
-            size_key.push_str(&name);
-            size_key.push_str(".size");
-            if self.has_coll_rows && name.contains('.') {
-                self.drop_seq_rows(&name);
-            }
-            for k in self.sig_elem_keys(&name) {
-                self.sig_remove(&k);
-            }
-            self.sig_remove(&size_key);
-            // Restore the caller's collection registration AND signals. A
-            // nested method that declared a local of the same name (e.g. its
-            // own `int p`) removed the caller's queue from `module.*`; without
-            // restoring it, the caller's subsequent queue operations
-            // (`delete`, element reads, `.size` fallbacks) silently no-op.
-            let QueueLocalSave {
-                signals,
-                arrays_entry,
-                was_dynamic,
-                was_descending,
-                queue_max,
-                width,
-                assoc_entry,
-                width_only: _,
-                assoc_table,
-                shape,
-                rows,
-            } = save;
-            if self.has_coll_rows && name.contains('.') {
-                self.restore_member_rows(&name, shape, rows);
-            }
-            for (k, v) in signals {
-                self.sig_insert(k, v);
-            }
-            match arrays_entry {
-                Some(entry) => {
-                    class_metadata!(self.module.arrays, insert(name.clone(), entry));
+            if let Some(owner) = &save.owner {
+                // A fork child still running keeps the activation's members.
+                let shared = self.fork_capture_refs.contains_key(owner);
+                if shared {
+                    self.deferred_collection_cleanup.insert(owner.clone());
                 }
-                None => {
-                    class_metadata!(self.module.arrays, remove(&name));
-                }
-            }
-            if was_dynamic {
-                class_metadata!(self.module.dynamic_arrays, insert(name.clone()));
-            } else {
-                class_metadata!(self.module.dynamic_arrays, remove(&name));
-            }
-            if was_descending {
-                class_metadata!(self.module.descending_arrays, insert(name.clone()));
-            } else {
-                class_metadata!(self.module.descending_arrays, remove(&name));
-            }
-            match queue_max {
-                Some(m) => {
-                    class_metadata!(self.module.queue_max_sizes, insert(name.clone(), m));
-                }
-                None => {
-                    class_metadata!(self.module.queue_max_sizes, remove(&name));
-                }
-            }
-            match width {
-                Some(w) => match self.widths.get_mut(name.as_str()) {
-                    Some(slot) => *slot = w,
-                    None => {
-                        self.widths.insert(name.clone(), w);
+                if self.parked_members.contains_key(owner) {
+                    if !shared {
+                        self.parked_members.remove(owner);
                     }
-                },
-                None => {
-                    self.widths.remove(&name);
+                    continue;
+                }
+                if shared {
+                    let own = self.read_queue_local(&name, false);
+                    self.parked_members.insert(owner.clone(), own);
                 }
             }
-            match assoc_entry {
-                Some(k) => {
-                    class_metadata!(self.module.associative_arrays, insert(name.clone(), k));
-                }
-                None => {
-                    class_metadata!(self.module.associative_arrays, remove(&name));
-                }
-            }
-            match assoc_table {
-                Some(t) => {
-                    class_metadata!(self.assoc_tables, insert(name.clone(), t));
-                }
-                None => {
-                    class_metadata!(self.assoc_tables, remove(&name));
-                }
-            }
+            self.write_queue_local(&name, save, true);
             if self.queue_name_pool.len() < 64 {
                 self.queue_name_pool.push(name);
             }
         }
-        self.queue_key_scratch = size_key;
         if self.queue_save_pool.len() < 64 && frame.capacity() <= 32 {
             self.queue_save_pool.push(frame);
         }
@@ -6659,6 +6802,169 @@ impl Simulator {
                 self.cleanup_dyn_storage(key);
             }
         }
+    }
+
+    /// `read_queue_local` for a `name` that `write_queue_local` replaces next:
+    /// its storage is moved where that costs less, whatever its length.
+    fn move_queue_local(&mut self, name: &str) -> QueueLocalSave {
+        let run = self.signals.take_elem_run(name);
+        QueueLocalSave {
+            run,
+            ..self.read_queue_local(name, true)
+        }
+    }
+
+    /// Put back what `read_queue_local` kept for `name`, in place of what is
+    /// there. `wake` re-evaluates the readers of the elements that change.
+    fn write_queue_local(&mut self, name: &str, save: QueueLocalSave, wake: bool) {
+        let mut size_key = std::mem::take(&mut self.queue_key_scratch);
+        size_key.clear();
+        size_key.push_str(name);
+        size_key.push_str(".size");
+        if self.has_coll_rows && name.contains('.') {
+            self.drop_seq_rows(name);
+        }
+        let used = if save.cells.is_some() { self.get_queue_size(name) } else { 0 };
+        for k in self.sig_elem_keys(name) {
+            self.sig_remove(&k);
+        }
+        self.sig_remove(&size_key);
+        // Restore the caller's collection registration AND signals. A
+        // nested method that declared a local of the same name (e.g. its
+        // own `int p`) removed the caller's queue from `module.*`; without
+        // restoring it, the caller's subsequent queue operations
+        // (`delete`, element reads, `.size` fallbacks) silently no-op.
+        let QueueLocalSave {
+            signals,
+            arrays_entry,
+            was_dynamic,
+            was_descending,
+            queue_max,
+            width,
+            assoc_entry,
+            width_only: _,
+            assoc_table,
+            shape,
+            rows,
+            cells,
+            run,
+            owner: _,
+        } = save;
+        if self.has_coll_rows && name.contains('.') {
+            self.restore_member_rows(name, shape, rows);
+        }
+        if let Some(cells) = cells {
+            let size = signals
+                .iter()
+                .find(|(k, _)| *k == size_key)
+                .map_or_else(|| Self::int_count(cells.len() as u64), |(_, v)| v.clone());
+            self.restore_member_cells(name, cells, used, size, wake);
+        }
+        for (k, v) in signals {
+            self.sig_insert(k, v);
+        }
+        if let Some((start, items)) = run {
+            self.signals.put_elem_run(name, start, items);
+        }
+        match arrays_entry {
+            Some(entry) => {
+                class_metadata!(self.module.arrays, insert(name.to_string(), entry));
+            }
+            None => {
+                class_metadata!(self.module.arrays, remove(name));
+            }
+        }
+        if was_dynamic {
+            class_metadata!(self.module.dynamic_arrays, insert(name.to_string()));
+        } else {
+            class_metadata!(self.module.dynamic_arrays, remove(name));
+        }
+        if was_descending {
+            class_metadata!(self.module.descending_arrays, insert(name.to_string()));
+        } else {
+            class_metadata!(self.module.descending_arrays, remove(name));
+        }
+        match queue_max {
+            Some(m) => {
+                class_metadata!(self.module.queue_max_sizes, insert(name.to_string(), m));
+            }
+            None => {
+                class_metadata!(self.module.queue_max_sizes, remove(name));
+            }
+        }
+        match width {
+            Some(w) => match self.widths.get_mut(name) {
+                Some(slot) => *slot = w,
+                None => {
+                    self.widths.insert(name.to_string(), w);
+                }
+            },
+            None => {
+                self.widths.remove(name);
+            }
+        }
+        match assoc_entry {
+            Some(k) => {
+                class_metadata!(self.module.associative_arrays, insert(name.to_string(), k));
+            }
+            None => {
+                class_metadata!(self.module.associative_arrays, remove(name));
+            }
+        }
+        match assoc_table {
+            Some(t) => {
+                class_metadata!(self.assoc_tables, insert(name.to_string(), t));
+            }
+            None => {
+                class_metadata!(self.assoc_tables, remove(name));
+            }
+        }
+        self.queue_key_scratch = size_key;
+        if wake && name.contains('.') {
+            self.touch_queue(name);
+        }
+    }
+
+    /// §6.21, §13.3.1: a struct formal or local keeps its queue, dynamic and
+    /// associative members under its bare name (`v.q`), as a module variable
+    /// or another activation's struct of that name does. While its process
+    /// does not run, set them aside and put back what they shadow. `wake` when
+    /// the process ran, so readers may have seen its members.
+    pub(super) fn park_struct_members(&mut self, wake: bool) {
+        if !self.has_member_owners || self.queue_frame_saves.is_empty() {
+            return;
+        }
+        let mut frames = std::mem::take(&mut self.queue_frame_saves);
+        for (name, save) in frames.iter_mut().rev().flat_map(|f| f.iter_mut().rev()) {
+            let Some(owner) = save.owner.clone() else { continue };
+            if self.parked_members.contains_key(&owner) {
+                continue;
+            }
+            let own = self.move_queue_local(name);
+            let mut shadowed = std::mem::take(save);
+            save.owner = shadowed.owner.take();
+            self.write_queue_local(name, shadowed, wake);
+            self.parked_members.insert(owner, own);
+        }
+        self.queue_frame_saves = frames;
+    }
+
+    /// Undo `park_struct_members` for the process about to run.
+    pub(super) fn unpark_struct_members(&mut self) {
+        if self.parked_members.is_empty() || self.queue_frame_saves.is_empty() {
+            return;
+        }
+        let mut frames = std::mem::take(&mut self.queue_frame_saves);
+        for (name, save) in frames.iter_mut().flatten() {
+            let Some(own) = save.owner.as_ref().and_then(|o| self.parked_members.remove(o)) else {
+                continue;
+            };
+            let owner = save.owner.take();
+            *save = self.move_queue_local(name);
+            save.owner = owner;
+            self.write_queue_local(name, own, false);
+        }
+        self.queue_frame_saves = frames;
     }
 
     /// Whether the storage key `key` is `owner` itself or one of its rows,
@@ -7105,7 +7411,38 @@ impl Simulator {
                                 // the per-element repair can dead-end (e.g. an
                                 // ascending cross-element chain that exhausts
                                 // its headroom); a fresh seed usually escapes.
-                                let sat = self.inline_constraints_satisfied(constraints);
+                                // §18.3: the solver shall not assign a value
+                                // outside an enum variable's named constant
+                                // set. The repair passes above treat a target
+                                // as a plain integral, so `e == 2` on an enum
+                                // {A=0, B=1} "satisfies" the constraint with a
+                                // non-member; reject such an assignment here
+                                // and let the joint solver (which carries the
+                                // enum domain) decide feasibility instead.
+                                let enum_ok = targets.iter().all(|(name, lv)| {
+                                    if self.array_operand_name(lv).is_some() {
+                                        return true;
+                                    }
+                                    match self
+                                        .declared_enum_members(name)
+                                        .filter(|m| !m.is_empty())
+                                    {
+                                        Some(members) => {
+                                            let cur = self.eval_expr(lv);
+                                            let mask = if cur.width >= 64 {
+                                                u64::MAX
+                                            } else {
+                                                (1u64 << cur.width.max(1)) - 1
+                                            };
+                                            cur.to_u64().is_some_and(|v| {
+                                                members.iter().any(|m| m.1 & mask == v & mask)
+                                            })
+                                        }
+                                        None => true,
+                                    }
+                                });
+                                let sat = enum_ok
+                                    && self.inline_constraints_satisfied(constraints);
                                 if sat {
                                     satisfied = true;
                                     break;
@@ -7397,7 +7734,8 @@ impl Simulator {
                 Value::from_f64(val.to_f64())
             };
         }
-        if cell.width == 0 {
+        // §6.16: an element of a `string` array member takes the whole text.
+        if cell.width == 0 || self.member_text_overflows(elem, cell.width, val) {
             return val.clone();
         }
         let mut nv = if val.is_real {

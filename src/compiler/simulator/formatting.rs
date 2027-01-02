@@ -86,6 +86,7 @@ impl Simulator {
         for seg in &f.segs {
             match seg {
                 FmtSeg::Lit(t) => out.push_str(t),
+                FmtSeg::Scope => out.push_str(&sim.expect("method format requires a scope").m_path()),
                 // §21.2.1.2: the AST formatter's real arm — the same cores
                 // and the same field rule (zeros after the sign; spaces
                 // only for infinity and NaN, as C does).
@@ -597,8 +598,9 @@ impl Simulator {
         out
     }
 
-    /// §21.2.1.4 `%z`: the 4-state data as raw little-endian bytes — for each
-    /// 32-bit word, the bval (x/z mask) word then the aval word. VPI encoding:
+    /// §21.2.1.2 `%z`: the 4-state data as raw little-endian bytes — for each
+    /// 32-bit word, the aval word then the bval (x/z mask) word, as in an
+    /// `s_vpi_vecval` (§38.15). VPI encoding:
     /// 0=(a0,b0), 1=(a1,b0), z=(a0,b1), x=(a1,b1).
     pub(super) fn unformatted_4state(bin: &str) -> String {
         let bits: Vec<char> = bin.chars().rev().collect(); // LSB first
@@ -623,8 +625,8 @@ impl Simulator {
                     out.push(byte as char);
                 }
             };
-            word_bytes(false, &mut out); // bval word
             word_bytes(true, &mut out); // aval word
+            word_bytes(false, &mut out); // bval word
         }
         out
     }
@@ -1016,6 +1018,30 @@ impl Simulator {
         false
     }
 
+    /// §8.25: whether any class in `start_class`'s extends chain declares a
+    /// TYPE parameter. A range sized through one (`logic [$bits(TD)-1:0]`)
+    /// binds per specialization exactly like a value-parameter range, so the
+    /// width queries that defer to the per-object path for value params must
+    /// defer for type params too.
+    pub(super) fn class_chain_has_type_params(&self, start_class: &str) -> bool {
+        let mut cur = Some(start_class);
+        let mut guard = 0;
+        while let Some(cn) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(c) = self.module.classes.get(cn) else {
+                break;
+            };
+            if !c.type_param_names.is_empty() {
+                return true;
+            }
+            cur = c.extends.as_deref();
+        }
+        false
+    }
+
     /// Whether `pred` holds for a packed range of `dt`: its own packed
     /// dimensions and, for a packed struct or union, those of every member,
     /// nested structs included. A member naming a typedef counts only its
@@ -1135,7 +1161,13 @@ impl Simulator {
                 .or_default()
                 .insert(prop.to_string(), v);
         };
-        if !self.class_chain_has_value_params(decl_class) {
+        // §8.25: a chain parameterized only by TYPE parameters sizes ranges
+        // dynamically too (`logic [$bits(TD)-1:0]`), so the gate passes for
+        // those; the per-property `is_dyn` classification below still rejects
+        // every property whose ranges fold statically.
+        if !self.class_chain_has_value_params(decl_class)
+            && !self.class_chain_has_type_params(decl_class)
+        {
             note(false);
             return None;
         }
@@ -1186,12 +1218,20 @@ impl Simulator {
         let names = self.instance_value_param_names(decl_class);
         let values: Vec<Option<&Value>> =
             names.iter().map(|n| inst.get_unslotted_prop(n)).collect();
-        if values.iter().all(Option::is_none) {
+        // §8.25: a TYPE parameter enters the same way, bound to a value whose
+        // width is the concrete type this object's specialization selects —
+        // `$bits(TD)` then folds against the binding (mirroring
+        // `resolve_prop_packed_width`'s overlay).
+        let type_param_widths = self.instance_type_param_widths(handle);
+        if values.iter().all(Option::is_none) && type_param_widths.is_empty() {
             return None;
         }
         let key = {
             let cache = self.spec_prop_width_cache.borrow();
-            let key = std::hash::BuildHasher::hash_one(cache.hasher(), (decl_class, prop, &values));
+            let key = std::hash::BuildHasher::hash_one(
+                cache.hasher(),
+                (decl_class, prop, &values, &type_param_widths),
+            );
             let hit = cache.get(&key).and_then(|rows| {
                 rows.iter().find(|row| {
                     row.class == decl_class
@@ -1201,6 +1241,7 @@ impl Simulator {
                             .iter()
                             .map(Option::as_ref)
                             .eq(values.iter().copied())
+                        && row.type_param_widths == type_param_widths
                 })
             });
             if let Some(row) = hit {
@@ -1208,11 +1249,14 @@ impl Simulator {
             }
             key
         };
-        let params: HashMap<String, Value> = names
+        let mut params: HashMap<String, Value> = names
             .iter()
             .zip(&values)
             .filter_map(|(n, v)| Some((n.clone(), (*v)?.clone())))
             .collect();
+        for (tp, w) in &type_param_widths {
+            params.insert(tp.clone(), Value::from_u64(u64::from(*w), *w));
+        }
         // The instance carries only the CLASS parameters. A range that also
         // references an enclosing-scope parameter (`bit [W+MW-1:0]`) cannot be
         // fully evaluated here, and `resolve_type_width` SKIPS a dimension it
@@ -1255,6 +1299,7 @@ impl Simulator {
                 class: decl_class.to_string(),
                 prop: prop.to_string(),
                 params: values.into_iter().map(Option::<&Value>::cloned).collect(),
+                type_param_widths,
                 width: out,
             });
         out
@@ -1277,20 +1322,25 @@ impl Simulator {
         // §8.14: a hidden base property has a qualified storage key.
         let storage_prop = prop;
         let (class_name, prop) = prop.rsplit_once("::").unwrap_or((class_name, prop));
+        let cid = self.exact_class_meta_id(class_name)?;
+        let cid_idx = cid as usize;
         let memo = self
             .prop_width_memo
             .borrow()
-            .get(class_name)
+            .get(cid_idx)
+            .and_then(|o| o.as_ref())
             .and_then(|m| m.get(prop))
             .copied();
         let fixed = match memo {
             Some(v) => v,
             None => {
                 let v = self.class_prop_width_fixed(class_name, prop);
-                self.prop_width_memo
-                    .borrow_mut()
-                    .entry(class_name.to_string())
-                    .or_default()
+                let mut cache = self.prop_width_memo.borrow_mut();
+                if cache.len() <= cid_idx {
+                    cache.resize_with(cid_idx + 1, || None);
+                }
+                cache[cid_idx]
+                    .get_or_insert_with(HashMap::default)
                     .insert(prop.to_string(), v);
                 v
             }
@@ -1463,6 +1513,142 @@ impl Simulator {
         }
     }
 
+    /// §7.4.1: the packed dimensions that place a select of each property of
+    /// `class_name` (`MethodAdmission::instance_field_dims`). Listed without
+    /// dimensions is what a select cannot be placed in from them alone: a
+    /// range that names a class parameter (§8.25) and a static property. A
+    /// property whose bits count from 0 is then left out, unless it has more
+    /// than one unpacked dimension: it needs none.
+    pub(super) fn class_prop_select_dims(
+        &self,
+        class_name: &str,
+    ) -> HashMap<String, super::bytecode::FieldDims> {
+        let mut out = HashMap::default();
+        // §8.13: inherited properties too, each from the class declaring it.
+        for (prop, (owner, cd)) in self.prop_owners(class_name).iter() {
+            let Some(sig) = cd.properties.get(prop) else {
+                continue;
+            };
+            // §6.12, §6.16: neither has packed dimensions.
+            if sig.is_real || cd.string_properties.contains(prop) {
+                continue;
+            }
+            // §7.4.5: all unpacked indices come before the packed ones. A
+            // fixed array of queues (`a[2][$]`) lists only the fixed ones.
+            let unpacked = if let Some((dims, ..)) = cd.array_of_coll_properties.get(prop) {
+                dims.len() + 1
+            } else if let Some((dims, _)) = cd.array_nd_properties.get(prop) {
+                dims.len()
+                // Other nests, such as a queue of queues (§7.10).
+            } else if let Some(shape) = cd.prop_coll_shapes.get(prop) {
+                shape.dims.len()
+            } else {
+                usize::from(
+                    cd.array_properties.contains_key(prop)
+                        || cd.queue_properties.contains_key(prop)
+                        || cd.assoc_properties.contains_key(prop),
+                )
+            };
+            // A typedef of an array or queue hides how many indices it takes.
+            if let Some(dt) = self.class_prop_decl_type(cd, prop)
+                && (unpacked != 0 || !self.type_is_unpacked_collection(dt))
+            {
+                // §8.25, §23.9: a parameter of the class or of a scope around
+                // it hides the design's constant of that name.
+                let parameters = self.class_parameter_scopes(owner).iter().any(|scope| {
+                    let class = self.module.classes.get(*scope);
+                    class.is_some_and(|c| !c.param_order.is_empty() || !c.param_defaults.is_empty())
+                });
+                let fixed = !parameters || self.class_prop_width_fixed(class_name, prop).is_some();
+                let place = fixed
+                    && !cd.static_properties.contains(prop)
+                    && !cd.array_of_coll_properties.contains_key(prop)
+                    && !cd.prop_coll_shapes.contains_key(prop);
+                self.type_select_dims(dt, prop.clone(), unpacked, place, &mut out);
+                // §6.20.3: the receiver's specialization says what type it is.
+                if let DataType::TypeReference {
+                    name, dimensions, ..
+                } = dt
+                    && dimensions.is_empty()
+                    && !name.has_scope()
+                    && cd.type_param_names.contains(&name.name.name)
+                {
+                    let field = super::bytecode::FieldDims {
+                        unpacked,
+                        packed: None,
+                        two_state: false,
+                        signed: false,
+                        signed_elem: None,
+                        type_param: Some(format!("{owner}::{}", name.name.name)),
+                    };
+                    out.insert(prop.clone(), field);
+                }
+            }
+        }
+        out
+    }
+
+    /// The entry of `class_prop_select_dims` for a value of the type `dt`
+    /// named `path`, and those of its members when it is a structure. `place`:
+    /// its dimensions are the same in every object.
+    fn type_select_dims(
+        &self,
+        dt: &DataType,
+        path: String,
+        unpacked: usize,
+        place: bool,
+        out: &mut HashMap<String, super::bytecode::FieldDims>,
+    ) {
+        let params = &self.module.parameters;
+        let width = |dt: &DataType| {
+            crate::elaborate::resolve_type_width(dt, Some(params), Some(&self.module.typedefs))
+        };
+        let types = &self.module.typedef_types;
+        let total = width(dt);
+        let bits = |dims: &Vec<(i64, i64)>| {
+            dims.iter()
+                .try_fold(1u64, |n, &(l, r)| n.checked_mul(l.abs_diff(r) + 1))
+        };
+        // §6.18: a range that did not resolve shows as another total width.
+        let packed = self
+            .packed_dims_in(dt, params, false, 1)
+            .filter(|dims| place && bits(dims) == Some(u64::from(total)));
+        // Known, or needed and not known; the rest stays out.
+        if packed.is_some() || unpacked > 1 || super::bytecode::select_needs_dims(dt, types) {
+            let field = super::bytecode::FieldDims {
+                unpacked,
+                packed,
+                two_state: crate::elaborate::is_type_two_state_resolved(dt, types),
+                signed: crate::elaborate::is_type_signed_resolved(dt, types),
+                signed_elem: super::bytecode::signed_named_packed_elem_depth(dt, types),
+                type_param: None,
+            };
+            out.insert(path.clone(), field);
+        }
+        let DataType::Struct(su) = self.resolve_dt_ref(dt) else {
+            return;
+        };
+        // An element of an unpacked array of structures is not a path.
+        if unpacked != 0 || !su.dimensions.is_empty() || width(&DataType::Struct(su.clone())) != total
+        {
+            return;
+        }
+        // §7.2: each member is a path of its own.
+        for m in &su.members {
+            // No packed select starts at an array or a queue.
+            if self.type_is_unpacked_collection(&m.data_type) {
+                continue;
+            }
+            // §7.2.1: the walk over a chain counts no indices inside the path,
+            // so the members of an array's elements are listed, not placed.
+            for d in &m.declarators {
+                let path = format!("{path}.{}", d.name.name);
+                let unpacked = d.dimensions.len();
+                self.type_select_dims(&m.data_type, path, unpacked, place && unpacked == 0, out);
+            }
+        }
+    }
+
     /// `class_prop_width_impl`'s answer when it cannot depend on the instance
     /// (the class tables are fixed at run time): `Some(answer)`, or `None`
     /// for a type-parameter-typed property or a packed range sized by a
@@ -1531,7 +1717,10 @@ impl Simulator {
                         || crate::elaborate::const_eval_i64_with_params(r, None).is_none()
                 })
         });
-        if has_param_dims && self.class_chain_has_value_params(cn.as_str()) {
+        if has_param_dims
+            && (self.class_chain_has_value_params(cn.as_str())
+                || self.class_chain_has_type_params(cn.as_str()))
+        {
             return None;
         }
         if resolved_typedef
@@ -1861,7 +2050,7 @@ impl Simulator {
     pub(super) fn collect_class_real_props(module: &ElaboratedModule) -> HashSet<String> {
         let mut out = HashSet::default();
         for cd in module.classes.values() {
-            for (name, dt) in &cd.property_types {
+            for (name, dt) in cd.property_types.iter() {
                 let real = match dt {
                     DataType::TypeReference { name: tn, .. } => {
                         cd.type_param_names.iter().any(|t| *t == tn.name.name)
@@ -2048,6 +2237,7 @@ impl Simulator {
             || !self.local_stack.is_empty();
         let key = format!("{}.{}", vname, prop);
         if in_method {
+            self.null_deref_errors += 1;
             if self.reported_null_derefs.insert(key.clone()) {
                 let m = format!(
                     "[xezim][error] null object dereference: '{}' read through \

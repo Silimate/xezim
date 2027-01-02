@@ -440,11 +440,11 @@ endmodule
     }
 }
 
-/// §6.20, §11.3.5: a parameter of the module is a constant beside a call with
-/// effects, so a function with one such call inlines; one that also reads the
-/// variable which the call writes stays with the interpreter.
+/// §6.20, §11.3.5: a parameter of the module beside a call with effects counts
+/// like a variable of the module. So `int'(lone(4))` stays with the interpreter;
+/// the other three are whole right-hand sides or operands that always inlined.
 #[test]
-fn a_call_beside_a_module_parameter_inlines() {
+fn a_call_beside_a_module_parameter_keeps_its_value() {
     let src = r#"module top;
   parameter int STEP = 3;
   localparam logic [7:0] BIAS = 8'hf0;

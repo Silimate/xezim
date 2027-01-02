@@ -141,6 +141,8 @@ impl<'a> BytecodeCompiler<'a> {
         if strict_ok && !self.register_overflow && !unresolved {
             self.bail_reason = saved_reason;
             self.register_overflow = saved_overflow;
+            // Nothing after the statement reads its registers, so the next one
+            // may take them again. Short blocks keep their numbering.
             if start_reg >= reuse_registers_from() && self.leaves_no_register(stmt) {
                 self.peak_reg = self.peak_reg.max(self.next_reg);
                 self.next_reg = start_reg;

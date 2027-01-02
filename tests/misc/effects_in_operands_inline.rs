@@ -71,7 +71,7 @@ const SRC: &str = r#"module top;
     calls = calls + d;
     return calls;
   endfunction
-  logic [63:0] d; logic [7:0] b, mem [0:7]; logic [31:0] q; int x; longint y; logic k; int i;
+  logic [63:0] d; logic [7:0] b, mem [0:7]; logic [31:0] q; int x; longint y; logic k = 0; int i;
   logic signed [15:0] sg; logic [4:0] n5; int z;
   always @(k) begin
     x = int'(chk(y, 0, 20, "cast.vhd", 1));
@@ -89,19 +89,20 @@ const SRC: &str = r#"module top;
   always @(k) #2 $display("CHECK x=%0d n5=%0d b=%h q=%h sg=%0d z=%0d m=%h d=%h i=%0d calls=%0d fails=%0d last=%s",
      x, n5, b, q, sg, z, mem[x[2:0]], d, i, calls, fails, last);
   initial begin
-    k = 0; calls = 0; fails = 0; i = 0; d = 64'h0123_4567_89ab_cdef; y = 0;
+    #1 calls = 0; fails = 0; i = 0; d = 64'h0123_4567_89ab_cdef; y = 0; k = 1;
     for (int t = 0; t < 8; t++) begin
       #5 y = (t * 7) % 23 - (t == 5 ? 30 : 0);
       if (t == 6) d[9:4] = 6'bx01z1x;
-      k = (t % 2 == 0) ? 1'b1 : 1'b0;
-      if (t == 0) k = 1;
+      k = ~k;
     end
     #5 $finish;
   end
 endmodule
 "#;
 
-/// Worked out by hand from the order of the calls.
+/// Worked out by hand from the order of the calls. Verilator prints the same,
+/// but for the x digits, which it doesn't have. (For that comparison the `z`
+/// has to be a 1: it makes Verilator drive `d` as a tri-state net.)
 const EXPECTED: &[&str] = &[
     "CHECK fail if.vhd:5: 0 not in 1 to 9",
     "CHECK x=0 n5=1 b=ef q=0406d5a5 sg=106 z=215 m=6f d=0123456789abcd00 i=0 calls=114 fails=1 last=if.vhd",
@@ -199,6 +200,11 @@ endmodule
 /// the interpreter and prints what it did. One call beside literals compiles,
 /// and runs once also in the base of a part-select (§11.5.1), where the
 /// interpreter repeated it.
+///
+/// Verilator prints the same lines, except where the order is open and it goes
+/// from left to right: trace 12 for "two parts", 45 for "cast on the right",
+/// 786 for "inner call" and 41 for "one string", and the variable read after
+/// the call in "part and read" (773) and "element read" (248). Both are right.
 #[test]
 fn calls_in_arguments_keep_their_order() {
     let src = r#"

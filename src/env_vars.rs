@@ -1263,6 +1263,10 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Scheduling: 1 examines every parked @(...) waiter and stops on one the waiter index would have skipped although its signal changed",
     ),
     (
+        "XEZIM_WAKE_ORDER",
+        "Scheduling: the order in which processes waiting for the same event with @ resume (§4.7): fifo as they began to wait, lifo the last one first (default fifo)",
+    ),
+    (
         "XEZIM_XZ_STATS",
         "Print X/Z-bit population statistics for the signal table",
     ),

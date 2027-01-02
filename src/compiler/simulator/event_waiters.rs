@@ -62,6 +62,19 @@ struct SigWatchers {
     seqs: Vec<u64>,
 }
 
+impl SigWatchers {
+    /// Waiters that left stay listed until their signal is written; on one
+    /// that never is, drop them once they outnumber the rest.
+    fn purge(&mut self, entries: &BTreeMap<u64, ParkedWaiter>) {
+        if self.seqs.len() >= 16 && self.seqs.len() > 2 * self.live as usize {
+            // One that came back (`park_event_waiter_at`) is listed twice.
+            self.seqs.sort();
+            self.seqs.dedup();
+            self.seqs.retain(|q| entries.contains_key(q));
+        }
+    }
+}
+
 /// How a drain finds a parked waiter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaiterClass {
@@ -246,11 +259,9 @@ impl EventWaiters {
         }
         for id in Self::term_ids(w) {
             let s = self.sigs.entry(id).or_default();
-            // Waiters that left stay listed until their signal is written;
-            // on one that never is, drop them once they outnumber the rest.
-            if !self.draining && s.seqs.len() >= 16 && s.seqs.len() > 2 * s.live as usize {
-                let entries = &self.entries;
-                s.seqs.retain(|q| entries.contains_key(q));
+            // While a drain holds `entries` every waiter would look gone.
+            if !self.draining {
+                s.purge(&self.entries);
             }
             if s.live == 0 && s.cond_live == 0 {
                 s.live_pos = self.live_signals.len();
@@ -384,10 +395,11 @@ impl EventWaiters {
         }
     }
 
-    /// Park `w`; `class` as `Simulator::waiter_class` judged it.
-    fn insert(&mut self, w: EventWaiter, class: WaiterClass, nsig: usize) -> u64 {
-        let seq = self.next;
-        self.next += 1;
+    /// Park `w`, in the place `at` it had before if given; `class` as
+    /// `Simulator::waiter_class` judged it.
+    fn insert(&mut self, w: EventWaiter, class: WaiterClass, nsig: usize, at: Option<u64>) -> u64 {
+        let seq = at.unwrap_or(self.next);
+        self.next = self.next.max(seq + 1);
         if !is_intra_nba_pid(w.pid) {
             *self.by_pid.entry(w.pid).or_default() += 1;
         }
@@ -398,6 +410,50 @@ impl EventWaiters {
         }
         self.entries.insert(seq, ParkedWaiter { w, class });
         seq
+    }
+
+    /// Waiter `seq` counts its events (`repeat (n) @(...)`) and has used one
+    /// up: it goes behind every other one, as if its process had run and
+    /// waited again. Nothing to do when it is the last, or gone.
+    pub(super) fn renew(&mut self, seq: u64) {
+        if self.last_seq() == Some(seq) {
+            return;
+        }
+        let Some(p) = self.entries.remove(&seq) else {
+            return;
+        };
+        let new = self.next;
+        self.next += 1;
+        // List it under its new number wherever a drain looks for it. The old
+        // number may stay in a signal's list: no entry has it any more.
+        if p.indexed() {
+            for id in Self::term_ids(&p.w) {
+                if let Some(s) = self.sigs.get_mut(&id) {
+                    s.purge(&self.entries);
+                    s.seqs.push(new);
+                }
+            }
+        } else {
+            self.cons.remove(&seq);
+            self.cons.insert(new);
+        }
+        self.entries.insert(new, p);
+    }
+
+    /// The process `pid` stands for in a list of woken ones: for a turn of
+    /// `renew` the one whose waiter takes it.
+    pub(super) fn woken_pid(&self, pid: usize, cont: &ProcCont) -> usize {
+        if pid != RENEW_PID {
+            return pid;
+        }
+        self.entries
+            .get(&cont.renewed_seq())
+            .map_or(pid, |p| p.w.pid)
+    }
+
+    /// The waiter that parked last.
+    pub(super) fn last_seq(&self) -> Option<u64> {
+        self.entries.last_key_value().map(|(&seq, _)| seq)
     }
 
     fn remove_seq(&mut self, seq: u64) -> Option<EventWaiter> {
@@ -520,7 +576,7 @@ impl<'de> serde::Deserialize<'de> for EventWaiters {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut waiters = Self::default();
         for w in Vec::<EventWaiter>::deserialize(d)? {
-            waiters.insert(w, WaiterClass::Unhooked, 0);
+            waiters.insert(w, WaiterClass::Unhooked, 0, None);
         }
         waiters.scan_all = true;
         Ok(waiters)
@@ -715,11 +771,17 @@ impl Simulator {
 
     /// Park `w` on its event control.
     pub(super) fn park_event_waiter(&mut self, w: EventWaiter) {
+        self.park_event_waiter_at(w, None);
+    }
+
+    /// `park_event_waiter`, in the place `at` the waiter had before if given.
+    /// Returns its sequence number.
+    pub(super) fn park_event_waiter_at(&mut self, w: EventWaiter, at: Option<u64>) -> u64 {
         let class = self.waiter_class(&w);
         let nsig = self.signal_table.len();
-        let seq = self.event_waiters.insert(w, class, nsig);
+        let seq = self.event_waiters.insert(w, class, nsig, at);
         if class != WaiterClass::Indexed {
-            return;
+            return seq;
         }
         // An indexed waiter is skipped until one of its signals is written,
         // which is only right from a baseline that is the current value.
@@ -735,6 +797,7 @@ impl Simulator {
         for id in stale {
             self.event_waiters.queue_drain(id);
         }
+        seq
     }
 
     /// Examine one parked waiter for a drain and account for its leaving
@@ -749,7 +812,7 @@ impl Simulator {
         ranks: &mut Vec<u8>,
     ) -> bool {
         self.prof_waiter_iters += 1;
-        if self.examine_event_waiter(&mut p.w, conts, ranks) {
+        if self.examine_event_waiter(seq, &mut p.w, conts, ranks) {
             if p.class == WaiterClass::Unhooked {
                 p.class = self.waiter_class(&p.w);
                 if p.class == WaiterClass::Indexed {
@@ -873,19 +936,30 @@ impl Simulator {
         // (§4.7), but the reference simulator wakes the LAST-armed waiter
         // first — and this campaign matches the reference's observable
         // ordering so differential runs stay comparable. Registration order
-        // is FIFO; reverse to LIFO at the single hand-off point.
-        triggered_conts.reverse();
+        // is FIFO; reverse to LIFO at the single hand-off point, unless
+        // `XEZIM_WAKE_ORDER=fifo` keeps it.
+        if !self.wake_fifo {
+            triggered_conts.reverse();
+        }
         // §4.4/§10.3: a continuous assignment's update is its own active
         // event, so a net it drives changes — and wakes its waiters — only
         // after every waiter of its source has been scheduled. Order the
-        // wakeups by scheduling depth (`build_sig_wake_rank`), keeping LIFO
-        // within a depth.
+        // wakeups by scheduling depth (`build_sig_wake_rank`), keeping
+        // that order within a depth.
         if !ranks.is_empty() {
             self.order_wakeups_by_rank(&mut triggered_conts, ranks);
         }
         if !early.is_empty() {
             // Woken by an earlier trigger in this slot: they resume first.
             triggered_conts.splice(0..0, early);
+        }
+        // With no process before them, these have their turn now.
+        let turns = triggered_conts
+            .iter()
+            .take_while(|c| c.0 == RENEW_PID)
+            .count();
+        for (_, turn) in triggered_conts.drain(..turns) {
+            self.event_waiters.renew(turn.renewed_seq());
         }
         triggered_conts
     }

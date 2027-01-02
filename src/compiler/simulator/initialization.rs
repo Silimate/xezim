@@ -6759,6 +6759,7 @@ impl Simulator {
             waiter_index_shadow: std::env::var("XEZIM_WAITER_INDEX_SHADOW")
                 .map(|v| v != "0" && !v.is_empty())
                 .unwrap_or(false),
+            wake_fifo: wake_fifo(),
             instance_event_waiters: InstanceEventWaiters::default(),
             late_resume_epoch: 0,
             fe_trusted_types: HashSet::default(),

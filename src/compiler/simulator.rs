@@ -399,7 +399,9 @@ thread_local! {}
 // a27c: a26c, a270 and a275 together.
 // a27d: a constant part-select store to a local compiles at any width (§11.5.1).
 // a27f: a27c and a27d together.
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a27f;
+// a283: a function of the top module reads the module's integral parameters as constants (§6.20).
+// a28a: a27f and a283 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a28a;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -456,10 +458,16 @@ const INTRA_RELEASE_MARKER: &str = "$__xz_intra_release";
 /// so concurrent `a <= @(obj.prop) b` waiters keep distinct gate-map keys.
 const INTRA_NBA_PID: usize = usize::MAX;
 const INTRA_NBA_PID_MIN: usize = usize::MAX - (1 << 30);
+/// Sentinel pid, next to those, of a turn `EventWaiters::renew` takes among
+/// the processes one event woke. It is no process: the turn only moves a
+/// counted waiter (`repeat (n) @(...)`) that used up an event to its new place.
+const RENEW_PID: usize = INTRA_NBA_PID_MIN - 1;
 
+/// A pid that stands for no process: one of those above, `RENEW_PID` included,
+/// so that nothing keeps per-process state for it.
 #[inline]
 pub(super) fn is_intra_nba_pid(pid: usize) -> bool {
-    pid >= INTRA_NBA_PID_MIN
+    pid >= RENEW_PID
 }
 /// Internal `$__xz_vc_changed(idx, expr)`: true once `expr` differs from the
 /// value stashed in `Simulator::vc_saved[idx]` when a value-change event
@@ -1006,7 +1014,9 @@ macro_rules! write_sig {
 // s49: s39, s3d and s42 together.
 // §11.5.1: a constant part-select store to a local compiles at any width (s4a).
 // s4c: s49 and s4a together.
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs4c";
+// §6.20: a function of the top module reads the module's integral parameters as constants (s50).
+// s56: s4c and s50 together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs56";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -2136,9 +2146,8 @@ pub struct Simulator {
     /// §9.4.2.3/§14.13: clocking-event waiters (`@(cb iff g)`) whose edge
     /// fired this slot but whose `iff` guard is judged only once the block
     /// has sampled — the clocking event, and so its guard, occurs after the
-    /// clockvars update. Each entry holds the waiter and the guard of the
-    /// term that fired; see `resolve_deferred_clocking_guards`.
-    deferred_clocking_guarded: PidIndexedVec<(EventWaiter, Rc<Expression>)>,
+    /// clockvars update. See `resolve_deferred_clocking_guards`.
+    deferred_clocking_guarded: PidIndexedVec<HeldClockingWaiter>,
     /// LRM §4.4 "reactive region" — drained AFTER the observed region
     /// has fired and BEFORE the postponed region runs. In a strict LRM
     /// implementation this hosts `program`-block procedural code so a
@@ -4924,6 +4933,8 @@ pub struct Simulator {
     /// `XEZIM_WAITER_INDEX_SHADOW=1`: examine every waiter anyway and stop
     /// on one the index would have skipped although its signal moved.
     waiter_index_shadow: bool,
+    /// `XEZIM_WAKE_ORDER=fifo`: a drain wakes the first-parked waiter first.
+    wake_fifo: bool,
     /// Processes parked on a class-field named event (`@m_event` inside a
     /// method on `this`). Woken directly by `fire_instance_event` when the
     /// matching `->m_event` runs; see `InstanceEventWaiter`.

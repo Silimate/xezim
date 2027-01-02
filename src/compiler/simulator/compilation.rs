@@ -1998,6 +1998,11 @@ impl Simulator {
         self.snapshot_edge_signals_full();
         self.hold_time0_effect_entries();
         self.in_pre_process_settle = true;
+        // The processes armed below keep the wake rank they get here, so under
+        // `fifo` it is the one their later waits get.
+        if self.wake_fifo {
+            self.build_sig_wake_rank();
+        }
         // §9.2.2.1: a plain leading event control only parks its process.
         // Arm it before the structural settle, so the first transition can
         // wake that process even when its body can suspend.

@@ -1644,8 +1644,16 @@ impl Simulator {
         self.vc_saved.retain(|_, (owner, _)| *owner != pid);
         // Same-slot clocking waits are parked outside event_waiters until
         // Reactive. Every kill/disable path must purge these waits too.
-        self.deferred_clocking_conts.retain(|(p, _)| *p != pid);
-        self.deferred_clocking_guarded.retain(|(w, _)| w.pid != pid);
+        while self.deferred_clocking_conts.contains_pid(pid)
+            && let Some(ix) = self
+                .deferred_clocking_conts
+                .iter()
+                .position(|(p, _)| *p == pid)
+        {
+            self.remove_deferred_clocking_cont(ix);
+        }
+        self.deferred_clocking_guarded
+            .retain(|h| h.waiter.pid != pid);
         // Every kill site passes here: a process killed while suspended in
         // an imported task unwinds it by the §35.9 disable protocol.
         if !self.dpi_tasks.is_empty() {

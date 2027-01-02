@@ -1,8 +1,7 @@
 //! §7.2, §23.6, §11.6.1: a subroutine that writes a member of an unpacked
 //! struct variable, or a signal of an instance or interface, stores the whole
-//! value of a right-hand side without an operator. A subroutine body names
-//! both as a member access, and compiled code sized the right-hand side at 32
-//! bits.
+//! value of the right-hand side. A subroutine body names both as a member
+//! access, and compiled code sized the right-hand side at 32 bits.
 
 use super::check_output::check;
 
@@ -660,5 +659,340 @@ module top;
 endmodule
 "#,
         &["0 0 0 0 0"],
+    );
+}
+
+/// §11.6.1, §11.8.2: an operator on the right is computed at the width of the
+/// member, also for signed, nested and array element members, and one narrower
+/// than an `int`.
+#[test]
+fn operators_at_the_width_of_the_member() {
+    check(
+        r#"
+module top;
+  typedef struct { bit [7:0] x; bit [51:0] y; } in_t;
+  typedef struct {
+    bit [51:0] m; bit signed [39:0] s; logic [99:0] w; bit [11:0] n; longint l; in_t in;
+  } r_t;
+  r_t v, arr [2];
+  bit [51:0] p = 52'h1_2345_6789_abcd, q = 52'h9_8765_4321_0123;
+  bit signed [39:0] d = -40'sh12_3456_789a;
+  bit [3:0] k = 7;
+  bit tick;
+  function automatic bit [51:0] twice(input bit [51:0] a); return a << 1; endfunction
+  function automatic void operators();
+    v.m = p ^ q; $display("%h", v.m);
+    v.m = p + q; $display("%h", v.m);
+    v.m = ~p; $display("%h", v.m);
+    v.m = k[0] ? p : q; $display("%h", v.m);
+    v.m = twice(p + q); $display("%h", v.m);
+    v.m = {p[3:0], q[47:0]} + 1; $display("%h", v.m);
+    v.w = p * q; $display("%h", v.w);
+    v.n = (p + q) >> 8; $display("%h", v.n);
+  endfunction
+  task signs();
+    v.s = d >>> k; $display("%h", v.s);
+    v.s = -d; $display("%h", v.s);
+    v.l = d + 1; $display("%h", v.l);
+    v.m = d * 2; $display("%h", v.m);
+    v.s = v.s + d; $display("%h", v.s);
+  endtask
+  task automatic places();
+    v.in.y = p | q; $display("%h", v.in.y);
+    arr[k[0]].m = p - q; $display("%h", arr[1].m);
+    arr[0].in.y = v.in.y & ~p; $display("%h", arr[0].in.y);
+    {v.in.x, v.in.y} = {q, k} + 1; $display("%h %h", v.in.x, v.in.y);
+  endtask
+  always @(posedge tick) begin operators(); signs(); places(); end
+  initial begin #1 tick = 1; #1 $finish; end
+endmodule
+"#,
+        &[
+            "8a42024a8aaee",
+            "aaaaaaaaaacf0",
+            "edcba98765432",
+            "123456789abcd",
+            "55555555559e0",
+            "d876543210124",
+            "ad77d743334755b7b7deb4a07",
+            "aac",
+            "ffdb97530e",
+            "123456789a",
+            "ffffffedcba98767",
+            "fffdb97530ecc",
+            "0000000000",
+            "9a76567a9abef",
+            "79be02468aaaa",
+            "8842000200022",
+            "09 8765432101238",
+        ],
+    );
+}
+
+/// §11.6.1, §23.6, §25.3: the same for signals of an interface and of an
+/// instance, blocking and nonblocking.
+#[test]
+fn operators_at_the_width_of_an_instance_or_interface_signal() {
+    check(
+        r#"
+interface bus_if; logic [63:0] data; logic [63:0] late; endinterface
+module child; bit [99:0] data; bit signed [35:0] s; endmodule
+module top;
+  bus_if bus();
+  child u();
+  bit [63:0] a = 64'h0123_4567_89ab_cdef, b = 64'hf0f0_0000_ffff_0001;
+  bit signed [35:0] s = -36'sh2_0000_0001;
+  bit tick;
+  function automatic void f(); bus.data = a + b; u.data = a * b; endfunction
+  task automatic t(); bus.late <= bus.data ^ a; u.s = s - 1; endtask
+  always @(posedge tick) begin f(); t(); end
+  initial begin
+    #1 tick = 1;
+    #1 $display("%h %h", bus.data, bus.late);
+    $display("%h %h", u.data, u.s);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "f213456889aacdf0 f330000f0001001f",
+            "223456665657789aabbbccdef dfffffffe",
+        ],
+    );
+}
+
+/// §11.4.8, §11.4.10, §12.7.1: unknown bits above bit 32 stay, and a member
+/// is a loop variable.
+#[test]
+fn operators_with_unknown_bits_and_in_a_for_loop() {
+    check(
+        r#"
+module top;
+  typedef struct { logic [51:0] m; logic signed [39:0] s; } r_t;
+  r_t v;
+  logic [51:0] a = 52'hf_1234_5678_9abc, b = 52'h0_ffff_0000_0001, x = 52'hx_0000_0000_0000;
+  logic signed [39:0] c = 40'shx0_0000_0000;
+  int turns;
+  bit tick;
+  function automatic void unknown();
+    v.m = a ^ x; $display("%h", v.m);
+    v.m = a | x; $display("%h", v.m);
+    v.m = a + x; $display("%h", v.m);
+    v.s = c >>> 4; $display("%h", v.s);
+  endfunction
+  task loop();
+    turns = 0;
+    for (v.m = a ^ b; v.m > 16; v.m = v.m >> 4) turns++;
+    $display("%0d %h", turns, v.m);
+  endtask
+  always @(posedge tick) begin unknown(); loop(); end
+  initial begin #1 tick = 1; #1 $finish; end
+endmodule
+"#,
+        &[
+            "x123456789abc",
+            "f123456789abc",
+            "xxxxxxxxxxxxx",
+            "xx00000000",
+            "12 000000000000f",
+        ],
+    );
+}
+
+/// §11.6.1, §11.4.10: the width of a class member or of a method's result isn't
+/// known in a module's function, so a member narrower than an `int` still counts
+/// as one and the bits shifted down are kept.
+#[test]
+fn operands_of_unknown_width_with_a_narrow_member() {
+    check(
+        r#"
+module top;
+  typedef struct { bit [11:0] n; bit [51:0] m; bit [2:0] k; bit [31:0] w; } r_t;
+  class C;
+    bit [15:0] h; int i; bit [7:0] arr [2];
+    function bit [15:0] geth(); return h; endfunction
+  endclass
+  r_t v;
+  C c;
+  bit [51:0] p = 52'h9_8765_4321_0123;
+  bit [2:0] k = 3;
+  bit tick;
+  function automatic void f();
+    v.k = 3'd5; v.w = 32'hfedc_ba98;
+    v.n = {c.geth() << v.k, 3'd1} >> k; $display("%h", v.n);
+    v.n = {c.geth() >> v.k, 2'd1} >> k; $display("%h", v.n);
+    v.n = (~c.arr[1] & v.w) >> 8; $display("%h", v.n);
+    v.n = c.arr[1] + c.arr[0]; $display("%h", v.n);
+    v.m = c.i + 1; $display("%h", v.m);
+  endfunction
+  always @(posedge tick) f();
+  initial begin
+    c = new; c.h = 16'habcd; c.i = 41; c.arr[0] = 8'hf0; c.arr[1] = 8'h7f;
+    #1 tick = 1; #1 $finish;
+  end
+endmodule
+"#,
+        &["9a0", "2af", "cba", "16f", "000000000002a"],
+    );
+}
+
+/// §7.2.1, §7.4, §23.6, §25.9, §26.3: operands whose type is found under
+/// another spelling: members of packed structs, elements of arrays in a struct
+/// or an interface, a real of an interface, a package variable, and an element
+/// read through a virtual interface. The function of the module and the method
+/// that the `initial` block calls are compiled on their own after some calls.
+#[test]
+fn operands_named_through_members_and_packages() {
+    check(
+        r#"
+package pk;
+  typedef struct packed { logic [44:0] addr; bit [7:0] tag; struct packed { logic [39:0] lo; bit b; } sub; } req_t;
+  logic signed [52:0] offset = -53'sh5_1234_5678_9abc;
+endpackage
+interface bus_if; import pk::*; req_t req; logic [44:0] mem [2]; real r; endinterface
+module top;
+  import pk::req_t;
+  typedef struct { logic [63:0] m; logic [44:0] arr [2]; logic [1:0][44:0] rows; req_t req; } r_t;
+  r_t v;
+  req_t req;
+  bus_if bus();
+  class monitor;
+    virtual bus_if vif;
+    function void read(int k); v.m = vif.mem[k] + 1; endfunction
+  endclass
+  monitor mon = new;
+  int i = 1, bad [3];
+  bit tick;
+  function automatic void packed_members();
+    v.m = req.addr + 1; $display("%h", v.m);
+    v.m = req.sub.lo ^ 5; $display("%h", v.m);
+    v.m = bus.req.addr + 1; $display("%h", v.m);
+    v.m = v.req.sub.lo - 1; $display("%h", v.m);
+  endfunction
+  function automatic void elements();
+    v.m = v.arr[i] + 1; $display("%h", v.m);
+    v.m = v.rows[i] + 1; $display("%h", v.m);
+    v.m = bus.mem[i] + 1; $display("%h", v.m);
+    v.m = bus.r * 2; $display("%h", v.m);
+  endfunction
+  function automatic void package_variable();
+    v.m = pk::offset + 1; $display("%h", v.m);
+  endfunction
+  function automatic void often_member(); v.m = req.addr + 1; endfunction
+  function automatic void often_package(); v.m = pk::offset + 1; endfunction
+  always @(posedge tick) begin packed_members(); elements(); package_variable(); end
+  initial begin
+    req = '{45'h1234_5678_9abc, 8'h7, '{40'h98_7654_3210, 1'b1}};
+    v.req = ~req; bus.req = ~req;
+    v.arr = '{45'h1, 45'h1777_6666_5555}; v.rows = {45'h1abc_0000_0001, 45'h3};
+    bus.mem = '{45'h1, 45'h1fff_0000_1111}; bus.r = 1.0e12; mon.vif = bus;
+    #1 tick = 1;
+    #1 for (int j = 0; j < 60; j++) begin
+      mon.read(1); if (v.m !== 64'h0000_1fff_0000_1112) bad[0]++;
+      often_member(); if (v.m !== 64'h0000_1234_5678_9abd) bad[1]++;
+      often_package(); if (v.m !== 64'hfffa_edcb_a987_6545) bad[2]++;
+    end
+    $display("%0d %0d %0d", bad[0], bad[1], bad[2]);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "0000123456789abd",
+            "0000009876543215",
+            "00000dcba9876544",
+            "0000006789abcdee",
+            "0000177766665556",
+            "00001abc00000002",
+            "00001fff00001112",
+            "000001d1a94a2000",
+            "fffaedcba9876545",
+            "0 0 0",
+        ],
+    );
+}
+
+/// §11.5.1, §11.6.1, §11.8.1: an index is sized apart from the store around it.
+/// The width of a class property, a method's result or a signal of a virtual
+/// interface isn't known there, so a narrow member beside one still counts as
+/// an `int`: in the index of an element, a bit select, the base of a part-select,
+/// an index in an index and a target in a concatenation. A 6-bit operand of
+/// such an index still makes its sum wrap at 6 bits.
+#[test]
+fn indexes_with_an_operand_of_unknown_width_and_a_narrow_member() {
+    check(
+        r#"
+interface bus_if; logic [15:0] pos; endinterface
+module top;
+  typedef struct { logic [2:0] k; logic [11:0] n; logic [31:0] m; logic [63:0] q; } r_t;
+  class ctl; int i; logic [15:0] h; logic [3:0] low; function logic [15:0] get(); return h; endfunction endclass
+  r_t v;
+  ctl c = new;
+  bus_if bus();
+  virtual bus_if vif;
+  logic [31:0] mem [0:63];
+  logic [7:0] rows [0:31];
+  logic [5:0] top6 = 60;
+  logic [63:0] a = 64'h1234_5678_9abc;
+  logic [127:0] wide = 128'h0123_4567_89ab_cdef_1122_3344_5566_7788;
+  bit tick;
+  function automatic void elements();
+    v.n = mem[(c.i + v.k) >> 1] + 1; $display("%h", v.n);
+    v.m = mem[(c.i + v.k) >> 1] + 1; $display("%h", v.m);
+    v.q = mem[(c.i + v.k) >> 1] + a; $display("%h", v.q);
+    v.q = mem[(v.k + c.get()) / 2] + a; $display("%h", v.q);
+    v.q = mem[(vif.pos + v.k) >> 1] + a; $display("%h", v.q);
+  endfunction
+  function automatic void bits();
+    v.n = a[(c.i + v.k) >> 1] + 1; $display("%h", v.n);
+    v.q = a + a[(c.i + v.k) >> 1]; $display("%h", v.q);
+  endfunction
+  function automatic void parts();
+    v.q = wide[((c.i + v.k) >> 1) +: 16] + a; $display("%h", v.q);
+    v.q = wide[((c.i + v.k) >> 1) -: 8] + a; $display("%h", v.q);
+  endfunction
+  function automatic void nested();
+    v.q = mem[mem[(c.i + v.k) >> 3] + v.k] + a; $display("%h", v.q);
+    v.q = mem[(c.i + mem[v.k >> 1]) >> 1] + a; $display("%h", v.q);
+  endfunction
+  function automatic void joined();
+    v.q = mem[{c.get(), 1'b0} >> 1] + a; $display("%h", v.q);
+    v.q = mem[({c.low, 1'b0} >> 1) + top6] + a; $display("%h", v.q);
+  endfunction
+  function automatic void targets();
+    {v.n, rows[(c.i + v.k) >> 1]} = a + 1; $display("%h %h", v.n, rows[10]);
+    {v.n, rows[(c.i + v.k) >> 2]} <= a + 2;
+  endfunction
+  always @(posedge tick) begin
+    v.k = 5;
+    elements(); bits(); parts(); nested(); joined(); targets();
+  end
+  initial begin
+    c.i = 16; c.h = 16; c.low = 10; bus.pos = 16; vif = bus;
+    foreach (mem[j]) mem[j] = j * 7;
+    foreach (rows[j]) rows[j] = 0;
+    #1 tick = 1;
+    #1 $display("%h %h", v.n, rows[5]);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "047",
+            "00000047",
+            "0000123456789b02",
+            "0000123456789b02",
+            "0000123456789b02",
+            "001",
+            "0000123456789abc",
+            "000012345678f459",
+            "0000123456789bad",
+            "0000123456789b41",
+            "0000123456789b25",
+            "0000123456789b2c",
+            "0000123456789ae6",
+            "89a bd",
+            "89a be",
+        ],
     );
 }

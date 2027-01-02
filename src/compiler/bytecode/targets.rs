@@ -1244,8 +1244,11 @@ impl<'a> BytecodeCompiler<'a> {
         width: u32,
     ) -> bool {
         let start = self.insns.len();
-        self.compile_nba_target_unchecked(lhs, val_reg, width)
-            && !self.frame_chain_hides(lhs, start)
+        // §11.5.1: the indexes of a target are sized apart from the value.
+        let sizes = self.enter_select(lhs);
+        let stored = self.compile_nba_target_unchecked(lhs, val_reg, width);
+        self.member_sizes.set(sizes);
+        stored && !self.frame_chain_hides(lhs, start)
     }
 
     /// Emits the store of `val_reg` to `lhs` (`lhs <= v`), or returns false if
@@ -2673,8 +2676,11 @@ impl<'a> BytecodeCompiler<'a> {
         width: u32,
     ) -> bool {
         let start = self.insns.len();
-        self.compile_blocking_target_unchecked(lhs, val_reg, width)
-            && !self.frame_chain_hides(lhs, start)
+        // §11.5.1: the indexes of a target are sized apart from the value.
+        let sizes = self.enter_select(lhs);
+        let stored = self.compile_blocking_target_unchecked(lhs, val_reg, width);
+        self.member_sizes.set(sizes);
+        stored && !self.frame_chain_hides(lhs, start)
     }
 
     /// Emits the store of `val_reg` to `lhs` (`lhs = v`), or returns false if

@@ -189,7 +189,11 @@ impl<'a> BytecodeCompiler<'a> {
         let call_start =
             matches!(expr.kind, ExprKind::Call(_)).then(|| (self.insns.len(), self.next_reg));
         let start = self.insns.len();
-        let Some(result) = self.compile_expr_inner(expr, ctx_width, unsigned_context) else {
+        // §11.5.1: the indexes of a select are sized apart from what is around it.
+        let sizes = self.enter_select(expr);
+        let compiled = self.compile_expr_inner(expr, ctx_width, unsigned_context);
+        self.member_sizes.set(sizes);
+        let Some(result) = compiled else {
             if let Some((start, first_reg)) = call_start {
                 self.truncate_insns(start);
                 self.next_reg = first_reg;
@@ -4128,7 +4132,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // §11.4.1: the value of this assignment is an operand of the
                 // enclosing expression, which doesn't know its width and sign.
                 // So a member counts as an `int` here (see `store_width`).
-                let saved_as_int = self.members_as_int.replace(true);
+                let saved_sizes = self.member_sizes.replace(MemberSizes::Int);
                 let width = self.infer_lhs_width(lvalue);
                 let start = self.insns.len();
                 let start_reg = self.next_reg;
@@ -4175,7 +4179,7 @@ impl<'a> BytecodeCompiler<'a> {
                         Some(out)
                     }
                 })();
-                self.members_as_int.set(saved_as_int);
+                self.member_sizes.set(saved_sizes);
                 if let Some(out) = lowered {
                     return Some(out);
                 }

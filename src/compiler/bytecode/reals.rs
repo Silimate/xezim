@@ -820,9 +820,12 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => false,
             },
             // §7.2, §23.6: a real signal named by a member access.
-            ExprKind::MemberAccess(_) if self.in_subroutine() && !self.members_as_int.get() => self
-                .member_signal(lv)
-                .is_some_and(|(id, _)| self.signal_real.is_some() && self.signal_is_real(id)),
+            ExprKind::MemberAccess(_)
+                if self.in_subroutine() && self.member_sizes.get() != MemberSizes::Int =>
+            {
+                self.member_signal(lv)
+                    .is_some_and(|(id, _)| self.signal_real.is_some() && self.signal_is_real(id))
+            }
             _ => false,
         }
     }

@@ -481,3 +481,45 @@ endmodule
         );
     }
 }
+
+/// §11.3.5, §12.4: the calls in a condition run from left to right, also in the
+/// parts of a concatenation. So they did when each of them was left to the
+/// interpreter on its own; only a whole statement there takes the last first.
+#[test]
+fn a_condition_keeps_the_order_of_its_calls() {
+    let src = r#"module top;
+  int log = 0; logic [15:0] v = 16'h1234; logic k = 0;
+  function automatic int mark(int a); log = log * 10 + a; return a; endfunction
+  function automatic int note(int a, string s);
+    log = log * 10 + a;
+    if (a > 90) $display("%s", s);
+    return a;
+  endfunction
+  always @(posedge k) begin
+    if ({8'(mark(1)), 8'(mark(2))} != 0) $display("CHECK parts %0d", log);
+    log = 0;
+    if ({8'(note(1, "a")), 8'(note(2, "b"))} != 0) $display("CHECK strings %0d", log);
+    log = 0;
+    if ({v[mark(1) +: 4], 4'(mark(2))} != 0) $display("CHECK base %0d", log);
+    log = 0;
+    if (mark(1) < 8'(mark(2))) $display("CHECK cast %0d", log);
+    log = 0;
+  end
+  initial #1 k = 1;
+endmodule
+"#;
+    for env in MODES {
+        let (checks, sites) = run(src, env);
+        assert_eq!(
+            checks,
+            [
+                "CHECK parts 12",
+                "CHECK strings 12",
+                "CHECK base 12",
+                "CHECK cast 12"
+            ],
+            "{env:?}"
+        );
+        assert!(!sites.contains("Expr_Call_impure"), "{env:?}:\n{sites}");
+    }
+}

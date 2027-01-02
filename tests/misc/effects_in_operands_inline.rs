@@ -191,3 +191,64 @@ endmodule
         assert!(!sites.contains("Expr_Call_impure"), "{env:?}:\n{sites}");
     }
 }
+
+/// §11.3.5, §13.5: the order of the operands of an expression is open. In an
+/// argument the interpreter's order is not that of compiled code for a
+/// concatenation with several calls or reads, a cast on the right of an
+/// operator and an array element beside a call. Such a statement is left to
+/// the interpreter and prints what it did. One call beside literals compiles,
+/// and runs once also in the base of a part-select (§11.5.1), where the
+/// interpreter repeated it.
+#[test]
+fn calls_in_arguments_keep_their_order() {
+    let src = r#"
+module top;
+  int n, i, x; logic [31:0] tr, v = 32'h87654321; logic k = 0;
+  logic [7:0] m [0:3] = '{1, 2, 3, 4};
+  function automatic int t(int z); n++; tr = {tr[27:0], z[3:0]}; return z; endfunction
+  function automatic int up(int z); n++; tr = {tr[27:0], z[3:0]}; i = i + z; m[1] = z + 9; return z; endfunction
+  function automatic int twice(int a); return 2 * a; endfunction
+  function automatic int f(int a); n++; return a + 1; endfunction
+  function automatic int g(int a, int b); n++; return a * 100 + b; endfunction
+  function automatic int st(int z, string w); n++; tr = {tr[27:0], z[3:0]}; i = i + z; return z + w.len(); endfunction
+  task show(string s); $display("CHECK %s %0d trace=%h calls=%0d i=%0d", s, x, tr, n, i); n = 0; tr = 0; i = 1; endtask
+  always @(posedge k) begin
+    n = 0; tr = 0; i = 1;
+    x = f({8'(t(1)), 8'(t(2))}); show("two parts");
+    x = f({8'(up(3)), i[7:0]}); show("part and read");
+    x = f(t(4) ^ 33'(t(5))); show("cast on the right");
+    x = g(t(6), f({8'(t(7)), 8'(t(8))})); show("inner call");
+    m[2] = f(up(5) - m[1]); x = m[2]; show("element read");
+    x = f({8'd1, 8'(t(9))}); show("one part");
+    x = f(int'(up(10)) + 5); show("one cast");
+    x = g(st(1, "abc"), st(4, "a") * 2); show("one string");
+    x = f({8'(twice(3)), 8'(twice(i))}); show("no effect");
+    x = f(v[(byte'(t(2)) & 7) * 4 +: 4]); show("base up");
+    x = g(1, v[(byte'(t(5)) & 7) * 4 + 3 -: 4]); show("base down");
+  end
+  initial begin #1 k = 1; #2 $finish; end
+endmodule
+"#;
+    for env in MODES {
+        let (checks, sites) = run(src, env);
+        assert_eq!(
+            checks,
+            [
+                "CHECK two parts 259 trace=00000021 calls=3 i=1",
+                "CHECK part and read 770 trace=00000003 calls=2 i=4",
+                "CHECK cast on the right 2 trace=00000054 calls=3 i=1",
+                "CHECK inner call 2401 trace=00000687 calls=5 i=1",
+                "CHECK element read 250 trace=00000005 calls=2 i=6",
+                "CHECK one part 266 trace=00000009 calls=2 i=1",
+                "CHECK one cast 16 trace=0000000a calls=2 i=11",
+                "CHECK one string 410 trace=00000014 calls=3 i=6",
+                "CHECK no effect 1539 trace=00000000 calls=1 i=1",
+                "CHECK base up 4 trace=00000002 calls=2 i=1",
+                "CHECK base down 106 trace=00000005 calls=2 i=1",
+            ],
+            "{env:?}"
+        );
+        let left = sites.matches("reason=Expr_Call_impure").count();
+        assert_eq!(left, 5, "{env:?}: interpreted calls:\n{sites}");
+    }
+}

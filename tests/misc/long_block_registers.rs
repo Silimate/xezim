@@ -319,6 +319,53 @@ fn a_value_keeps_its_sign_in_a_register_used_again() {
     }
 }
 
+/// IEEE 1800-2023 §10.3.2 and §13.4: a long function called from a continuous
+/// assignment is inlined into an expression, outside of any block, and its
+/// statements compile one after the other.
+#[test]
+fn a_long_function_in_a_continuous_assignment_keeps_its_value() {
+    let (mut body, mut expected) = (String::new(), Vec::new());
+    for i in 0..400u32 {
+        body += &format!(
+            "    t = (t ^ 32'd{}) + ((a >> {}) & 32'd{});\n",
+            i * 77 + 3,
+            i % 31,
+            i * 13 + 7
+        );
+    }
+    for a in [0x1234_5678u32, 0x9abc_def0] {
+        let value = |n: u32| {
+            (0..400u32).fold(n, |t, i| {
+                (t ^ (i * 77 + 3)).wrapping_add((a >> (i % 31)) & (i * 13 + 7))
+            })
+        };
+        expected.push(format!("CHECK {:08x} {:08x}", value(1), value(2)));
+    }
+    let src = format!(
+        r#"module top;
+  logic [31:0] x; wire [31:0] y, z;
+  function automatic logic [31:0] long(logic [31:0] a, int n);
+    logic [31:0] t;
+    t = n;
+{body}    return t;
+  endfunction
+  assign y = long(x, 1);
+  assign z = long(x, 2);
+  initial begin
+    x = 32'h1234_5678; #1 $display("CHECK %h %h", y, z);
+    x = 32'h9abc_def0; #1 $display("CHECK %h %h", y, z);
+    $finish;
+  end
+endmodule
+"#
+    );
+    for env in MODES {
+        let (checks, sites) = run(&src, env);
+        assert_eq!(checks, expected, "{env:?}");
+        assert!(sites.is_empty(), "{env:?}:\n{sites}");
+    }
+}
+
 /// The first statements of every long block of `shortcuts`.
 const COUNTERS: u32 = 300;
 

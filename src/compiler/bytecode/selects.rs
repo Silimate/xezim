@@ -1054,6 +1054,8 @@ impl<'a> BytecodeCompiler<'a> {
         ))
     }
 
+    /// §23.9: whether `n` names a local or a formal of the method, which hides
+    /// the property of that name.
     fn names_method_local(&self, n: &str) -> bool {
         self.local_var_regs.contains_key(n)
             || self.local_array_regs.contains_key(n)
@@ -1407,6 +1409,8 @@ impl<'a> BytecodeCompiler<'a> {
         let ExprKind::Ident(h) = &cur.kind else {
             return self.member_sel_dim(base);
         };
+        // §23.9: the tables below are those of the design's signals; a signal
+        // may have the name of the property that `base` reads.
         if self.class_field_dims(base).is_some() {
             return self.member_sel_dim(base);
         }
@@ -1506,16 +1510,54 @@ impl<'a> BytecodeCompiler<'a> {
 
     /// §7.4.1, §8.11: when `e` reads a property of an object, a member of a
     /// struct property, or an element of either (`this.v`, `v[r]`, `h.s.m`),
-    /// the packed dimensions left on that value; the inner None when they are
-    /// not on file. The outer None: `e` is not such a read, or it still is an
-    /// unpacked array.
+    /// the packed dimensions left on that value; the inner None when a select
+    /// needs them and they are not known. The outer None: `e` is not such a
+    /// read, its bits count from 0, or it still is an unpacked array.
     #[allow(clippy::option_option)]
-    fn class_field_dims(&self, e: &Expression) -> Option<Option<&[(i64, i64)]>> {
+    pub(super) fn class_field_dims(&self, e: &Expression) -> Option<Option<&[(i64, i64)]>> {
         let (layers, field) = self.class_field(e)?;
-        let Some(field) = field else {
-            return Some(None);
-        };
-        Some(field.packed.get(layers.checked_sub(field.unpacked)?..))
+        let layers = layers.checked_sub(field.unpacked)?;
+        // §8.25: in a method of the class that declares it, the type that a
+        // type parameter stands for is known.
+        if let Some(name) = &field.type_param
+            && name.rsplit_once("::").map(|(class, _)| class) == self.method_class.as_deref()
+            && let (Some(dt), Some(types)) =
+                (self.local_typedef_types.get(name), self.typedef_types)
+            && !super::select_needs_dims(dt, types)
+        {
+            return None;
+        }
+        Some(field.packed.as_ref().and_then(|dims| dims.get(layers..)))
+    }
+
+    /// §7.4.1, §11.6.1: the width of what `e` takes from a property of an
+    /// object (`this.v[r]`, `h.s.m[1][0]`, `q[i][r]`, `s.m`): that of the
+    /// dimensions that are left.
+    pub(super) fn class_select_width(&self, e: &Expression) -> Option<u32> {
+        Self::dims_width(self.class_field_dims(e)??)
+    }
+
+    /// §7.4.3: the width of one of the rows that a part-select of `e` takes
+    /// (`v[2:1]` on `logic [3:0][7:0] v`), None when it takes bits.
+    pub(super) fn class_row_width(&self, e: &Expression) -> Option<u32> {
+        match self.class_field_dims(e)?? {
+            [_, row @ ..] if !row.is_empty() => Self::dims_width(row),
+            _ => None,
+        }
+    }
+
+    fn dims_width(dims: &[(i64, i64)]) -> Option<u32> {
+        dims.iter().try_fold(1u32, |w, &(l, r)| {
+            w.checked_mul(u32::try_from(l.abs_diff(r)).ok()?.checked_add(1)?)
+        })
+    }
+
+    /// §11.8.1: the sign of what `e` takes from a property of an object: the
+    /// declared one of a whole value, and none for a select of its bits.
+    pub(super) fn class_select_signed(&self, e: &Expression) -> Option<bool> {
+        let (layers, field) = self.class_field(e)?;
+        field.packed.as_ref()?;
+        (layers >= field.unpacked).then_some(layers == field.unpacked && field.signed)
     }
 
     /// §11.5.1: whether `e` selects packed elements or bits of a 2-state
@@ -1526,14 +1568,13 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::RangeSelect(select) => &select.expr,
             _ => return false,
         };
-        self.class_field(base).is_some_and(|(layers, field)| {
-            field.is_some_and(|field| field.two_state && layers >= field.unpacked)
-        })
+        self.class_field(base)
+            .is_some_and(|(layers, field)| field.two_state && layers >= field.unpacked)
     }
 
     /// The property that `class_field_dims` looks up for `e`, if it is on
     /// file, with the number of indices that `e` puts on it.
-    fn class_field(&self, e: &Expression) -> Option<(usize, Option<&FieldDims>)> {
+    pub(super) fn class_field(&self, e: &Expression) -> Option<(usize, &FieldDims)> {
         if !self.method_mode {
             return None;
         }
@@ -1547,6 +1588,8 @@ impl<'a> BytecodeCompiler<'a> {
             match &cur.kind {
                 ExprKind::MemberAccess(m) if !m.scoped => {
                     path.push(m.member.name.as_str());
+                    // §8.11, §8.5: `this` or a handle starts the path. What is
+                    // no handle is a struct property: its member is next.
                     if let Some(c) = self.method_handle_chain_class(&m.expr) {
                         break Some(c).filter(|c| c != UNTYPED)?;
                     }
@@ -1566,6 +1609,8 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     let n = h.path.first()?.name.name.as_str();
                     let class = self.method_class.as_ref()?;
+                    // §23.9: a plain name is the property only where no local,
+                    // formal or inlined function has one of that name.
                     if !self.inlining_stack.is_empty()
                         || !(self.bare_member_names.contains(n)
                             || self.class_shadow_names.contains(n))
@@ -1584,8 +1629,63 @@ impl<'a> BytecodeCompiler<'a> {
         };
         path.reverse();
         let facts = self.method_admission.as_ref()?;
-        let fields = facts.instance_field_dims.get(&class);
-        Some((layers, fields.and_then(|f| f.get(&path.join(".")))))
+        let fields = facts.instance_field_dims.get(&class)?;
+        Some((layers, fields.get(&path.join("."))?))
+    }
+
+    /// §25.9, §7.4.1: whether `e` reads, through a virtual interface property
+    /// (`vif.rows`, `this.vif.mem[i]`), a signal whose bits do not count from
+    /// 0 in every instance that the property can name. The compiled read has
+    /// the signal's value, but not its ranges.
+    fn vif_range_unresolved(&self, e: &Expression) -> bool {
+        let Some(facts) = self.method_admission.as_ref() else {
+            return false;
+        };
+        if facts.vif_types.is_empty() {
+            return false;
+        }
+        let (mut cur, mut layers) = (e, 0usize);
+        while let ExprKind::Index { expr, .. } = &cur.kind {
+            cur = expr;
+            layers += 1;
+        }
+        // `vif.rows` is one dotted name in a class below the top.
+        let split = match &cur.kind {
+            ExprKind::Ident(h) if h.path.len() > 1 => {
+                let mut whole = h.clone();
+                whole.path.push(h.path[0].clone());
+                Some(Self::dotted_head_expr(&whole))
+            }
+            _ => None,
+        };
+        let (mut cur, mut leaf) = (split.as_ref().unwrap_or(cur), String::new());
+        while let ExprKind::MemberAccess(m) = &cur.kind {
+            leaf = format!(".{}{leaf}", m.member.name);
+            cur = &m.expr;
+            let (class, prop) = match &cur.kind {
+                ExprKind::MemberAccess(owner) => (
+                    self.method_handle_chain_class(&owner.expr),
+                    owner.member.name.as_str(),
+                ),
+                ExprKind::Ident(h) if h.path.len() == 1 => {
+                    let n = h.path[0].name.name.as_str();
+                    let class = self.method_class.clone();
+                    (class.filter(|_| !self.names_method_local(n)), n)
+                }
+                _ => return false,
+            };
+            let iface = class.and_then(|c| facts.vif_types.get(&c)?.get(prop));
+            if let Some(paths) = iface.and_then(|i| facts.vif_instances.get(i)) {
+                return paths.iter().any(|path| {
+                    let name = format!("{path}{leaf}");
+                    layers >= usize::from(self.arrays.contains_key(&name))
+                        && (self.packed_full_dims)
+                            .and_then(|t| t.get(name.as_str()))
+                            .is_some_and(|d| !matches!(d.as_slice(), [(l, 0)] if *l >= 0))
+                });
+            }
+        }
+        false
     }
 
     /// §23.6, §25.5: the signal that a select chain through an element of an
@@ -1693,9 +1793,19 @@ impl<'a> BytecodeCompiler<'a> {
                 _ => break false,
             }
         };
+        // §7.4.2: one index short of an element of a multidimensional unpacked
+        // array: no read of the row took the next index, so it would be read
+        // as a bit of something.
+        if (self.class_field(e)).is_some_and(|(n, field)| n > 0 && n < field.unpacked) {
+            return true;
+        }
+        // §8.25: a range known only to count from 0 places a select as well.
         let range = self.class_member_range(e);
         if let Some(dims) = self.class_field_dims(e) {
             return dims.is_none() && range.flatten().is_none();
+        }
+        if self.vif_range_unresolved(e) {
+            return true;
         }
         if let Some(range) = range {
             return below && range.is_none();
@@ -1706,6 +1816,17 @@ impl<'a> BytecodeCompiler<'a> {
                 None => true,
                 Some((dims, Some(_))) => !dims.is_empty(),
                 Some((_, None)) => false,
+            }
+    }
+
+    /// §7.4.3: whether a part-select of `e` takes elements that the part-select
+    /// below does not scale: `e` has more than one packed dimension, and it is
+    /// no name whose element width is known (`v[2:1]`, `v[0][2:1]`).
+    pub(super) fn member_elem_range(&self, e: &Expression) -> bool {
+        self.member_chain_dims(e).is_some_and(|d| d.len() > 1)
+            && match &e.kind {
+                ExprKind::Ident(h) => self.packed_elem_width_of(h).is_none(),
+                _ => self.part_select_elem(e).is_none(),
             }
     }
 

@@ -17,9 +17,15 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   also in a struct member and in an element of an unpacked array or a queue.
   `this.v[r]` on `logic [3:0][31:0] v` gave bit `r` of the whole value, and
   `this.v[r][k]` then selected from that one bit: bit 0 or x. An index outside
-  a 2-state property reads 0 in such a method (§11.5.1). A select whose
-  ranges are not known when the method is compiled (a class with parameters,
-  elements of a signed named type) is left to the interpreter.
+  a 2-state property reads 0 in such a method (§11.5.1). As an operand the
+  select has the width and the sign of what it takes (§11.6.1, §11.8.1):
+  `(this.v[1] + this.v[2]) >> 1` kept a carry out of the row, and
+  `{this.v[1], this.v[2]}` was as wide as two whole properties. An element of
+  a queue of queues whose type is a packed array (`this.q[i][j]`) read 0. A
+  select whose ranges are not known when the method is compiled (a range with
+  a class parameter, elements of a signed named type, rows of a virtual
+  interface's signal) is left to the interpreter, and so is an element of a
+  multidimensional unpacked array through `this` or a handle, which read x.
 * A cbNBASynch callback runs after the edges of its time are seen and before
   the non-blocking updates, also when one of several processes of that time
   waits in a `foreach` over several dimensions or in a task that C calls. It ran

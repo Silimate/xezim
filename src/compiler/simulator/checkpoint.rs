@@ -129,7 +129,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // §8.25: the widths of properties per specialization are no longer saved.
 // §16.5.1: a sampled-value function saves its samples, no longer the values of the slot.
 // §16.9.3: SampledWatch::scope, Simulator::default_clockings, BlockClock in ::sampled_site_clock.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xc8";
+// §7.4.1, §8.11: MethodAdmission::instance_field_dims.
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xcd";
 
 #[derive(Default)]
 struct Session {

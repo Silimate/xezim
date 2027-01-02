@@ -106,9 +106,13 @@ pub(crate) struct FieldDims {
     /// The number of indices that select an element of an unpacked array or
     /// a queue.
     pub unpacked: usize,
-    /// The packed dimensions, outermost first.
-    pub packed: Vec<(i64, i64)>,
+    /// The packed dimensions, outermost first. None when they are not fixed
+    /// for the class (§8.25) or do not place a select alone.
+    pub packed: Option<Vec<(i64, i64)>>,
     pub two_state: bool,
+    pub signed: bool,
+    /// The type parameter that is the property's type, as `class::name`.
+    pub type_param: Option<String>,
 }
 
 /// Immutable admission facts shared by all method compiles in one design.
@@ -2567,6 +2571,45 @@ pub(crate) fn declared_type_of<'a>(
         .iter()
         .find(|m| m.declarators.iter().any(|d| d.name.name == member))
         .map(|m| &m.data_type)
+}
+
+/// §7.4.1, §11.5.1: whether a select of a value of the type `dt` is not one of
+/// bits that count from 0: more than one packed dimension, or a single range
+/// other than `[n:0]`. A type whose name is not in `types` counts as one bit.
+pub(crate) fn select_needs_dims(
+    dt: &crate::ast::types::DataType,
+    types: &HashMap<String, crate::ast::types::DataType>,
+) -> bool {
+    use crate::ast::types::{DataType as D, PackedDimension};
+    let bound = |e| crate::compiler::elaborate::const_eval_i64_with_params(e, None);
+    let (mut cur, mut dims) = (dt, Vec::new());
+    for _ in 0..64 {
+        match cur {
+            D::TypeReference {
+                name, dimensions, ..
+            } => {
+                dims.extend(dimensions);
+                match crate::compiler::elaborate::lookup_scoped_type(name, types) {
+                    Some(next) => cur = next,
+                    None => return !dims.is_empty(),
+                }
+            }
+            D::IntegerVector { dimensions, .. } | D::Implicit { dimensions, .. } => {
+                dims.extend(dimensions);
+                return match dims.as_slice() {
+                    [] => false,
+                    [PackedDimension::Range { left, right, .. }] => {
+                        bound(right) != Some(0) || bound(left).is_some_and(|l| l < 0)
+                    }
+                    _ => true,
+                };
+            }
+            D::Enum(e) => return !dims.is_empty() || !e.dimensions.is_empty(),
+            D::Struct(su) => return !dims.is_empty() || !su.dimensions.is_empty(),
+            _ => return !dims.is_empty(),
+        }
+    }
+    true
 }
 
 /// §7.4.1: the number of selects at which a packed array declared as

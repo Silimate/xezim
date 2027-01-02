@@ -2394,7 +2394,7 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("member_range_unknown");
                         return None;
                     }
-                    if self.member_chain_dims(expr).is_some_and(|d| d.len() > 1) {
+                    if self.member_elem_range(expr) {
                         self.bail("range_sel_member_elements");
                         return None;
                     }
@@ -2569,7 +2569,7 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("member_range_unknown");
                         return None;
                     }
-                    if self.member_chain_dims(expr).is_some_and(|d| d.len() > 1) {
+                    if self.member_elem_range(expr) {
                         self.bail("range_sel_member_elements");
                         return None;
                     }

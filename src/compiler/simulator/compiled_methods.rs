@@ -4977,6 +4977,7 @@ impl Simulator {
                     if cname == "__free_fn__" {
                         if !method_name.contains('.') {
                             compiler.root_helper_decls = Some(&self.module.var_decl_types);
+                            compiler.root_helper_module = Some(&self.module);
                         }
                         compiler.module_helper_scope = Some(
                             method_name

@@ -1083,6 +1083,8 @@ pub struct BytecodeCompiler<'a> {
     pub(crate) member_sequences: HashMap<String, u32>,
     // §7.2, §12.7.3: element projections, resolved against the live specialization.
     pub(crate) root_helper_decls: Option<&'a xezim_core::decl_types::DeclTypeMap>,
+    /// §6.20: the design, for the parameters of the top module that a function of it reads.
+    pub(crate) root_helper_module: Option<&'a crate::elaborate::ElaboratedModule>,
     pub(crate) bound_shapes: HashMap<String, StructShape>,
     pub(crate) scalar_fields: HashMap<(String, String), (u32, bool, bool)>,
     pub(crate) fixed_cells: HashMap<String, (String, usize, u32, bool)>,
@@ -1696,6 +1698,7 @@ impl<'a> BytecodeCompiler<'a> {
             value_parameters: HashSet::default(),
             member_sequences: HashMap::default(),
             root_helper_decls: None,
+            root_helper_module: None,
             bound_shapes: HashMap::default(),
             scalar_fields: HashMap::default(),
             fixed_cells: HashMap::default(),

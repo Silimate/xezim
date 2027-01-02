@@ -2880,11 +2880,16 @@ impl Simulator {
                 if let Some(set) = self.plain_class_types.borrow_mut().as_mut() {
                     set.remove(&td.name.name);
                 }
-                *self.coll_member_names.borrow_mut() = None;
-                if !td.dimensions.is_empty() {
-                    self.module
+                // silimate: `coll_member_possible` reads only the names of this
+                // table; rebuilding its set visits every class.
+                if !td.dimensions.is_empty()
+                    && self
+                        .module
                         .typedef_unpacked_dims
-                        .insert(td.name.name.clone(), td.dimensions.clone());
+                        .insert(td.name.name.clone(), td.dimensions.clone())
+                        .is_none()
+                {
+                    *self.coll_member_names.borrow_mut() = None;
                 }
                 if let Some(members) = self.register_local_enum_members(&td.data_type) {
                     self.module

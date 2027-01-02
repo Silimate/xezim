@@ -2009,10 +2009,12 @@ impl Simulator {
     /// `instance_assoc_member`)? Only if some class declares it as an
     /// associative/queue/array property, a static collection or a static
     /// fixed array, or types it with a class parameter or a typedef carrying
-    /// unpacked dimensions. Rebuilt after a procedural `typedef`.
+    /// unpacked dimensions. Rebuilt after a procedural `typedef` that is the
+    /// first of its name to carry unpacked dimensions.
     pub(super) fn coll_member_possible(&self, member: &str) -> bool {
         let mut cell = self.coll_member_names.borrow_mut();
         let set = cell.get_or_insert_with(|| {
+            self.record_class_table_scan(); // silimate: for `class_table_scans()`
             let params = &self.class_member_names().params;
             let mut dimmed: HashSet<&str> = self
                 .module

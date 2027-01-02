@@ -523,6 +523,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   once for each such name, and an interpreted `q[i].v` asked them all at each
   read. In a design of 4,000 classes that was 0.3 s of 4.2 s for 40,000 such
   reads.
+* A `typedef` in a method body is entered without visiting every class of the
+  design (§6.18, §7.10). A name that had another type gets it back when the
+  method returns, so the next call enters the typedef again, and each time the
+  names of all collection members were gathered anew. Now only a typedef with
+  unpacked dimensions that adds a name does that. In a design of 4,000
+  classes, 20,000 calls of a method with such a typedef took 9 s and now take
+  0.3 s. UVM's field macros put one into a method of each class.
 * A `typedef` in a method body that names the type it named the last time
   leaves the design's type tables alone, and with them what is kept from
   them: the plans of method calls, structure layouts, the names of collection

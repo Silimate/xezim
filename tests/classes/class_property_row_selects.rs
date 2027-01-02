@@ -65,7 +65,11 @@ fn packed_property_selects_when_interpreted() {
     passes(&[("XEZIM_COMPILE_METHODS", "0")]);
 }
 
-const SITES: &[(&str, &str)] = &[("XEZIM_METHOD_TIER", "0"), ("XEZIM_FALLBACK_SITES", "1")];
+const SITES: &[(&str, &str)] = &[
+    ("XEZIM_COMPILE_METHODS", "1"),
+    ("XEZIM_METHOD_TIER", "0"),
+    ("XEZIM_FALLBACK_SITES", "1"),
+];
 
 /// A reference model that fetches operands bit by bit spends its time here,
 /// so the reads through `this` stay compiled, runs of whole rows (`v[2:1]`,

@@ -524,6 +524,7 @@ mod declaration_and_selects;
 mod process_suspend_resume_event;
 mod expect_range_actions;
 mod woken_with_waiting_foreach;
+mod wake_order;
 
 #[path = "../fixtures/sim_output.rs"]
 mod sim_output;

@@ -229,12 +229,12 @@ impl Simulator {
         if let Some((_, c)) = self.deferred_clocking_conts.iter().find(|(p, _)| *p == pid) {
             return Some(c);
         }
-        if let Some((w, _)) = self
+        if let Some(h) = self
             .deferred_clocking_guarded
             .iter()
-            .find(|(w, _)| w.pid == pid)
+            .find(|h| h.waiter.pid == pid)
         {
-            return Some(&w.continuation);
+            return Some(&h.waiter.continuation);
         }
         None
     }
@@ -257,14 +257,15 @@ impl Simulator {
             .iter()
             .position(|(p, _)| *p == pid)
         {
-            return Some(self.deferred_clocking_conts.remove(idx).1);
+            return Some(self.remove_deferred_clocking_cont(idx));
         }
         if let Some(idx) = self
             .deferred_clocking_guarded
             .iter()
-            .position(|(w, _)| w.pid == pid)
+            .position(|h| h.waiter.pid == pid)
         {
-            return Some(self.deferred_clocking_guarded.remove(idx).0.continuation);
+            let held = self.deferred_clocking_guarded.remove(idx);
+            return Some(held.waiter.continuation);
         }
         self.proc_suspend(pid);
         let info = self.suspended_proc_info.remove(&pid)?;
@@ -591,7 +592,7 @@ impl Simulator {
             cands.extend(self.condition_waiters.iter().map(|(p, _)| *p));
             cands.extend(self.inactive_queue.iter().map(|(p, _)| *p));
             cands.extend(self.deferred_clocking_conts.iter().map(|(p, _)| *p));
-            cands.extend(self.deferred_clocking_guarded.iter().map(|(w, _)| w.pid));
+            cands.extend(self.deferred_clocking_guarded.iter().map(|h| h.waiter.pid));
             cands.extend(
                 self.event_queue
                     .pending_pid_times()

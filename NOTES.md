@@ -10,6 +10,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* `--work=<lib>` in a `-f` file names the library of the VHDL files after it,
+  as it does on the command line, and the one in effect on the command line
+  reaches the files that a `-f` file names (IEEE 1076-2008 §13.2). It was
+  ignored there and the files went to library `work`.
 * A virtual interface that a function returns reaches only the target of its
   own assignment (§8.4, §13.4.1, §25.9). When the result was dropped
   (`void'(h.get())`) or only compared, it was bound to the next class handle

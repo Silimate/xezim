@@ -20,7 +20,12 @@ pub(super) fn shared_lib(dir: &Path, src: &str) -> PathBuf {
     let so = dir.join("cb.so");
     std::fs::write(&c, src).unwrap();
     let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
-    let ok = Command::new(std::env::var_os("CC").unwrap_or_else(|| "clang".into()))
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "clang".into()));
+    if cfg!(target_os = "macos") {
+        // The exported subroutines resolve when xezim loads the library.
+        cc.arg("-Wl,-undefined,dynamic_lookup");
+    }
+    let ok = cc
         .args(["-shared", "-fPIC", "-Wall", "-I"])
         .arg(&include)
         .arg(&c)
@@ -1371,4 +1376,100 @@ fn finished_fork_children_keep_vpi_callback_identity() {
         ),
         "{out}"
     );
+}
+
+const NESTED_NBA_C: &str = r#"
+#include <string.h>
+#include "vpi_user.h"
+static int get(const char *n) {
+    s_vpi_value v;
+    v.format = vpiIntVal;
+    vpi_get_value(vpi_handle_by_name((PLI_BYTE8 *)n, NULL), &v);
+    return v.value.integer;
+}
+static PLI_INT32 synch(p_cb_data cb) {
+    vpi_printf("CB t=%u edge=%d net=%d freed=%d zero=%d q=%d\n", cb->time->low, get("top.by_edge"),
+               get("top.by_net"), get("top.freed"), get("top.zero"), get("top.q"));
+    if (cb->time->low == 10) {
+        s_vpi_value v;
+        v.format = vpiIntVal;
+        v.value.integer = 1;
+        vpi_put_value(vpi_handle_by_name("top.w", NULL), &v, NULL, vpiNoDelay);
+    } else {
+        vpi_control(vpiFinish, 0);
+    }
+    return 0;
+}
+static PLI_INT32 start(p_cb_data unused) {
+    static const int at[] = {10, 14};
+    for (int i = 0; i < 2; i++) {
+        s_cb_data cb;
+        s_vpi_time t;
+        memset(&cb, 0, sizeof cb);
+        memset(&t, 0, sizeof t);
+        t.type = vpiSimTime;
+        t.low = at[i];
+        cb.reason = cbNBASynch;
+        cb.cb_rtn = synch;
+        cb.time = &t;
+        vpi_register_cb(&cb);
+    }
+    return 0;
+}
+static void boot(void) {
+    s_cb_data cb;
+    memset(&cb, 0, sizeof cb);
+    cb.reason = cbStartOfSimulation;
+    cb.cb_rtn = start;
+    vpi_register_cb(&cb);
+}
+void (*vlog_startup_routines[])(void) = {boot, 0};
+extern int work(void);
+void go(void) { work(); }
+"#;
+
+/// §38.36.2, §4.4.2.4, §4.5: cbNBASynch runs in the Pre-NBA region, so it
+/// sees what the edges of the Active region did, with or without an update
+/// to come, also when a process waits in a `foreach` over two dimensions or
+/// in a task called from C, which run the scheduler on their own stack. What
+/// it writes wakes the processes of its time step, and after a finish from it
+/// nothing of that step runs.
+#[test]
+fn vpi_cb_nba_synch_comes_after_the_edges_while_a_process_waits_nested() {
+    for wait in ["foreach (m[i, j]) #2;", "go();"] {
+        for update in ["", "d <= 1;"] {
+            let sv = r#"
+module top;
+  bit c, by_edge, by_net, freed, zero, w, d, x, late;
+  int q, m[2][2];
+  wire nc = c;
+  import "DPI-C" context function void go();
+  export "DPI-C" task work;
+  task work(); #8; endtask
+  always @(posedge c) begin by_edge = 1; q <= q + 1; end
+  always @(posedge nc) by_net = 1;
+  initial begin wait (c); freed = 1; end
+  initial begin @(posedge c); #0 zero = 1; end
+  always @(posedge w) $display("W t=%0t", $time);
+  always @(posedge late) $display("LATE");
+  initial begin #10; c = 1; UPDATE WAIT $display("LOOP ENDED"); end
+  initial begin #10; x = 1; #4 late <= 1; end
+  initial #30 $finish;
+endmodule
+"#
+            .replace("UPDATE", update)
+            .replace("WAIT", wait);
+            let (out, ok) = run("nba_nested", NESTED_NBA_C, &sv, &["--dpi-lib", "./cb.so"]);
+            assert!(ok, "{out}");
+            assert_eq!(
+                lines_with(&out, &["CB ", "W ", "LATE", "LOOP"]),
+                [
+                    "CB t=10 edge=1 net=1 freed=1 zero=1 q=0",
+                    "W t=10",
+                    "CB t=14 edge=1 net=1 freed=1 zero=1 q=1",
+                ],
+                "{wait} {update}\n{out}"
+            );
+        }
+    }
 }

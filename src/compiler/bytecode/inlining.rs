@@ -2139,6 +2139,16 @@ impl<'a> BytecodeCompiler<'a> {
             self.bail("Expr_Call_impure_types");
             return None;
         }
+        // §11.3.5: the interpreter would run this call with its arguments, so
+        // what is inlined for it must not show another order. A function that
+        // changes only its own `ref` formals isn't meant: it inlines anywhere.
+        if (takes_string || (impure_inline && self.impure_operand_only)) && !self.hide_call_order {
+            self.hide_call_order = true;
+            self.skip_call_delegation = skip_delegation;
+            let r = self.compile_pure_call(func, args);
+            self.hide_call_order = false;
+            return r;
+        }
         if impure_inline {
             let auto = matches!(fd.lifetime, Some(crate::ast::types::Lifetime::Automatic));
             let leaf = name.rsplit(['.', ':']).next().unwrap_or(name.as_str());
@@ -2626,10 +2636,7 @@ impl<'a> BytecodeCompiler<'a> {
         self.inline_ret = Some((Some(ret_slot), ret_w));
         let saved_ret_real = std::mem::replace(&mut self.inline_ret_real, ret_is_real);
         let saved_ret_ty = self.inline_ret_ty.replace(fd.return_type.clone());
-        let saved_hide = self.hide_call_order;
-        self.hide_call_order |= takes_string;
         let mut ok = self.compile_pure_body(&items);
-        self.hide_call_order = saved_hide;
         self.inline_ret_ty = saved_ret_ty;
         self.inline_ret_real = saved_ret_real;
         // Early returns land HERE — after the body, before the output-formal
@@ -3582,13 +3589,13 @@ impl<'a> BytecodeCompiler<'a> {
     /// Let calls with effects inline in what compiles next, if `plain` (the
     /// forms of `calls_evaluated_once`) or `operand` (`operand_calls_in_order`)
     /// holds for it; returns what held before, for `restore_effects`. A callee
-    /// that only `operand` lets in must hide the order of its own calls.
+    /// with effects that only `operand` lets in must hide the order of its
+    /// calls.
     pub(super) fn admit_effects(&mut self, plain: bool, operand: bool) -> (bool, bool, bool) {
-        let hide = self.hide_call_order || (operand && !plain);
         (
             std::mem::replace(&mut self.impure_inline_ok, plain || operand),
             std::mem::replace(&mut self.impure_string_ok, operand),
-            std::mem::replace(&mut self.hide_call_order, hide),
+            std::mem::replace(&mut self.impure_operand_only, operand && !plain),
         )
     }
 
@@ -3597,7 +3604,7 @@ impl<'a> BytecodeCompiler<'a> {
         (
             self.impure_inline_ok,
             self.impure_string_ok,
-            self.hide_call_order,
+            self.impure_operand_only,
         ) = saved;
     }
 

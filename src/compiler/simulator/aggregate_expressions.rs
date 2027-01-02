@@ -420,7 +420,7 @@ impl Simulator {
     /// `bit [15:0] row` iterates that dimension's declared range. The §20.7
     /// type-query walk reports a lone dimension, and an atom's implicit one
     /// (`int`, `byte`), without that convention.
-    fn packed_dims_in(
+    pub(super) fn packed_dims_in(
         &self,
         dt: &DataType,
         params: &HashMap<String, Value>,

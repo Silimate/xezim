@@ -146,7 +146,8 @@ use serde::ser::{SerializeSeq, Serializer};
 // seventh byte is 1 downstream, so no number upstream takes later collides.
 // §16.5.1: a sampled-value function saves its samples, no longer the values of the slot.
 // §16.9.3: SampledWatch::scope, Simulator::default_clockings, BlockClock in ::sampled_site_clock.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xca";
+// §7.4.1, §8.11: MethodAdmission::instance_field_dims.
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xce";
 
 #[derive(Default)]
 struct Session {

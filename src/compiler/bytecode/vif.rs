@@ -217,7 +217,14 @@ impl BytecodeCompiler<'_> {
                         .and_then(|m| self.packed_shape_at(m, &name).copied())
                         .unwrap_or(1);
                     access = VifAccess::PackedElem(0, ew, dim);
-                    (ew, false, 0, 5u8)
+                    // §7.4.1: an element of a signed named type is signed.
+                    let signed = self.typedef_types.is_some_and(|types| {
+                        self.var_decl_types
+                            .and_then(|decls| super::declared_type_of(&name, decls, types))
+                            .and_then(|dt| super::signed_named_packed_elem_depth(dt, types))
+                            == Some(1)
+                    });
+                    (ew, signed, 0, 5u8)
                 } else {
                     return None;
                 }

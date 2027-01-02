@@ -1594,6 +1594,11 @@ impl<'a> BytecodeCompiler<'a> {
         root: &crate::ast::expr::Expression,
     ) -> Option<u32> {
         let (coll, _, recv) = self.member_coll_elem_target(root)?;
+        // §7.4.5: the second index of `q[i][j]` on a queue of queues takes an
+        // element, not a row of a packed one.
+        if (self.class_field(root)).is_some_and(|(_, field)| field.unpacked > 1) {
+            return None;
+        }
         if recv
             .as_ref()
             .is_some_and(|b| self.foreign_colls(b).is_some())
@@ -2022,6 +2027,11 @@ impl<'a> BytecodeCompiler<'a> {
         // Same admission as the element read itself (bare member in the
         // plan's collision-excluded set, or a dotted `this.aa`/`obj.aa`).
         let (coll, _, recv) = self.member_coll_elem_target(root)?;
+        // §7.4.5: the second index of `q[i][j]` on a queue of queues takes an
+        // element, not a row of a packed one.
+        if (self.class_field(root)).is_some_and(|(_, field)| field.unpacked > 1) {
+            return None;
+        }
         if recv
             .as_ref()
             .is_some_and(|b| self.foreign_colls(b).is_some())

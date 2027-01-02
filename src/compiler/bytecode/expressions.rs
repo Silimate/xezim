@@ -229,10 +229,12 @@ impl<'a> BytecodeCompiler<'a> {
         // (`lane_t [0:8] x; x[1]`) is signed; the slice that read it is not.
         // A select of a member reached through member selects
         // (`a.R[k].ts[1]`) is signed in the same way, as
-        // `member_select_signed` tells the sign lookup.
+        // `member_select_signed` tells the sign lookup, and so is one of a
+        // class property (`this.ts[1]`, `class_select_signed`).
         if matches!(expr.kind, ExprKind::Index { .. })
             && (self.packed_named_select_signed(expr)
-                || self.member_select_signed(expr) == Some(true))
+                || self.member_select_signed(expr) == Some(true)
+                || self.class_select_signed(expr) == Some(true))
         {
             self.emit(Insn::SetSigned(result));
         }
@@ -2579,7 +2581,9 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("member_range_unknown");
                         return None;
                     }
-                    if self.member_chain_dims(expr).is_some_and(|d| d.len() > 1) {
+                    // §7.4.3: a run of rows is read below only by the width of
+                    // one row; as a run of bits it would be another value.
+                    if self.member_elem_range(expr) {
                         self.bail("range_sel_member_elements");
                         return None;
                     }
@@ -2625,7 +2629,11 @@ impl<'a> BytecodeCompiler<'a> {
                         // slices (128 bits), not bits 1..0. Scale the bounds by
                         // the registered element width; a plain vector has no
                         // entry and keeps the historical bit-range meaning.
-                        if let ExprKind::Ident(h) = &expr.kind {
+                        // A class property's own dimensions place it below.
+                        let class_dims = self.class_field_dims(expr).is_some();
+                        if let ExprKind::Ident(h) = &expr.kind
+                            && !class_dims
+                        {
                             if let Some(ew) = self.packed_elem_width_of(h).filter(|&w| w > 1) {
                                 let dim = self.packed_outer_dim(h);
                                 let lsb_l = Self::packed_elem_lsb(dim, l as i64, ew);
@@ -2645,7 +2653,7 @@ impl<'a> BytecodeCompiler<'a> {
                         // (`a[0][5:0]` on `logic [3:0][5:0][7:0] a` is 48
                         // bits), so the mapped slots scale by their width.
                         let elem = match &expr.kind {
-                            ExprKind::Ident(_) => None,
+                            ExprKind::Ident(_) if !class_dims => None,
                             _ => self.part_select_elem(expr),
                         };
                         let (mut phys_l, mut phys_r) = (l as i64, r as i64);
@@ -2701,7 +2709,9 @@ impl<'a> BytecodeCompiler<'a> {
                     let elems = matches!(&expr.kind, ExprKind::Ident(h)
                         if self.packed_elem_width_of(h).is_some_and(|w| w > 1))
                         || matches!(&expr.kind, ExprKind::Index { .. }
-                            if self.part_select_elem(expr).is_some());
+                            // §7.4.5: rows are left after the outer index.
+                            if self.part_select_elem(expr).is_some())
+                        || self.member_chain_dims(expr).is_some_and(|d| d.len() > 1);
                     let plain = !elems
                         && matches!(
                             &expr.kind,
@@ -2754,7 +2764,9 @@ impl<'a> BytecodeCompiler<'a> {
                         self.bail("member_range_unknown");
                         return None;
                     }
-                    if self.member_chain_dims(expr).is_some_and(|d| d.len() > 1) {
+                    // §7.4.3: a run of rows is read below only by the width of
+                    // one row; as a run of bits it would be another value.
+                    if self.member_elem_range(expr) {
                         self.bail("range_sel_member_elements");
                         return None;
                     }

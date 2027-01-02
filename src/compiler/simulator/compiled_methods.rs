@@ -4326,6 +4326,20 @@ impl Simulator {
                             .collect();
                         let indexed: HashMap<String, u32> = widths
                             .keys()
+                            // §7.4.1: a select of an element of a signed named
+                            // type is signed, which the table does not say.
+                            .filter(|f| {
+                                owners
+                                    .get(f.as_str())
+                                    .and_then(|(_, cd)| cd.property_types.get(f.as_str()))
+                                    .is_some_and(|dt| {
+                                        super::bytecode::signed_named_packed_elem_depth(
+                                            dt,
+                                            &self.module.typedef_types,
+                                        )
+                                        .is_none()
+                                    })
+                            })
                             .filter_map(|f| {
                                 let (ew, ..) =
                                     self.class_prop_packed_shape_for_class(class, f)?;
@@ -4336,6 +4350,9 @@ impl Simulator {
                             facts.instance_indexed_fields.insert(class.clone(), indexed);
                         }
                         facts.instance_field_ranges.insert(class.clone(), ranges);
+                        facts
+                            .instance_field_dims
+                            .insert(class.clone(), self.class_prop_select_dims(class));
                         facts.instance_field_widths.insert(class.clone(), widths);
                         if let Some(cd) = self.module.classes.get(class.as_str()) {
                             let mut chain = vec![std::sync::Arc::clone(cd)];
@@ -4913,6 +4930,9 @@ impl Simulator {
                         );
                     }
                     compiler.set_local_typedef_types(local_typedef_types);
+                    // The cache key has the receiver's specialization; 0 stands
+                    // for every receiver without one of its own (§8.25).
+                    compiler.own_type_args = spec_id != 0;
                     compiler.set_unresolved_type_names(unresolved_type_names);
                     if handle != 0 && self.class_chain_has_value_params(cname) {
                         let owners = self.prop_owners(cname);
@@ -5086,6 +5106,11 @@ impl Simulator {
                                 } else if let Some((width, ..)) =
                                     self.class_prop_packed_shape(handle, p)
                                     && width > 1
+                                    && super::bytecode::signed_named_packed_elem_depth(
+                                        &cd.property_types[p],
+                                        &self.module.typedef_types,
+                                    )
+                                    .is_none()
                                 {
                                     compiler.indexed_fields.insert(p.clone(), width);
                                 }

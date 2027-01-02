@@ -610,6 +610,11 @@ impl<'a> BytecodeCompiler<'a> {
         if self.formal_member_chain(e).is_some() {
             return Some(false);
         }
+        // §11.8.1: before the arms below, which know a property by its whole
+        // value: a row or a bit of a signed one is unsigned.
+        if let Some(signed) = self.class_select_signed(e) {
+            return Some(signed);
+        }
         match &e.kind {
             ExprKind::Number(bx_number) if matches!(&**bx_number, NumberLiteral::Integer { .. }) => { let NumberLiteral::Integer {  signed, ..  } = &**bx_number else { unreachable!() }; Some(*signed) },
             ExprKind::Number(bx_number1) if matches!(&**bx_number1, NumberLiteral::UnbasedUnsized(_)) => Some(false),
@@ -1540,12 +1545,15 @@ impl<'a> BytecodeCompiler<'a> {
                 .or_else(|| self.bare_member_width(hier))
                 .or_else(|| self.class_member_expr_width_signed(expr).map(|(w, _)| w))
                 .or_else(|| self.constant_width(hier))
+                .or_else(|| self.class_select_width(expr))
                 .unwrap_or(0),
             ExprKind::MemberAccess(bx_member_access9) if self.method_mode => { let (base, member) = (&bx_member_access9.expr, &bx_member_access9.member); self
                 .handle_member_width(base, &member.name)
                 .or_else(|| self.class_scoped_enum(base, &member.name).map(|v| v.width))
                 .or_else(|| self.member_constant(expr).map(|v| v.width))
                 .or_else(|| self.class_member_expr_width_signed(expr).map(|(w, _)| w))
+                // §7.2.1: a member of a struct property (`this.s.m`).
+                .or_else(|| self.class_select_width(expr))
                 .unwrap_or(0) },
             ExprKind::Number(n) => self.eval_number_static(n).map(|v| v.width).unwrap_or(32),
             ExprKind::Binary { op, left, right } => {
@@ -1711,6 +1719,13 @@ impl<'a> BytecodeCompiler<'a> {
             {
                 8
             }
+            // §7.4.1, §11.6.1: a select of a class property is as wide as the
+            // dimensions that are left (`this.v[r]`, `h.s.m[1]`, `q[i][r]`).
+            // The collection arms below answer for an unpacked array's
+            // element, which for a packed property is all of it.
+            ExprKind::Index { .. } if self.class_select_width(expr).is_some() => {
+                self.class_select_width(expr).unwrap_or(1)
+            }
             // §7.4.1: an element select of a register-backed packed local
             // (`t[2]`, `t3[1][2]`) is the element its dimension holds; the
             // design's tables below describe signals, and a block local
@@ -1802,6 +1817,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // width of the receiver's declared class.
                 // §7.4.1: an element of a member with several packed
                 // dimensions (`a.R[1].m[1]`) is that element.
+                // §25.9: an element of an interface's array (`vif.mem[i]`).
                 ExprKind::MemberAccess(_bx_member_access11) => self
                     .member_coll_elem_width(base)
                     .or_else(|| self.member_chain_width(expr))

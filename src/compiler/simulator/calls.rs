@@ -3930,13 +3930,6 @@ impl Simulator {
                     enc = self.module.classes.get(&outer).and_then(|cd| cd.enclosing.clone());
                 }
             }
-            // Handle static/constructor call: class_name::f() or new()
-            if let Some(class_def) = self.module.classes.get(name).cloned() {
-                return self.instantiate_class(&class_def, args);
-            }
-            if let Some(cg_def) = self.covergroup_def_for(name) {
-                return self.instantiate_covergroup(&cg_def, args);
-            }
             // DPI import call — through an instance path (`u_a.c_fn()`), the
             // call runs in that instance's scope (§35.5.3). The prefix is
             // looked up in the sorted instance index: every dotted call that

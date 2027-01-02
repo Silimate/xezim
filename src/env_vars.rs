@@ -989,16 +989,16 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Lint: accept a string assigned to an integral variable without a cast, with a warning (§6.16; 1 enables)",
     ),
     (
+        "XEZIM_RELAX_TAGGED_MEMBER",
+        "Run: downgrade the tagged-union member read/write tag-mismatch runtime error to a warning (§7.3.2, §11.9; 1 enables)",
+    ),
+    (
         "XEZIM_RELAX_UNCONNECTED_INTERFACE_PORT",
         "Elab: elaborate an instance that leaves an interface port unconnected (§25.3), with a warning (1 enables)",
     ),
     (
         "XEZIM_RELAX_UNTYPED_OUTPUT_PORT",
         "Lint: take an output port declared with no data type, which a procedural block assigns, as a variable, with a warning (§23.2.2.3, §6.5; 1 enables)",
-    ),
-    (
-        "XEZIM_RELAX_TAGGED_MEMBER",
-        "Run: downgrade the tagged-union member read/write tag-mismatch runtime error to a warning (§7.3.2, §11.9; 1 enables)",
     ),
     (
         "XEZIM_RELAX_USE_BEFORE_DECL",

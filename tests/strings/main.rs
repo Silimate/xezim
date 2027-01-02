@@ -20,6 +20,7 @@ mod dpi_semantics;
 mod dpi_unit_scope;
 mod fixed_string_array_dims;
 mod format_lrm_compliance;
+mod swrite_byte_array_target;
 mod format_decimal_zero_pad;
 mod format_real_integral_889;
 mod format_sibling_fixes;
@@ -75,6 +76,7 @@ mod vpi_array_ports;
 mod vpi_interface_array;
 mod vpi_assertion_controls;
 mod vpi_callbacks;
+mod vpi_chk_error_failed_calls;
 mod vpi_deposit_unchanged_driver;
 mod vpi_deposit_sticky_net;
 mod vpi_mcd_and_time_queries;
@@ -106,6 +108,7 @@ mod format_unknown_spec_no_eval;
 mod p_format_aggregates_566;
 
 mod format_backslash_literal;
+mod scan_binary_and_eof;
 mod scan_zero_width;
 mod review_vpi_scoped_callee_deposit;
 mod vpi_deferred_rw_writes;
@@ -148,3 +151,9 @@ mod vpi_coverage_control;
 mod vpi_rw_write_inactive;
 mod percent_p_string_expression;
 mod string_method_default_display;
+mod class_struct_string_member_length;
+mod library_binding_info;
+mod string_literal_byte_array;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;

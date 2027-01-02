@@ -396,7 +396,8 @@ fn instruction<const COUNT: bool>(
         | StmtFallback(..)
         | EvalExprFallback(..)
         | LoadDynElem(..)
-        | StoreDynElem(..) => return Err(Reason::Opaque),
+        | StoreDynElem(..)
+        | FrameArray(..) => return Err(Reason::Opaque),
         LoadProcessLocal(..)
         | LoadStaticLocal(..)
         | StoreStaticLocal(..)
@@ -435,6 +436,7 @@ fn instruction<const COUNT: bool>(
         | ForeachKeys(..)
         | ForeachNext(..)
         | RetCollection(..)
+        | CopyLocalQueue(..) | TriggerMember(..) | ConcatMemberQueues(..) | ScopedTime(..)
         | AssignPendingColl(..)
         | WaitDelayReg(..)
         | WaitEdge(..)

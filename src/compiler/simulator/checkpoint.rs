@@ -122,15 +122,32 @@ use serde::ser::{SerializeSeq, Serializer};
 // Virtual interface declarations in the method admission table.
 // Struct cells, formatted output operands and method admission layouts.
 // Clock event lists, sampled sites and the original clock for output skew.
+// §8.4, §13.5.2: PreboundCompiledMethod::frame_leaves may hold class-handle leaves.
+// §10.4.2: NbaSlow::struct_pattern.
+// §14.3, §4.4.2: clocking blocks tick again in the late passes of a slot.
+// §6.21 (#3071): element IDs for transient arrays are no longer cached.
+// §13.5: QueueLocalSave::cells.
+// §6.21: parked_members.
+// §6.21: the names of the static block variables.
+// §21.3.2: fmonitors (the active $fmonitor tasks, §21.3.2).
+// §19.9: saved coverage rows pending instance construction.
+// §9.7: SuspendedProc carries the event waiter it re-arms on resume.
+// §8.25: the widths of properties per specialization are no longer saved.
+// §6.24.1, §11.8.1: saved code gives a cast to an integral type that type's sign.
+// P1: ClassLayout::handle_slots and ::type_param_slots.
+// M2.1: has_method_cache merged into class_has_method_memo.
+// P3.3: ClassLayout::has_type_param_props.
+// M2.4: ClassId / (ClassId, u16) keyed class-metadata memos are derived and skipped.
+// §9.4.3, §14.13: Simulator::cond_waiter_polled and ::cond_waiter_checks.
+// §8.25: event_type_names_cell.
+// §9.4.2: InstanceEventKeys::Linked.
+// §9.4.2.3: InstanceEventWaiter::guard.
 // Downstream assertion counts and coverage state accompany upstream's scheduler state: the
 // seventh byte is 1 downstream, so no number upstream takes later collides.
-// §6.24.1, §11.6.1: saved code gives a cast to an integral type that type's width and sign.
-// §9.4.3, §14.13: Simulator::cond_waiter_polled and ::cond_waiter_checks.
-// §8.25: the widths of properties per specialization are no longer saved.
 // §16.5.1: a sampled-value function saves its samples, no longer the values of the slot.
 // §16.9.3: SampledWatch::scope, Simulator::default_clockings, BlockClock in ::sampled_site_clock.
 // §7.4.1, §8.11: MethodAdmission::instance_field_dims.
-const MAGIC: &[u8; 8] = b"XZCKPT\x01\xcd";
+const MAGIC: &[u8; 8] = b"XZCKPT\x01\xce";
 
 #[derive(Default)]
 struct Session {
@@ -914,6 +931,7 @@ checkpoint_once_cells!(
     struct_coll_member_prop_names,
     indexed_coll_roots,
     class_member_names_cell,
+    event_type_names_cell,
     covergroup_leaf_names,
     chained_coll_member_names,
 );
@@ -1332,6 +1350,11 @@ impl Simulator {
         // for a slot belong to the run this one replaces.
         self.watch_lists = Default::default();
         self.slot_samples = Default::default();
+        // §16.5.1: the saved slot has settled. Its pre-NBA edge baseline
+        // must not become the first sample of the following slot.
+        for i in 0..self.preponed_ids.len() {
+            self.seed_prev_from_current(self.preponed_ids[i]);
+        }
         // Caches keyed by an address in the run that wrote the checkpoint.
         self.recv_call_memo.clear();
         // §23.10: the scopes that have parameters come from the restored table.
@@ -1366,6 +1389,13 @@ impl Simulator {
         // Serializing its Arc values duplicates every declaring class for
         // every property. Rebuild it lazily from the restored shared table.
         self.prop_owner_index.borrow_mut().clear();
+        self.class_meta.borrow_mut().exact_to_id.clear();
+        self.prop_raw_ty_cache.borrow_mut().clear();
+        self.class_coll_index.borrow_mut().clear();
+        self.prop_width_memo.borrow_mut().clear();
+        self.method_def_cache.borrow_mut().clear();
+        self.nonvirtual_target_cache.borrow_mut().clear();
+        self.is_static_method_memo.borrow_mut().clear();
         self.task_frame_eligibility.clear();
         self.task_frame_cache.clear();
         self.flat_task_frame_cache.clear();
@@ -1588,7 +1618,6 @@ checkpoint_state!(
     armed_output_bitmap,
     armed_output_blocks,
     armed_output_ranges,
-    array_elem_ids,
     array_local_packed_dims,
     assert_ctl,
     assert_ctl_on,
@@ -1613,6 +1642,7 @@ checkpoint_state!(
     case_ctl_by_entry,
     case_ctl_dsts,
     case_ctl_rearm_pending,
+    cg_task_events,
     cg_event_waiters,
     cg_heap,
     cg_instance_event_waiters,
@@ -1623,11 +1653,11 @@ checkpoint_state!(
     cg_type_options,
     changed_edge_pos,
     class_assoc_defaults,
-    class_coll_index,
     class_context_stack,
     class_enclosing_cache,
     class_event_prop_names,
     class_gc_heap_len,
+    class_gc_allocs,
     class_gc_live,
     class_gc_live_signals,
     class_gc_released,
@@ -1763,6 +1793,7 @@ checkpoint_state!(
     event_healed,
     event_measure,
     event_obj_ids,
+    event_param_classes,
     event_obj_slots,
     event_phase,
     event_queue,
@@ -1820,7 +1851,7 @@ checkpoint_state!(
     gate_obs,
     gate_off_delay_by_id,
     growth_trace_next,
-    has_method_cache,
+    has_member_owners,
     has_coll_rows,
     has_static_class_arrays,
     has_extra_class_colls,
@@ -1836,7 +1867,6 @@ checkpoint_state!(
     intra_cond_next,
     intra_saved,
     intra_saved_next,
-    is_static_method_memo,
     join_waiters,
     killed_pids,
     last_vif_return,
@@ -1879,7 +1909,6 @@ checkpoint_state!(
     mbx_msg_kinds,
     mbx_patterns,
     member_coll_cache,
-    method_def_cache,
     method_receiver_cache,
     method_receiver_hint_ids,
     modclass_colls,
@@ -1888,6 +1917,7 @@ checkpoint_state!(
     neg_timing,
     pla_calls,
     monitor,
+    fmonitors,
     monitor_arg_prev,
     monitor_m_suffix,
     monitor_paused,
@@ -1908,9 +1938,9 @@ checkpoint_state!(
     next_sync_wake,
     next_weak_ref_id,
     nonstatic_scope_reported,
-    nonvirtual_target_cache,
     null_call_reported,
     obj_rng,
+    obj_default_rng,
     output,
     p_top_level,
     packed,
@@ -1928,6 +1958,7 @@ checkpoint_state!(
     par_cal_ticks,
     partial_forces,
     force_active_ids,
+    parked_members,
     pattern_scratch_free,
     pattern_scratch_seq,
     pending_local_shape,
@@ -1989,9 +2020,7 @@ checkpoint_state!(
     program_initials_live,
     program_pid_scope,
     program_pids,
-    prop_raw_ty_cache,
     prop_vif_bindings,
-    prop_width_memo,
     queue_elem_moves,
     queue_frame_saves,
     queue_key_scratch,
@@ -1999,6 +2028,7 @@ checkpoint_state!(
     queue_save_pool,
     queues,
     quiet_bits,
+    quiet_member_switch,
     quiet_valid,
     rand_elem_ranges,
     rand_fail_hinted,
@@ -2092,9 +2122,12 @@ checkpoint_state!(
     struct_root_names,
     struct_root_names_built,
     stuck_clock_aborted,
+    suspended_pids,
+    suspended_proc_info,
     sva_preponed,
     sva_preponed_names,
     sva_preponed_slot,
+    has_guarded_assertion_clock,
     sva_sites,
     sync_name_pool,
     t0_delay_deferred,

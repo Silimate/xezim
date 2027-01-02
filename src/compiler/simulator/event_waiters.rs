@@ -953,6 +953,15 @@ impl Simulator {
             // Woken by an earlier trigger in this slot: they resume first.
             triggered_conts.splice(0..0, early);
         }
+        // §9.4.2: a signal of an event list with class events changed.
+        if self.instance_event_waiters.any_linked() {
+            for i in 0..triggered_conts.len() {
+                let pid = triggered_conts[i].0;
+                if self.instance_event_waiters.is_linked(pid) {
+                    self.end_linked_wait(pid);
+                }
+            }
+        }
         // With no process before them, these have their turn now.
         let turns = triggered_conts
             .iter()

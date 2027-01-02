@@ -61,11 +61,7 @@ fn library_file_macros_follow_the_carry_switch() {
     write(&dir, "plain_mid.v", "module mid;\n  leaf l();\nendmodule\n");
     write(&dir, "top.sv", TOP);
     write(&dir, "top_w7.sv", &format!("`define W 7\n{TOP_LEAF}"));
-    write(
-        &dir,
-        "top_undef_w7.sv",
-        &format!("`undef W\n`define W 7\n{TOP_LEAF}"),
-    );
+    write(&dir, "top_release.sv", &format!("`undef W\n`define W 7\n{TOP_LEAF}"));
     write(&dir, "top_leaf.sv", TOP_LEAF);
     write(&dir, "lib/defs.vh", "`define W 9\n");
     write(
@@ -107,9 +103,8 @@ fn library_file_macros_follow_the_carry_switch() {
             &["top_w7.sv", "-y", "lib2", "+libext+.v"],
             [U, "leaf sees W=7", "leaf sees W=7"],
         ),
-        // A command-line define reaches every library file. A source file's
-        // redefinition doesn't replace it; one after an `undef` does, and
-        // reaches a library file only when it carries.
+        // A command-line define survives plain redefinitions in both
+        // source and library files until explicitly undefined.
         (
             &["top_leaf.sv", "-v", "leaf.v", "+define+W=3"],
             ["leaf sees W=3"; 3],
@@ -127,7 +122,11 @@ fn library_file_macros_follow_the_carry_switch() {
             ["leaf sees W=3"; 3],
         ),
         (
-            &["top_undef_w7.sv", "-v", "leaf.v", "+define+W=3"],
+            &["top.sv", "-v", "mid.v", "-v", "leaf.v", "+define+W=3"],
+            ["leaf sees W=3"; 3],
+        ),
+        (
+            &["top_release.sv", "-v", "leaf.v", "+define+W=3"],
             ["leaf sees W=3", "leaf sees W=7", "leaf sees W=7"],
         ),
         // What the source file itself sees of the two.

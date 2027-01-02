@@ -15,6 +15,8 @@ mod expressions;
 mod vif;
 mod struct_cells;
 mod fallbacks;
+mod frame_arrays;
+pub(crate) use frame_arrays::FrameArrayVar;
 mod inlining;
 mod locals;
 pub(super) use locals::stmt_children;
@@ -121,6 +123,9 @@ pub(crate) struct FieldDims {
 /// Immutable admission facts shared by all method compiles in one design.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MethodAdmission {
+    /// Facts shared by all methods until the class declarations change.
+    pub string_returns: HashSet<String>,
+    pub subclasses: HashMap<String, Vec<String>>,
     /// Non-static virtual interface properties and concrete interface paths.
     pub vif_types: HashMap<String, HashMap<String, String>>,
     pub vif_instances: HashMap<String, Vec<String>>,
@@ -130,7 +135,7 @@ pub(crate) struct MethodAdmission {
     /// class's `get(output ...)` vs another's input-only `get`) from
     /// spuriously declining the other call's compile.
     pub writeback_positions: HashMap<(String, String), HashSet<usize>>,
-    /// Formal positions with unpacked dimensions (directly or through a
+    /// Formal positions with unpacked structs or dimensions (directly or through a
     /// typedef), keyed like `writeback_positions` by the class that declares
     /// the method; free functions and tasks under the class `""` and their
     /// unqualified name.
@@ -165,6 +170,10 @@ pub(crate) struct MethodAdmission {
     pub struct_parameters: HashSet<(String, String)>,
     pub struct_shapes: HashMap<String, HashMap<String, StructShape>>,
     pub instance_struct_cell_widths: HashMap<String, HashMap<String, (u32, bool)>>,
+    /// §7.4.1: element width (> 1) of each multi-dimensional packed-vector
+    /// instance field per declared class, for element reads/writes through a
+    /// handle (`h.m[i]`).
+    pub instance_indexed_fields: HashMap<String, HashMap<String, u32>>,
     /// Precomputed `ClassLayout` slot index per `(declared_class, field_name)`
     /// for O(1) hinted `LoadClassMember` / `StoreClassMember`.
     pub instance_field_slots: HashMap<String, HashMap<String, u16>>,
@@ -407,6 +416,18 @@ pub struct CompiledBlock {
 pub(super) struct PreboundCompiledMethod {
     /// (formal name, seed width); width 0 = keep the caller's width.
     pub formals: Vec<(String, u32)>,
+    /// §13.5: the unpacked array formals of a free function the body keeps
+    /// in frame arrays, as (port index, direction); frame-array slot `k`
+    /// holds the `k`-th.
+    pub frame_array_formals: std::rc::Rc<Vec<(usize, crate::ast::types::PortDirection)>>,
+    /// §7.2, §13.4.1: the body rewritten over leaf locals for unpacked-struct
+    /// locals and result (`struct_results.rs`), when it has any.
+    #[serde(skip)]
+    pub struct_body: Option<std::rc::Rc<super::simulator::struct_results::StructBodyPlan>>,
+    /// §13.5.2: indices into `frame_leaves` of the leaves of output, inout
+    /// and ref struct formals, written back to the frame at exit.
+    #[serde(default)]
+    pub writeback_leaves: std::rc::Rc<Vec<usize>>,
     /// Seed widths only — the block-cache key component; `Rc` so a call
     /// clones a refcount instead of rebuilding the `Vec`.
     pub formal_widths: std::rc::Rc<Vec<u32>>,
@@ -530,6 +551,28 @@ pub struct CompiledMethodEntry {
     /// recorded on entry (needed only when `$cast` or an AST fallback runs).
     #[serde(default = "default_true")]
     pub needs_decl_meta: bool,
+    /// §6.21, §7.4, §7.5: the shape of each frame-array slot the block
+    /// uses (`frame_array_shapes`); empty for a block that uses none.
+    #[serde(default)]
+    pub frame_arrays: Vec<Option<FrameArrayShape>>,
+}
+
+/// The shape of each frame-array slot `block` operates on, by slot.
+pub(crate) fn frame_array_shapes(block: &CompiledBlock) -> Vec<Option<FrameArrayShape>> {
+    let mut out: Vec<Option<FrameArrayShape>> = Vec::new();
+    for insn in &block.instructions {
+        if let Insn::FrameArray(op) = insn {
+            let s = op.shape();
+            let k = s.slot as usize;
+            if out.len() <= k {
+                out.resize(k + 1, None);
+            }
+            if out[k].is_none() {
+                out[k] = Some(s.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Result of probing / populating the compiled-class-method cache for a
@@ -578,6 +621,9 @@ struct LocalArrayBind {
     /// The elements' declared signedness when every element is stamped with
     /// it (an inlined array formal); None when unknown.
     elem_signed: Option<bool>,
+    /// The declared range runs from high to low (`[3:0]`), so the leftmost
+    /// element (§7.6) is the last register.
+    descending: bool,
 }
 
 /// §6.21: how a method body's static local with an initializer lowers
@@ -893,7 +939,7 @@ pub struct BytecodeCompiler<'a> {
     pub scope_hint: Option<String>,
     /// §26.3: `pkg::member` -> value of every package enum member,
     /// shared by the module-code compilers (`pkg_enum_consts` is the
-    /// method-mode snapshot). A member two packages both declare reaches
+    /// borrowed method-mode table). A member two packages both declare reaches
     /// the compiler as the two-segment `pkg.member` the inliner spells it
     /// with; resolving that by name landed on the bare signal twin.
     pkg_enum_consts_ref: Option<&'a HashMap<String, Value>>,
@@ -972,14 +1018,11 @@ pub struct BytecodeCompiler<'a> {
     /// §6.21: the method body's static locals declared with an
     /// initializer, by declarator name offset (see `StaticInitPlan`).
     method_static_inits: HashMap<usize, StaticInitPlan>,
-    /// class-perf P2: method names returning `string` in every declaring
-    /// class — string-concat operand typing for method-call operands.
-    method_string_ret_names: HashSet<String>,
     /// class-perf P2: package-scope enum constants `pkg::NAME` -> value,
     /// for `uvm_pkg::UVM_NONE`-style report-macro arguments. Width>64
     /// entries are omitted (those decline to the AST, which reads the
     /// full Value from the parameter table).
-    pkg_enum_consts: HashMap<String, Value>,
+    pkg_enum_consts: Option<&'a HashMap<String, Value>>,
     /// Names declared as members/statics by the method's class OR any
     /// ENCLOSING class (so a nested method can lexically reach an outer
     /// static). In method mode a BARE Ident matching one of these names must
@@ -1096,6 +1139,10 @@ pub struct BytecodeCompiler<'a> {
     pub(crate) class_foreach_bounds: HashMap<String, Vec<(i64, i64)>>,
     pub(crate) vif_registers: HashMap<String, String>,
     pub(crate) vif_functions: Option<&'a HashMap<String, FunctionDeclaration>>,
+    pub(crate) clocking_blocks: Option<&'a HashMap<String, crate::ast::decl::ClockingDeclaration>>,
+    /// Struct-valued type arguments belong to this receiver specialization,
+    /// never to the design-wide admission cache (§8.25).
+    pub(crate) bound_struct_formals: HashMap<(String, String), HashSet<usize>>,
     pub(crate) method_admission: Option<std::rc::Rc<MethodAdmission>>,
     /// Per-specialization instance field widths and signedness for `this` when
     /// the class chain has value parameters (where `MethodAdmission` cannot
@@ -1419,6 +1466,24 @@ pub struct BytecodeCompiler<'a> {
     /// bank — the registers have no runtime indexing — so any dynamic access
     /// fails the enclosing compile, which rolls back to the AST path.
     local_array_regs: HashMap<String, LocalArrayBank>,
+    /// §6.21, §7.4, §7.5, §13.5: the frame arrays of a compiled free
+    /// function (`frame_arrays.rs`), by name: its dynamic and
+    /// two-dimensional array locals and the array formals the plan admits.
+    frame_array_vars: HashMap<String, FrameArrayVar>,
+    /// Frame-array slots handed out so far.
+    frame_array_slots: u16,
+    /// Every name a frame array took in this body, nested blocks included.
+    frame_array_names: HashSet<String>,
+    /// Set by the free-function planner: array locals may become frame
+    /// arrays, and these formals are frame arrays.
+    pub allow_frame_arrays: bool,
+    pub frame_array_formals: Vec<String>,
+    /// §13.4.1: the leaves (`<fn>.<member>`) and kinds of an unpacked-struct
+    /// result, held in registers after the frame leaves (`struct_results.rs`).
+    pub method_result_leaves: Vec<(String, LocalKind)>,
+    /// §7.2: the unpacked-struct variables of the body by name, as
+    /// (member, leaf local, kind) in member order.
+    pub struct_leaf_vars: Vec<(String, Vec<(String, String, LocalKind)>)>,
     /// class-perf row 3: bare names of LOCAL queue / dynamic-array
     /// declarations compiled in this method body (delegated to the
     /// interpreter via a StmtFallback of the declaration, so the per-call
@@ -1671,8 +1736,7 @@ impl<'a> BytecodeCompiler<'a> {
             method_handle_local_types: HashMap::default(),
             method_static_locals: Vec::new(),
             method_static_inits: HashMap::default(),
-            method_string_ret_names: HashSet::default(),
-            pkg_enum_consts: HashMap::default(),
+            pkg_enum_consts: None,
             class_shadow_names: HashSet::default(),
             bare_member_names: HashSet::default(),
             member_class_names: HashSet::default(),
@@ -1710,6 +1774,8 @@ impl<'a> BytecodeCompiler<'a> {
             class_foreach_bounds: HashMap::default(),
             vif_registers: Default::default(),
             vif_functions: None,
+            clocking_blocks: None,
+            bound_struct_formals: HashMap::default(),
             method_admission: None,
             this_field_widths: HashMap::default(),
             this_field_signed: HashSet::default(),
@@ -1791,6 +1857,13 @@ impl<'a> BytecodeCompiler<'a> {
             local_const_vars: HashMap::default(),
             local_const_kinds: HashMap::default(),
             local_array_regs: HashMap::default(),
+            frame_array_vars: HashMap::default(),
+            frame_array_slots: 0,
+            frame_array_names: HashSet::default(),
+            allow_frame_arrays: false,
+            frame_array_formals: Vec::new(),
+            method_result_leaves: Vec::new(),
+            struct_leaf_vars: Vec::new(),
             local_coll_names: HashSet::default(),
             local_coll_strings: HashSet::default(),
             local_coll_elems: HashMap::default(),
@@ -2851,6 +2924,21 @@ impl crate::compiler::packed_assignment_pattern_plan::PatternTypeResolver
             return None;
         }
         Some(t.clone())
+    }
+
+    fn typedef_unpacked(
+        &mut self,
+        name: &crate::ast::types::TypeName,
+    ) -> Option<(
+        Vec<crate::ast::types::UnpackedDimension>,
+        crate::ast::types::DataType,
+    )> {
+        let (key, t) = self.0.typedef_type_entry(name, None)?;
+        let dims = self.0.typedef_unpacked_dims?.get(key)?.clone();
+        if dims.is_empty() {
+            return None;
+        }
+        Some((dims, t.clone()))
     }
 
     fn const_i64(&mut self, e: &Expression) -> Option<i64> {

@@ -202,8 +202,14 @@ impl Simulator {
         result
     }
 
-    /// Take the sample of watch `i`, whose clock has edged.
+    /// Take the sample of watch `i`, whose clock has edged, where the guard of
+    /// that clock holds (§9.4.2.3).
     fn sample_watch(&mut self, i: usize) {
+        if let Some(guard) = self.sampled_watches[i].clock_guard.clone()
+            && !self.eval_expr(&guard).is_true()
+        {
+            return;
+        }
         self.watch_counts[0] += 1;
         let replaced = self.enter_samples(i);
         let gated = self.sampled_watches[i].gate.is_some();

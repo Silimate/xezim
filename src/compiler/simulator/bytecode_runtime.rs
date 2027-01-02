@@ -86,7 +86,12 @@ Insn::ForeachKeys(..) | Insn::ForeachNext(..) => {
     debug_assert!(false, "foreach insn in isolated comb exec");
     break;
 }
-Insn::RetCollection(..) | Insn::AssignPendingColl(..) => {
+Insn::RetCollection(..)
+| Insn::CopyLocalQueue(..)
+| Insn::TriggerMember(..)
+| Insn::ConcatMemberQueues(..)
+| Insn::ScopedTime(..)
+| Insn::AssignPendingColl(..) => {
     debug_assert!(false, "ret-collection insn in isolated comb exec");
     break;
 }
@@ -103,10 +108,10 @@ Insn::Resize(reg, width) => {
     }
 }
 Insn::Add(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].add(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_add(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Sub(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].sub(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_sub(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Mul(d, l, r) => {
     $r[*d as usize] = $r[*l as usize].mul(&$r[*r as usize]);
@@ -118,33 +123,31 @@ Insn::Mod(d, l, r) => {
     $r[*d as usize] = $r[*l as usize].modulo(&$r[*r as usize]);
 }
 Insn::BitAnd(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].bitwise_and(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_bitand(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::BitOr(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].bitwise_or(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_bitor(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::BitXor(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].bitwise_xor(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_bitxor(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::BitXnor(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize]
-        .bitwise_xor(&$r[*r as usize])
-        .bitwise_not();
+    $r[*d as usize] = vm_exec_bitxnor(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::LogAnd(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].logic_and(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_logic_and(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::LogOr(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].logic_or(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_logic_or(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Eq(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].is_equal(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_eq(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Neq(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].is_not_equal(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_neq(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::CaseEq(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].case_eq(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_case_eq(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::CaseLut(b_case_lut) => {
     let (d, src, lut) = (&b_case_lut.dest, &b_case_lut.base, b_case_lut);
@@ -158,23 +161,23 @@ Insn::CaseLut(b_case_lut) => {
     $r[*d as usize].copy_from(src);
 }
 Insn::BinOpConstAdd2(a) => {
-    $r[a.d1 as usize] = $r[a.s1 as usize].add(&a.k1);
-    $r[a.d2 as usize] = $r[a.s2 as usize].add(&a.k2);
+    $r[a.d1 as usize] = vm_exec_add(&$r[a.s1 as usize], &a.k1);
+    $r[a.d2 as usize] = vm_exec_add(&$r[a.s2 as usize], &a.k2);
 }
 Insn::BinOpConst(b_bin_op_const) => {
     let (d, s, k, kind) = (&b_bin_op_const.dest, &b_bin_op_const.src, &b_bin_op_const.val, &b_bin_op_const.kind);
     use super::bytecode::BinOpConstKind as K;
     let (d, s) = (*d as usize, *s as usize);
-    match kind {
-        K::Add => $r[d] = $r[s].add(&**k),
-        K::Eq => $r[d] = $r[s].is_equal(&**k),
-        K::CaseEq => $r[d] = $r[s].case_eq(&**k),
-        K::Xor => $r[d] = $r[s].bitwise_xor(&**k),
-        K::And => $r[d] = $r[s].bitwise_and(&**k),
-        K::Or => $r[d] = $r[s].bitwise_or(&**k),
-        K::Mul => $r[d] = $r[s].mul(&**k),
-        K::Sub => $r[d] = $r[s].sub(&**k),
-    }
+    $r[d] = match kind {
+        K::Add => vm_exec_add(&$r[s], &**k),
+        K::Eq => vm_exec_eq(&$r[s], &**k),
+        K::CaseEq => vm_exec_case_eq(&$r[s], &**k),
+        K::Xor => $r[s].bitwise_xor(&**k),
+        K::And => $r[s].bitwise_and(&**k),
+        K::Or => $r[s].bitwise_or(&**k),
+        K::Mul => $r[s].mul(&**k),
+        K::Sub => $r[s].sub(&**k),
+    };
 }
 Insn::CasezEq(d, l, r) => {
     $r[*d as usize] = $r[*l as usize].casez_eq(&$r[*r as usize]);
@@ -183,17 +186,16 @@ Insn::CasexEq(d, l, r) => {
     $r[*d as usize] = $r[*l as usize].casex_eq(&$r[*r as usize]);
 }
 Insn::Lt(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].less_than(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_lt(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Leq(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].less_equal(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_leq(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Gt(d, l, r) => {
-    $r[*d as usize] = $r[*l as usize].greater_than(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_gt(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Geq(d, l, r) => {
-    $r[*d as usize] =
-        $r[*l as usize].greater_equal(&$r[*r as usize]);
+    $r[*d as usize] = vm_exec_geq(&$r[*l as usize], &$r[*r as usize]);
 }
 Insn::Shl(d, l, r) => {
     $r[*d as usize] = $r[*l as usize].shift_left(&$r[*r as usize]);
@@ -206,10 +208,10 @@ Insn::AShr(d, l, r) => {
         $r[*l as usize].arith_shift_right(&$r[*r as usize]);
 }
 Insn::BitNot(d, s) => {
-    $r[*d as usize] = $r[*s as usize].bitwise_not();
+    $r[*d as usize] = vm_exec_bitnot(&$r[*s as usize]);
 }
 Insn::LogNot(d, s) => {
-    $r[*d as usize] = $r[*s as usize].logic_not();
+    $r[*d as usize] = vm_exec_logic_not(&$r[*s as usize]);
 }
 Insn::Negate(d, s) => {
     $r[*d as usize] = Self::negate_value(&$r[*s as usize]);
@@ -300,6 +302,7 @@ Insn::Replicate(d, s, n) => {
         // of the operands." `{1{x}}` is still a concatenation, so it
         // must not hand the operand's sign flag through.
         let mut result = val;
+        result.is_fill = false;
         result.is_signed = false;
         $r[*d as usize] = result;
     } else {
@@ -838,9 +841,6 @@ impl Simulator {
                 }
                 Insn::LoadArrayElem(b_load_array_elem) => {
     let (dest, array_name, idx_reg) = (&b_load_array_elem.dest, &b_load_array_elem.array, &b_load_array_elem.index_reg);
-                    // Direct compute via array_first_id — no format!() / no
-                    // HashMap miss on cell access. Parallel-path equivalent
-                    // of the sequential array_elem_ids cache.
                     // §7.4.6 / §11.5.1: an UNKNOWN index reads x, NOT element 0.
                     // `to_u64()` returns None for an x/z value, and the old
                     // `unwrap_or(0)` silently read arr[0] — an AES S-box
@@ -882,7 +882,7 @@ impl Simulator {
                                 bytecode_array_elem_width(array_name, array_first_id, signal_table)
                             }
                         };
-                        vm_regs[*dest as usize] = if array_name.elem_two_state() {
+                        vm_regs[*dest as usize] = if array_name.elem_miss_is_zero() {
                             Value::zero(w)
                         } else {
                             Value::new(w)
@@ -937,7 +937,7 @@ impl Simulator {
                     // §7.4.5 / §11.5.1: an x/z or OOB index reads 0 for 2-state
                     // elements and all-x for 4-state elements.
                     let miss_val = || {
-                        if array_name.elem_two_state() {
+                        if array_name.elem_miss_is_zero() {
                             Value::zero((*width).max(1))
                         } else {
                             Value::new((*width).max(1))
@@ -997,6 +997,7 @@ impl Simulator {
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
+                | Insn::FrameArray(..)
                 | Insn::BlockingAssign(..)
                 | Insn::BlockingAssignDelayed(..)
                 | Insn::BlockingAssignDelayedReg(..)
@@ -1223,7 +1224,7 @@ impl Simulator {
                         vm_regs[*dest as usize].copy_from(&view[eid]);
                     } else {
                         let w = bytecode_array_elem_width(array_name, array_first_id, view);
-                        vm_regs[*dest as usize] = if array_name.elem_two_state() {
+                        vm_regs[*dest as usize] = if array_name.elem_miss_is_zero() {
                             Value::zero(w)
                         } else {
                             Value::new(w)
@@ -1443,7 +1444,7 @@ impl Simulator {
                     // §7.4.5 / §11.5.1: an x/z or OOB index reads 0 for 2-state
                     // elements and all-x for 4-state elements.
                     let miss_val = || {
-                        if array_name.elem_two_state() {
+                        if array_name.elem_miss_is_zero() {
                             Value::zero((*width).max(1))
                         } else {
                             Value::new((*width).max(1))
@@ -1654,6 +1655,7 @@ impl Simulator {
                 | Insn::LoadDynElem(..)
                 | Insn::QueuePop(..)
                 | Insn::StoreDynElem(..)
+                | Insn::FrameArray(..)
                 | Insn::CovHit(..)
                 | Insn::AssertImm(..)
                 | Insn::QualViolation(..)
@@ -2437,7 +2439,34 @@ impl Simulator {
                 // resolution walk + `try_run_compiled_method` prologue
                 // (singleton getters in hot loops). `None` falls through to
                 // the historic interpreter route, byte-identical.
-                let v = if n == 0 && self.module.classes.contains_key(recv) {
+                use super::bytecode::StaticReceiver;
+                let target = match &b_call_static_scoped.receiver {
+                    StaticReceiver::Plain => None,
+                    StaticReceiver::MemberTypedef(alias) => self.resolve_class_member_typedef_spec(recv, alias),
+                    StaticReceiver::Specialized(text)
+                    | StaticReceiver::SpecializedMembers(text, _) => self.resolve_call_spec_params(
+                        Some((recv.to_owned(), text.to_string())), &self.lexical_spec(),
+                    ),
+                };
+                let v = if let StaticReceiver::SpecializedMembers(_, names) =
+                    &b_call_static_scoped.receiver
+                {
+                    let args: Vec<_> = names.iter().map(|n| Self::frame_name_expr(&n.0)).collect();
+                    if let Some((base_class, sig)) = target {
+                        self.exec_static_in_spec(&base_class, sig, method, &args)
+                    } else {
+                        self.exec_class_scope_static_call(recv, method, &args)
+                    }.unwrap_or_else(|| Value::zero(32))
+                } else if let Some((base_class, sig)) = target {
+                    // Only input arguments are admitted for class member typedefs.
+                    let args: Vec<_> = (base..base + n)
+                        .map(|r| self.value_method_arg_expr(&self.vm_regs[r])).collect();
+                    self.exec_static_in_spec(&base_class, sig, method, &args)
+                        .unwrap_or_else(|| Value::zero(32))
+                } else if matches!(b_call_static_scoped.receiver, StaticReceiver::MemberTypedef(_)) {
+                    // Never dispatch an unresolved alias on the owner itself.
+                    Value::zero(32)
+                } else if n == 0 && self.module.classes.contains_key(recv) {
                     self.vm_try_direct_static_call(recv, method, base, n)
                         .unwrap_or_else(|| {
                             let (args, temps) =
@@ -2664,7 +2693,7 @@ impl Simulator {
                 }
                 let idx_val = self.vm_regs[*idx_reg as usize].clone();
                 let store: Option<String> = if let Some(name) = member.strip_prefix("\0static:") {
-                    Some(self.spec_static_coll_key(name).into_owned())
+                    Some(self.own_static_coll_store(name))
                 } else if let Some(name) = member.strip_prefix("\0pkg:") {
                     Some(name.to_owned())
                 }else if let Some(bare_name) =
@@ -3174,7 +3203,7 @@ impl Simulator {
             // arm's exact conversion so ForeachNext can only move it.
             Insn::ForeachKeys(b_foreach_keys) => {let (slot, handle_reg, member) = (&b_foreach_keys.slot, &b_foreach_keys.handle_reg, &b_foreach_keys.member);
                 let store: Option<String> = if let Some(name)=member.strip_prefix("\0static:") {
-                    Some(self.spec_static_coll_key(name).into_owned())
+                    Some(self.own_static_coll_store(name))
                 } else if let Some(name)=member.strip_prefix("\0pkg:") {Some(name.to_owned())} else if let Some(bare_name) =
                     Self::split_local_coll_marker(member)
                 {
@@ -3241,8 +3270,10 @@ impl Simulator {
                     .map(|key| {
                         if is_str {
                             Self::name_key_value(key)
+                        } else if kw > 64 {
+                            Value::from_str_radix(key, 16, kw)
                         } else {
-                            let mut v = Value::from_u64(key.parse::<i64>().unwrap_or(0) as u64, kw);
+                            let mut v = Value::from_u64(key.parse::<i128>().unwrap_or(0) as u64, kw);
                             v.is_signed = ks_sign;
                             v
                         }
@@ -3253,6 +3284,48 @@ impl Simulator {
                     self.foreach_arena.resize(s + 1, (Vec::new(), 0));
                 }
                 self.foreach_arena[s] = (vals, 0);
+                local_count += 1;
+            }
+            Insn::ConcatMemberQueues(data) => {
+                let (target, members) = data.as_ref();
+                let dst = self.local_coll_store(&target.0);
+                let mut total = 0usize;
+                let mut sources = Vec::with_capacity(members.len());
+                for member in members {
+                    if let Some(src) = self.instance_assoc_member(&member.0) {
+                        let n = self.get_queue_size(&src);
+                        total = total.saturating_add(n as usize);
+                        sources.push((src, n));
+                    }
+                }
+                let limit = self.bounded_write_len(&dst, total) as u64;
+                let mut written = 0;
+                for (src, n) in sources {
+                    for i in 0..n.min(limit - written) {
+                        self.queue_copy_elem(&src, i, &dst, written);
+                        written += 1;
+                    }
+                }
+                self.set_queue_size(&dst, written);
+                self.settle_after_proc_write();
+                local_count += 1;
+            }
+            Insn::TriggerMember(name, nonblocking) => {
+                if let Some(key) = self.resolve_this_event_field(&name.0) {
+                    if *nonblocking {
+                        self.pending_nba_instance_triggers.push(key);
+                    } else {
+                        self.fire_instance_event(key);
+                    }
+                }
+                local_count += 1;
+            }
+            Insn::CopyLocalQueue(names) => {
+                let src = self.local_coll_store(&names.1);
+                if let Some(dst) = self.instance_assoc_member(&names.0) {
+                    self.copy_whole_queue(&dst, &src);
+                    self.settle_after_proc_write();
+                }
                 local_count += 1;
             }
             // class-perf collection-return: materialize the returned literal
@@ -3845,6 +3918,9 @@ impl Simulator {
                 | Insn::Cast(..)
                 | Insn::ForeachKeys(..)
                 | Insn::RetCollection(..)
+                | Insn::TriggerMember(..)
+                | Insn::ConcatMemberQueues(..)
+                | Insn::CopyLocalQueue(..)
                 | Insn::AssignPendingColl(..) => {
                     local_count += self.exec_class_opcode(&insns[pc]);
                     if self.finished {
@@ -3909,17 +3985,11 @@ impl Simulator {
                 }
                 Insn::Add(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_add_sub(&self.vm_regs[l], &self.vm_regs[r], false) {
-                        Some((v, x, w, s)) => vm_store(&mut self.vm_regs[d], v, x, w, s),
-                        None => self.vm_regs[d] = self.vm_regs[l].add(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_add(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::Sub(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_add_sub(&self.vm_regs[l], &self.vm_regs[r], true) {
-                        Some((v, x, w, s)) => vm_store(&mut self.vm_regs[d], v, x, w, s),
-                        None => self.vm_regs[d] = self.vm_regs[l].sub(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_sub(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::Mul(d, l, r) => {
                     self.vm_regs[*d as usize] =
@@ -3935,69 +4005,39 @@ impl Simulator {
                 }
                 Insn::BitAnd(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_bitand(&self.vm_regs[l], &self.vm_regs[r]) {
-                        Some((v, x, w, s)) => vm_store(&mut self.vm_regs[d], v, x, w, s),
-                        None => self.vm_regs[d] = self.vm_regs[l].bitwise_and(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_bitand(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::BitOr(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_bitor(&self.vm_regs[l], &self.vm_regs[r]) {
-                        Some((v, x, w, s)) => vm_store(&mut self.vm_regs[d], v, x, w, s),
-                        None => self.vm_regs[d] = self.vm_regs[l].bitwise_or(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_bitor(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::BitXor(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_bitxor(&self.vm_regs[l], &self.vm_regs[r]) {
-                        Some((v, x, w, s)) => vm_store(&mut self.vm_regs[d], v, x, w, s),
-                        None => self.vm_regs[d] = self.vm_regs[l].bitwise_xor(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_bitxor(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::BitXnor(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_bitxnor(&self.vm_regs[l], &self.vm_regs[r]) {
-                        Some((v, x, w, s)) => vm_store(&mut self.vm_regs[d], v, x, w, s),
-                        None => {
-                            self.vm_regs[d] =
-                                self.vm_regs[l].bitwise_xor(&self.vm_regs[r]).bitwise_not()
-                        }
-                    }
+                    self.vm_regs[d] = vm_exec_bitxnor(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::LogAnd(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_logic2(&self.vm_regs[l], &self.vm_regs[r], false) {
-                        Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].logic_and(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_logic_and(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::LogOr(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_logic2(&self.vm_regs[l], &self.vm_regs[r], true) {
-                        Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].logic_or(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_logic_or(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::Eq(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_is_equal(&self.vm_regs[l], &self.vm_regs[r]) {
-                        Some(e) => vm_store(&mut self.vm_regs[d], e as u64, 0, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].is_equal(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_eq(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::Neq(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_is_equal(&self.vm_regs[l], &self.vm_regs[r]) {
-                        Some(e) => vm_store(&mut self.vm_regs[d], !e as u64, 0, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].is_not_equal(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_neq(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::CaseEq(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_case_eq(&self.vm_regs[l], &self.vm_regs[r]) {
-                        Some(e) => vm_store(&mut self.vm_regs[d], e as u64, 0, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].case_eq(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_case_eq(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 // Fused `LoadConst` + binop. Character-for-character the
                 // `Add`/`Eq`/`CaseEq` arms above with `&self.vm_regs[r]`
@@ -4007,48 +4047,31 @@ impl Simulator {
                 // `vm_*` fast helper, same `Value` fallback, so the 4-state,
                 // signedness and §5.7.1 `is_fill` rules cannot drift.
                 Insn::BinOpConstAdd2(a) => {
-                    // Each half runs EXACTLY the K::Add path below — same
-                    // vm_add_sub fast helper, same Value fallback — so the
-                    // superinstruction cannot drift from the pair it merged.
-                    match vm_add_sub(&self.vm_regs[a.s1 as usize], &a.k1, false) {
-                        Some((v, x, w, sg)) => {
-                            vm_store(&mut self.vm_regs[a.d1 as usize], v, x, w, sg)
-                        }
-                        None => {
-                            self.vm_regs[a.d1 as usize] = self.vm_regs[a.s1 as usize].add(&a.k1)
-                        }
-                    }
-                    match vm_add_sub(&self.vm_regs[a.s2 as usize], &a.k2, false) {
-                        Some((v, x, w, sg)) => {
-                            vm_store(&mut self.vm_regs[a.d2 as usize], v, x, w, sg)
-                        }
-                        None => {
-                            self.vm_regs[a.d2 as usize] = self.vm_regs[a.s2 as usize].add(&a.k2)
-                        }
-                    }
+                    // Each half runs EXACTLY the shared `vm_exec_add` kernel —
+                    // same vm_add_sub fast helper, same Value fallback — so
+                    // the superinstruction cannot drift from the pair it
+                    // merged (and stays in lockstep with the reg-reg Add arm).
+                    self.vm_regs[a.d1 as usize] =
+                        vm_exec_add(&self.vm_regs[a.s1 as usize], &a.k1);
+                    self.vm_regs[a.d2 as usize] =
+                        vm_exec_add(&self.vm_regs[a.s2 as usize], &a.k2);
                 }
                 Insn::BinOpConst(b_bin_op_const1) => {let (d, s, k, kind) = (&b_bin_op_const1.dest, &b_bin_op_const1.src, &b_bin_op_const1.val, &b_bin_op_const1.kind);
                     use super::bytecode::BinOpConstKind as K;
                     let (d, s) = (*d as usize, *s as usize);
-                    match kind {
-                        K::Add => match vm_add_sub(&self.vm_regs[s], &**k, false) {
-                            Some((v, x, w, sg)) => vm_store(&mut self.vm_regs[d], v, x, w, sg),
-                            None => self.vm_regs[d] = self.vm_regs[s].add(&**k),
-                        },
-                        K::Eq => match vm_is_equal(&self.vm_regs[s], &**k) {
-                            Some(e) => vm_store(&mut self.vm_regs[d], e as u64, 0, 1, false),
-                            None => self.vm_regs[d] = self.vm_regs[s].is_equal(&**k),
-                        },
-                        K::CaseEq => match vm_case_eq(&self.vm_regs[s], &**k) {
-                            Some(e) => vm_store(&mut self.vm_regs[d], e as u64, 0, 1, false),
-                            None => self.vm_regs[d] = self.vm_regs[s].case_eq(&**k),
-                        },
-                        K::Xor => self.vm_regs[d] = self.vm_regs[s].bitwise_xor(&**k),
-                        K::And => self.vm_regs[d] = self.vm_regs[s].bitwise_and(&**k),
-                        K::Or => self.vm_regs[d] = self.vm_regs[s].bitwise_or(&**k),
-                        K::Mul => self.vm_regs[d] = self.vm_regs[s].mul(&**k),
-                        K::Sub => self.vm_regs[d] = self.vm_regs[s].sub(&**k),
-                    }
+                    // All of these route through the same shared `vm_exec_*`
+                    // kernels as the reg-reg arms, so the LoadConst-fused
+                    // form cannot drift from the pair it merged.
+                    self.vm_regs[d] = match kind {
+                        K::Add => vm_exec_add(&self.vm_regs[s], &**k),
+                        K::Eq => vm_exec_eq(&self.vm_regs[s], &**k),
+                        K::CaseEq => vm_exec_case_eq(&self.vm_regs[s], &**k),
+                        K::Xor => self.vm_regs[s].bitwise_xor(&**k),
+                        K::And => self.vm_regs[s].bitwise_and(&**k),
+                        K::Or => self.vm_regs[s].bitwise_or(&**k),
+                        K::Mul => self.vm_regs[s].mul(&**k),
+                        K::Sub => self.vm_regs[s].sub(&**k),
+                    };
                 }
                 Insn::CasezEq(d, l, r) => {
                     self.vm_regs[*d as usize] =
@@ -4060,33 +4083,21 @@ impl Simulator {
                 }
                 Insn::Lt(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_less(&self.vm_regs[l], &self.vm_regs[r], false) {
-                        Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].less_than(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_lt(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::Leq(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_less(&self.vm_regs[l], &self.vm_regs[r], true) {
-                        Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].less_equal(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_leq(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 // `greater_than`/`greater_equal` are `other.less_*(self)` —
                 // the operands swap, nothing else.
                 Insn::Gt(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_less(&self.vm_regs[r], &self.vm_regs[l], false) {
-                        Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].greater_than(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_gt(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::Geq(d, l, r) => {
                     let (d, l, r) = (*d as usize, *l as usize, *r as usize);
-                    match vm_less(&self.vm_regs[r], &self.vm_regs[l], true) {
-                        Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[l].greater_equal(&self.vm_regs[r]),
-                    }
+                    self.vm_regs[d] = vm_exec_geq(&self.vm_regs[l], &self.vm_regs[r]);
                 }
                 Insn::Shl(d, l, r) => {
                     self.vm_regs[*d as usize] =
@@ -4102,17 +4113,11 @@ impl Simulator {
                 }
                 Insn::BitNot(d, s) => {
                     let (d, s) = (*d as usize, *s as usize);
-                    match vm_bitnot(&self.vm_regs[s]) {
-                        Some((v, x, w, sg)) => vm_store(&mut self.vm_regs[d], v, x, w, sg),
-                        None => self.vm_regs[d] = self.vm_regs[s].bitwise_not(),
-                    }
+                    self.vm_regs[d] = vm_exec_bitnot(&self.vm_regs[s]);
                 }
                 Insn::LogNot(d, s) => {
                     let (d, s) = (*d as usize, *s as usize);
-                    match vm_logic_not(&self.vm_regs[s]) {
-                        Some((v, x)) => vm_store(&mut self.vm_regs[d], v, x, 1, false),
-                        None => self.vm_regs[d] = self.vm_regs[s].logic_not(),
-                    }
+                    self.vm_regs[d] = vm_exec_logic_not(&self.vm_regs[s]);
                 }
                 Insn::Negate(d, s) => {
                     self.vm_regs[*d as usize] = Self::negate_value(&self.vm_regs[*s as usize]);
@@ -4297,6 +4302,7 @@ impl Simulator {
                         // must not hand the operand's sign flag through.
                         let v = self.vm_regs[s].clone();
                         let mut result = v;
+                        result.is_fill = false;
                         result.is_signed = false;
                         self.vm_regs[d] = result;
                     } else {
@@ -4526,7 +4532,7 @@ impl Simulator {
                     continue;
                 }
                 Insn::Format(dst, f) => {
-                    self.vm_regs[*dst as usize] = Self::exec_format(f, self.vm_regs.as_slice());
+                    self.vm_regs[*dst as usize] = Value::from_string(&Self::exec_format_text(f, self.vm_regs.as_slice(), Some(self)));
                 }
                 // §21.3.1: `write_file_handle_named` on register values.
                 Insn::FormatWrite(d) => {
@@ -4899,6 +4905,7 @@ impl Simulator {
                     let v = self.load_dyn_elem(op, *idx_reg);
                     self.vm_regs[*dest as usize] = v;
                 }
+                Insn::FrameArray(op) => self.exec_frame_array(op),
                 Insn::QueuePop(dest, queue, front) => {
                     let method = if *front { "pop_front" } else { "pop_back" };
                     self.vm_regs[*dest as usize] = self
@@ -4914,6 +4921,14 @@ impl Simulator {
                 }
                 // §20.3: the interpreter's `$time` / `$stime` / `$realtime`
                 // reads, in the unit of the executing scope.
+                Insn::ScopedTime(dest, kind, unit) => {
+                    use super::bytecode::TimeReadKind;
+                    self.vm_regs[*dest as usize] = match kind {
+                        TimeReadKind::Time => Value::from_u64(self.rounded_time_in_unit(*unit), 64),
+                        TimeReadKind::STime => Value::from_u64(self.rounded_time_in_unit(*unit), 32),
+                        TimeReadKind::RealTime => Value::from_f64(self.real_time_in_unit(*unit)),
+                    };
+                }
                 Insn::TimeRead(dest, kind) => {
                     use super::bytecode::TimeReadKind;
                     self.vm_regs[*dest as usize] = match kind {
@@ -5528,13 +5543,6 @@ impl Simulator {
                     }
                 }
                 Insn::LoadArrayElem(b_load_array_elem2) => {let (dest, array_name, idx_reg) = (&b_load_array_elem2.dest, &b_load_array_elem2.array, &b_load_array_elem2.index_reg);
-                    // Use the dense array_elem_ids Vec cache — eliminates
-                    // the per-call `format!("{}[{}]", name, idx)` allocation
-                    // and HashMap lookup, which alone cost ~500ns/call and
-                    // dominated c910's per-cycle bytecode execution
-                    // (thousands of array reads per clock). The cache is
-                    // populated lazily by `get_array_elem_id` on first
-                    // miss; subsequent calls are a Vec index away.
                     // §7.4.6 / §11.5.1: an UNKNOWN index reads x, NOT element 0.
                     // `to_u64()` returns None for an x/z value, and the old
                     // `unwrap_or(0)` silently read arr[0] — an AES S-box

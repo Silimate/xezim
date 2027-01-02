@@ -3,6 +3,7 @@
 #[path = "../fixtures/check_output.rs"]
 mod check_output;
 
+mod class_extends_module_type_param;
 mod constant_expression_contexts;
 mod instance_type_resolution;
 mod constant_real_math_1089;
@@ -18,6 +19,7 @@ mod array_query_of_declared_variable;
 mod array_query_packed_element_select;
 mod array_read_unknown_index_is_x;
 mod ascending_indexed_part_select;
+mod reversed_part_select;
 mod assoc_of_queue_enumeration;
 mod bits_builtin_type_in_instance;
 mod bits_of_signal_in_const_expr;
@@ -98,6 +100,7 @@ mod local_localparam_width;
 mod local_packed_struct_alias;
 mod logical_shift_self_width;
 mod bitstream_cast_dynamic_members;
+mod bitstream_cast_dynamic_members_strict;
 mod lrm_audit_bitstream_casts;
 mod lrm_audit_procedural_locals;
 mod lrm_audit_struct_member_defaults;
@@ -114,6 +117,7 @@ mod nested_packed_typedefs;
 mod nonzero_based_vector_reads;
 mod nonzero_based_vector_writes;
 mod one_bit_operator_condition_width;
+mod open_array_formal_whole_actual;
 mod package_base_constraint_inherited;
 mod package_scope_resolution;
 mod package_struct_formal_layout_reuse;
@@ -619,3 +623,12 @@ mod subroutine_member_store_width;
 mod packed_element_stores_in_subroutines;
 mod packed_array_names_in_methods;
 mod packed_struct_array_names_in_methods;
+mod typedef_struct_array_patterns;
+mod type_operator_equality;
+
+mod declaration_and_selects;
+mod type_literal_casts;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;
+mod struct_net_member_default;

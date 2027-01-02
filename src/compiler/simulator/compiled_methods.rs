@@ -4,6 +4,28 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// Direct calls omit the method frame. In particular, %m must see
+/// the callee's own lexical scope, even after the direct-call cache warms.
+fn needs_method_frame(insn: &super::bytecode::Insn) -> bool {
+    use super::bytecode::{FmtSeg, Insn};
+    match insn {
+        Insn::CallStaticScoped(call) => matches!(
+            call.receiver, super::bytecode::StaticReceiver::SpecializedMembers(..)
+        ),
+        Insn::EvalExprFallback(..)
+        | Insn::StmtFallback(..)
+        | Insn::TriggerMember(..)
+        | Insn::ConcatMemberQueues(..)
+        | Insn::StoreDynElem(..)
+        | Insn::LoadProcessLocal(..)
+        // §6.21: frame arrays belong to the full activation route.
+        | Insn::FrameArray(..)
+        | Insn::Cast(..) => true,
+        Insn::Format(_, fmt) => fmt.segs.iter().any(|seg| matches!(seg, FmtSeg::Scope)),
+        _ => false,
+    }
+}
+
 /// Name prefix of a compiled caller's frame temp bound to a non-input
 /// `string` formal (`vm_args_with_writeback`); other temps are `\0vmarg<i>`.
 pub(super) const VM_STRING_TEMP: &str = "\u{0}vmstr";
@@ -80,126 +102,54 @@ impl Simulator {
         names
     }
 
-    /// class-perf: the set of BARE idents (single segment, no selects) that
-    /// resolve to `this.<member>` in a method body — a directly-declared or
-    /// extends-inherited INSTANCE property of the method's class that is
-    /// bare-key STABLE for every possible instance. A bare ident naming one
-    /// of these compiles to `LoadClassMember(this_reg, name)` (matching the
-    /// interpreter's method-member resolution). Everything else in
-    /// `class_shadow_names` (shadowed members, enclosing-class members,
-    /// statics) still BAILS: the compiled path cannot model shadowed storage
-    /// keys nor class-static cells, so those must fall to the AST
-    /// interpreter.
-    pub(super) fn bare_class_member_names_for(
+    /// §8.14: a bare property must have one instance declaration on
+    /// the chain and no redeclaration in any possible derived receiver.
+    /// Unrelated classes with the same spelling do not affect its slot.
+    fn bare_class_member_names(
         &self,
-        handle: usize,
         cname: &str,
+        loadable: &HashSet<String>,
+        subclasses: &HashMap<String, Vec<String>>,
     ) -> HashSet<String> {
-        use std::collections::HashMap as StdMap;
-        // Collect the method-class + its full extends chain (the classes whose
-        // instance properties are visible on `this`). Enclosing-class members
-        // are deliberately EXCLUDED: a bare name in a nested class does NOT
-        // resolve to an enclosing class's member without `Outer::x`.
-        let mut chain: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::default();
-        let mut cur = cname.to_string();
-        while let Some(cd) = self.module.classes.get(&cur) {
-            chain.push(cur.clone());
-            seen.insert(cur.clone());
-            if let Some(b) = &cd.extends {
-                if seen.contains(b) {
-                    break;
-                }
-                cur = b.clone();
-            } else {
+        let mut seen = HashSet::default();
+        let mut names = HashSet::default();
+        let mut declared = HashSet::default();
+        let mut cur = Some(cname);
+        while let Some(name) = cur {
+            let Some(cd) = self.module.classes.get(name) else { break };
+            if !seen.insert(name) {
                 break;
             }
+            for p in cd.properties.keys() {
+                if !loadable.contains(p) {
+                    continue;
+                }
+                if !declared.insert(p.as_str()) {
+                    names.remove(p);
+                } else if !cd.static_properties.contains(p) {
+                    names.insert(p.clone());
+                }
+            }
+            cur = cd.extends.as_deref();
         }
-        // Storage keys are laid out per instance: the LEAF-MOST declarer of a
-        // name on the instance's chain keeps the bare key; every other
-        // declarer stores under "<Class>::<name>". A bare-key read is
-        // therefore only correct for ALL instances if NO class that can be
-        // the leaf — i.e. cname itself or any TRANSITIVE DESCENDANT — other
-        // than the chain declarer redeclares the name. Declarations on
-        // UNRELATED chains are irrelevant (an instance is on one chain only):
-        // UVM declares `m_parent` in uvm_component, uvm_phase, uvm_reg, ...
-        // but that never collides, so a module-wide count is far too
-        // conservative (it made every such getter bail).
-        let mut descendant_decls: StdMap<&str, usize> = StdMap::new();
-        for (dn, _) in self.module.classes.iter() {
-            if seen.contains(dn) {
-                continue; // chain classes were counted below
-            }
-            // Is `cname` on dn's ancestor chain?
-            let mut a = dn.clone();
-            let mut seen_a: HashSet<String> = HashSet::default();
-            let mut is_desc = false;
-            while let Some(ad) = self.module.classes.get(&a) {
-                if !seen_a.insert(a.clone()) {
-                    break;
-                }
-                if a == cname {
-                    is_desc = true;
-                    break;
-                }
-                match &ad.extends {
-                    Some(b) => a = b.clone(),
-                    None => break,
-                }
-            }
-            if !is_desc {
-                continue;
-            }
-            if let Some(dd) = self.module.classes.get(dn) {
-                for p in dd.properties.keys() {
-                    *descendant_decls.entry(p.as_str()).or_insert(0) += 1;
-                }
-            }
+        if names.is_empty() || !subclasses.contains_key(cname) {
+            return names;
         }
-        let mut names = HashSet::default();
-        for cn in &chain {
-            if let Some(cd) = self.module.classes.get(cn) {
-                for p in cd.properties.keys() {
-                    // STATIC members (and class-body localparams, which the
-                    // elaborator also registers in `static_properties`) are
-                    // NOT instance storage: their cell is per-class (and per
-                    // SPECIALIZATION for parameterized classes), so a heap
-                    // read is wrong (0 / generic value). They must stay on
-                    // the interpreter path.
-                    if cd.static_properties.contains(p) {
-                        continue;
-                    }
-                    // The name must be declared EXACTLY ONCE on the instance
-                    // chain rooted at this class — chain redeclarations below
-                    // cname are descendant_decls, chain redeclarations above
-                    // are impossible (chain classes each contribute their own
-                    // names; a name appearing twice on the chain means two
-                    // entries in `p`'s counting below — approximate that by
-                    // tracking chain counts too).
-                    let mut chain_count = 0usize;
-                    for c2 in &chain {
-                        if let Some(cd2) = self.module.classes.get(c2) {
-                            if cd2.properties.contains_key(p.as_str()) {
-                                chain_count += 1;
-                            }
-                        }
-                    }
-                    if chain_count == 1
-                        && descendant_decls.get(p.as_str()).copied().unwrap_or(0) == 0
-                    {
-                        names.insert(p.clone());
-                    }
+        let mut stack = vec![cname];
+        while let Some(parent) = stack.pop() {
+            let Some(children) = subclasses.get(parent) else { continue };
+            for child in children {
+                if !seen.insert(child.as_str()) {
+                    continue;
                 }
+                for p in self.module.classes[child].properties.keys() {
+                    names.remove(p);
+                }
+                if names.is_empty() {
+                    return names;
+                }
+                stack.push(child);
             }
-        }
-        // Unpacked arrays/queues/assoc members (and any other non-loadable
-        // type) must NEVER be bare-resolved: the heap slot does not hold
-        // their storage, and a member-access base like `queue.size()` would
-        // silently become `this.size()` (infinite dispatch recursion —
-        // uvm_queue::size regressed exactly this way). The nonloadable set
-        // covers the whole extends chain, same as the walk above.
-        for bad in self.class_nonloadable_member_names_for(handle, cname) {
-            names.remove(&bad);
         }
         names
     }
@@ -327,6 +277,7 @@ impl Simulator {
                     .map(|dt| {
                         // Named events must never lower to LoadClassMember/StoreClassMember.
                         !self.class_dt_is_event(&cur, dt)
+                            && !self.event_param_prop(&cur, p, dt)
                             && (
                                 // Step 6: enum-typed properties are integral heap
                                 // Values (width of the enum's base) — loadable.
@@ -472,7 +423,7 @@ impl Simulator {
             let Some(cd) = self.module.classes.get(&cn) else {
                 break;
             };
-            for (p, dt) in &cd.property_types {
+            for (p, dt) in cd.property_types.iter() {
                 // Statics live in the class-static store, not an instance's
                 // unslotted side map — a struct-cell read/write through `this`
                 // would miss them. Exclude (`cd.static_properties`).
@@ -587,11 +538,12 @@ impl Simulator {
     /// member-wise to the formal `prefix`, as (frame key, kind), spelled as
     /// the binder keys them (`bind_unpacked_struct_arg`: `t.a`, nested
     /// `t.inner.a`). A leaf is a `real`/`realtime`, a `string`, an integer
-    /// atom, or an integer vector with at most one `[N-1:0]` range. Anything
-    /// else (an unpacked or dynamic member, an enum, a class handle, a
-    /// packed struct or union, a `shortreal`) is left out, so a body that
-    /// reads it keeps the interpreter.
-    fn struct_formal_scalar_leaves(
+    /// atom, an integer vector with at most one `[N-1:0]` range, or a class
+    /// handle (§8.4; only compared, see `struct_formal_leaves`). Anything
+    /// else (an unpacked or dynamic member, an enum, a packed struct or
+    /// union, a `shortreal`) is left out, so a body that reads it keeps the
+    /// interpreter.
+    pub(super) fn struct_formal_scalar_leaves(
         &self,
         prefix: &str,
         su: &crate::ast::types::StructUnionType,
@@ -631,6 +583,11 @@ impl Simulator {
             IntegerAtomType as A, IntegerVectorType as V, PackedDimension as P, RealType as R,
             Signing as Sg, SimpleType as St,
         };
+        // §8.4: a class handle. Checked before `resolve_dt_ref`, which a
+        // forward typedef (`typedef class c;`) would send elsewhere.
+        if self.typeref_names_class(dt) {
+            return Some(LocalKind::Handle);
+        }
         let width = resolve_type_width(
             dt,
             Some(&self.module.parameters),
@@ -701,9 +658,11 @@ impl Simulator {
     /// members (`t.a`, rewritten to the leaf keys by `struct_formal_leaves`)
     /// gets one register per leaf seeded from those entries; a write to a
     /// member then stays in its register, which is the callee's own copy
-    /// (pass by value). Such a body may not also name the formal whole: a
-    /// call binding it by name from the frame (`frame_args`) would see the
-    /// entries, not the registers. A body that only passes the formal
+    /// (pass by value). A class-handle member is taken only as an equality
+    /// operand (`t.h != null`), so its register is never written and never
+    /// the base of a member access. Such a body may not also name the
+    /// formal whole: a call binding it by name from the frame (`frame_args`)
+    /// would see the entries, not the registers. A body that only passes the formal
     /// whole keeps the `frame_args` route alone.
     fn admit_struct_frame_formal(
         &self,
@@ -720,8 +679,9 @@ impl Simulator {
         let mut leaves = Vec::new();
         self.struct_formal_scalar_leaves(name, su, 0, &mut leaves);
         let keys: HashSet<String> = leaves.iter().map(|l| l.0.clone()).collect();
+        let handles = Self::handle_leaf_keys(&leaves);
         let Some((rewritten, reads)) =
-            crate::compiler::struct_formal_leaves::rewrite(body, name, &keys)
+            crate::compiler::struct_formal_leaves::rewrite(body, name, &keys, &handles)
         else {
             return Err("formal_struct_key");
         };
@@ -755,6 +715,18 @@ impl Simulator {
                 scan.names.iter().any(|(n, _)| *n == local)
             })
             .collect())
+    }
+
+    /// The class-handle leaves among `leaves` (frame key, kind), which the
+    /// leaf rewrite takes only as equality operands.
+    pub(super) fn handle_leaf_keys(
+        leaves: &[(String, super::bytecode::LocalKind)],
+    ) -> HashSet<String> {
+        leaves
+            .iter()
+            .filter(|(_, kind)| matches!(kind, super::bytecode::LocalKind::Handle))
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// §8.25 / §7.2: does `dt` name a TYPE parameter of `cname` that the
@@ -1015,13 +987,13 @@ impl Simulator {
     pub(super) fn class_unanimous_string_methods(&self) -> HashSet<String> {
         use crate::ast::types::DataType as DT;
         use crate::ast::types::SimpleType;
-        let mut rets: HashMap<String, bool> = HashMap::default();
+        let mut rets: HashMap<&str, bool> = HashMap::default();
         for (_, cd) in self.module.classes.iter() {
             for (_, m) in cd.methods.iter() {
                 let (name, is_str) = match &m.kind {
                     crate::ast::decl::ClassMethodKind::Function(f)
                     | crate::ast::decl::ClassMethodKind::Extern(f) => (
-                        f.name.name.name.clone(),
+                        f.name.name.name.as_str(),
                         matches!(
                             &f.return_type,
                             DT::Simple {
@@ -1032,9 +1004,9 @@ impl Simulator {
                     ),
                     // Task or pure-virtual prototype: a task has no return
                     // value, disqualify the name outright.
-                    crate::ast::decl::ClassMethodKind::Task(t) => (t.name.name.name.clone(), false),
+                    crate::ast::decl::ClassMethodKind::Task(t) => (t.name.name.name.as_str(), false),
                     crate::ast::decl::ClassMethodKind::PureVirtual(f) => {
-                        (f.name.name.name.clone(), false)
+                        (f.name.name.name.as_str(), false)
                     }
                 };
                 rets.entry(name)
@@ -1044,7 +1016,7 @@ impl Simulator {
         }
         rets.into_iter()
             .filter(|(_, v)| *v)
-            .map(|(k, _)| k)
+            .map(|(k, _)| k.to_owned())
             .collect()
     }
 
@@ -1061,7 +1033,7 @@ impl Simulator {
                 let Some(cd) = self.module.classes.get(&c) else {
                     break;
                 };
-                for (td_name, dt) in &cd.typedef_targets {
+                for (td_name, dt) in cd.typedef_targets.iter() {
                     if !matches!(dt, DataType::Enum(_)) {
                         continue;
                     }
@@ -1495,6 +1467,10 @@ impl Simulator {
         cname: &str,
     ) -> HashSet<String> {
         let nonloadable = self.class_nonloadable_member_names_for(handle, cname);
+        self.loadable_class_members(cname, &nonloadable)
+    }
+
+    fn loadable_class_members(&self, cname: &str, nonloadable: &HashSet<String>) -> HashSet<String> {
         let mut safe = HashSet::default();
         let mut seen = HashSet::default();
         let mut cur = cname.to_string();
@@ -2306,8 +2282,14 @@ impl Simulator {
         p
     }
 
-    fn compiled_vif_name<'a>(&self, dt: &'a DataType) -> Option<&'a str> {
-        match dt {
+    fn compiled_vif_name<'a>(&'a self, dt: &'a DataType) -> Option<&'a str> {
+        let resolved = match dt {
+            DataType::TypeReference { .. } => {
+                super::elaborate::resolve_typedef_chain(dt, &self.module.typedef_types)
+            }
+            _ => dt,
+        };
+        match resolved {
             DataType::Interface { name, .. } => Some(&name.name),
             DataType::TypeReference { name, .. }
                 if !name.has_scope()
@@ -2319,34 +2301,77 @@ impl Simulator {
         }
     }
 
-    // The compiled representation holds an interface identity token. Only
-    // admit simple sampling bodies without address escapes or suspension.
-    fn simple_vif_body(body: &[Statement]) -> bool {
+    // The compiled representation holds an interface identity token. Admit
+    // control flow, returns, and member reads through `vif` formals/locals
+    // as long as no `vif` variable is directly assigned or returned by value
+    // (which would bypass `virtual_iface_bindings`), and rely on the
+    // post-compile `StmtFallback`/`EvalExprFallback` filter for anything
+    // `BytecodeCompiler` cannot lower natively.
+    fn simple_vif_body(&self, cname: &str, ports: &[crate::ast::decl::FunctionPort], body: &[Statement]) -> bool {
         use crate::ast::stmt::StatementKind as S;
-        fn ok(s: &Statement) -> bool {
+        let mut vif_names: Vec<&str> = ports
+            .iter()
+            .filter(|p| self.compiled_vif_name(&p.data_type).is_some())
+            .map(|p| p.name.name.as_str())
+            .collect();
+        if let Some(cd) = self.module.classes.get(cname) {
+            for prop in cd.virtual_iface_properties.keys() {
+                vif_names.push(prop.as_str());
+            }
+        }
+        fn is_bare_vif(e: &Expression, vif_names: &[&str]) -> bool {
+            matches!(&e.kind, ExprKind::Ident(h) if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() && vif_names.contains(&h.path[0].name.name.as_str()))
+        }
+        fn ok<'a>(me: &Simulator, s: &'a Statement, vif_names: &mut Vec<&'a str>) -> bool {
             match &s.kind {
-                S::BlockingAssign { lvalue, rvalue } => {
-                    matches!(lvalue.kind, ExprKind::Ident(_))
-                        && matches!(rvalue.kind, ExprKind::MemberAccess(_))
+                S::VarDecl {
+                    data_type,
+                    declarators,
+                    lifetime,
+                } => {
+                    if me.decl_is_virtual_iface(data_type) {
+                        if matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
+                            || !declarators
+                                .iter()
+                                .all(|d| d.dimensions.is_empty() && d.init.is_none())
+                        {
+                            return false;
+                        }
+                        for d in declarators {
+                            vif_names.push(d.name.name.as_str());
+                        }
+                        true
+                    } else {
+                        !matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
+                    }
                 }
-                S::Repeat { body, .. } => ok(body),
-                S::SeqBlock { stmts, .. } => stmts.iter().all(ok),
+                S::BlockingAssign { lvalue, rvalue } => {
+                    // A vif local bound from a member (`v = c.vif`) is a
+                    // legitimate compiled binding (compile_vif_copy), as is a
+                    // plain read through a vif (`x = v.a`). Only a bare vif
+                    // BY-VALUE move (`v = u`) is declined (it would bypass
+                    // virtual_iface_bindings); the integral-register model
+                    // cannot represent it.
+                    let is_vif_binding = is_bare_vif(lvalue, vif_names)
+                        && matches!(rvalue.kind, ExprKind::MemberAccess(_));
+                    (is_vif_binding || !is_bare_vif(lvalue, vif_names))
+                        && !is_bare_vif(rvalue, vif_names)
+                }
+                S::Return(opt_e) => opt_e.as_ref().is_none_or(|e| !is_bare_vif(e, vif_names)),
+                S::Null => true,
+                S::SeqBlock { .. }
+                | S::If { .. }
+                | S::For { .. }
+                | S::While { .. }
+                | S::DoWhile { .. }
+                | S::Repeat { .. }
+                | S::Case { .. } => Simulator::sub_stmts(s)
+                    .into_iter()
+                    .all(|st| ok(me, st, vif_names)),
                 _ => false,
             }
         }
-        body.iter().all(|s| match &s.kind {
-            S::VarDecl {
-                data_type: DataType::Interface { .. },
-                declarators,
-                lifetime,
-            } => {
-                !matches!(lifetime, Some(crate::ast::types::Lifetime::Static))
-                    && declarators
-                        .iter()
-                        .all(|d| d.dimensions.is_empty() && d.init.is_none())
-            }
-            _ => ok(s),
-        })
+        body.iter().all(|s| ok(self, s, &mut vif_names))
     }
 
     fn declares_vif_local(&self, body: &[Statement]) -> bool {
@@ -2358,18 +2383,18 @@ impl Simulator {
     }
 
     /// Does `body` declare, at any depth, an `event` local (including typedefs)?
-    fn declares_event_local(&self, cname: &str, body: &[Statement]) -> bool {
+    fn declares_event_local(&self, handle: usize, cname: &str, body: &[Statement]) -> bool {
         use crate::ast::stmt::StatementKind;
         body.iter().any(|s| match &s.kind {
-            StatementKind::VarDecl { data_type, .. } => self.class_dt_is_event(cname, data_type),
-            _ => self.declares_event_local_in(cname, &Self::sub_stmts(s)),
+            StatementKind::VarDecl { data_type, .. } => self.method_dt_is_event(handle, cname, data_type),
+            _ => self.declares_event_local_in(handle, cname, &Self::sub_stmts(s)),
         })
     }
 
-    fn declares_event_local_in(&self, cname: &str, stmts: &[&Statement]) -> bool {
+    fn declares_event_local_in(&self, handle: usize, cname: &str, stmts: &[&Statement]) -> bool {
         stmts
             .iter()
-            .any(|s| self.declares_event_local(cname, std::slice::from_ref(*s)))
+            .any(|s| self.declares_event_local(handle, cname, std::slice::from_ref(*s)))
     }
 
     fn declares_vif_local_in(&self, stmts: &[&Statement]) -> bool {
@@ -2844,15 +2869,17 @@ impl Simulator {
                 }
             };
             // §23.8: a class declared inside a non-top module resolves its
-            // bare names in the instance each call runs for; a compiled plan
-            // binds them once, to the top-level namesake.
-            if self
+            // bare names in the instance each call runs for; capture that
+            // declaring instance scope in `spec_id` and pass it as
+            // `scope_hint` to `BytecodeCompiler`. Only decline when the
+            // declaring instance scope cannot be disambiguated.
+            let is_mod_class = self
                 .module
                 .classes
                 .get(cname)
                 .and_then(|cd| cd.declaring_module.as_deref())
-                .is_some_and(|m| m != self.module.name)
-            {
+                .is_some_and(|m| m != self.module.name);
+            if is_mod_class && self.module_class_instance_scope(cname, handle).is_none() {
                 trace_decline("module-class");
                 self.compiled_method_skip.insert((cid, mid, spec_id));
                 return None;
@@ -2889,14 +2916,14 @@ impl Simulator {
             // interpreter's declaration and assignment arms. Compiled it was
             // an integral register: `v == null` read 0 before any
             // assignment, and an assignment bound nothing.
-            if self.declares_vif_local(body) && !Self::simple_vif_body(body) {
+            if self.declares_vif_local(body) && !self.simple_vif_body(cname, ports, body) {
                 trace_decline("vif-local");
                 self.compiled_method_skip.insert((cid, mid, spec_id));
                 return None;
             }
-            if ports.iter().any(|p| self.class_dt_is_event(cname, &p.data_type))
-                || self.declares_event_local(cname, body)
-                || matches!(&kind, CompiledBodyKind::Function(f) if self.class_dt_is_event(cname, &f.return_type))
+            if ports.iter().any(|p| self.method_dt_is_event(handle, cname, &p.data_type))
+                || self.declares_event_local(handle, cname, body)
+                || matches!(&kind, CompiledBodyKind::Function(f) if self.method_dt_is_event(handle, cname, &f.return_type))
             {
                 trace_decline("event-subroutine");
                 self.compiled_method_skip.insert((cid, mid, spec_id));
@@ -2969,8 +2996,30 @@ impl Simulator {
             // declining: their alias semantics cannot be mirrored by a
             // register.
             let mut writeback_formals: Vec<String> = Vec::new();
-            for port in ports {
-                if port.direction == PortDirection::Input {
+            // §13.5: a free function's unpacked array formals of a shape
+            // frame arrays take run in the activation's frame arrays.
+            // §6.21: only an automatic function's formals are per call.
+            let automatic_fn = matches!(kind, CompiledBodyKind::Function(f)
+                if matches!(f.lifetime, Some(crate::ast::types::Lifetime::Automatic)));
+            let frame_array_formals: Vec<(usize, PortDirection)> = ports
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| automatic_fn && self.frame_array_formal_ok(cname, p))
+                .map(|(i, p)| (i, p.direction))
+                .collect();
+            let is_frame_array_formal =
+                |i: usize| frame_array_formals.iter().any(|&(k, _)| k == i);
+            for (pi, port) in ports.iter().enumerate() {
+                if port.direction == PortDirection::Input || is_frame_array_formal(pi) {
+                    continue;
+                }
+                // §13.5.2: an automatic free function's flat unpacked-struct
+                // output, inout or ref formal is written back from its leaves.
+                if automatic_fn
+                    && cname.starts_with("__free_fn__")
+                    && port.dimensions.is_empty()
+                    && self.flat_struct_of(&port.data_type).is_some()
+                {
                     continue;
                 }
                 let shape_ok = port.dimensions.is_empty()
@@ -3003,6 +3052,24 @@ impl Simulator {
             // implicit local so a never-written cell reads back exactly the
             // AST value, and an (illegal-SV) `f = x` write even mirrors
             // last-write-wins.
+            // §7.2, §13.4.1: a free function's unpacked-struct locals and
+            // result run as leaf locals over a rewritten body
+            // (`struct_results.rs`); a shape the rewrite does not take keeps
+            // the decisions below as they were.
+            let struct_body: Option<std::rc::Rc<super::struct_results::StructBodyPlan>> =
+                match kind {
+                    CompiledBodyKind::Function(f)
+                        if cname.starts_with("__free_fn__")
+                            && matches!(f.lifetime, Some(crate::ast::types::Lifetime::Automatic)) =>
+                    {
+                        self.struct_body_plan(f, body).ok().flatten().map(std::rc::Rc::new)
+                    }
+                    _ => None,
+                };
+            let is_struct_result =
+                struct_body.as_ref().is_some_and(|p| !p.result_leaves.is_empty());
+            let body: &[crate::ast::stmt::Statement] =
+                struct_body.as_ref().map_or(body, |p| p.body.as_slice());
             let is_void_result = matches!(&_f.return_type, crate::ast::types::DataType::Void(_))
                 || (_f.name.name.name == "new"
                     && matches!(
@@ -3032,7 +3099,7 @@ impl Simulator {
                 .module
                 .classes
                 .get(cname)
-                .map(|cd| cd.type_param_names.clone());
+                .map(|cd| (*cd.type_param_names).clone());
             let returns_type_param =
                 cd_type_params
                     .as_ref()
@@ -3075,6 +3142,9 @@ impl Simulator {
                 // Step 6: an enum RETURN is integral — width of the enum's base
                 // type. The Return handler resizes to it like any scalar.
                 pair
+            } else if is_struct_result {
+                // §13.4.1: the result leaves carry the value.
+                (0u32, false)
             } else {
                 trace_decline("ret_type");
                 self.compiled_method_skip.insert((cid, mid, spec_id));
@@ -3089,7 +3159,15 @@ impl Simulator {
             let mut string_formals: HashSet<String> = Default::default();
             let mut frame_formals: HashSet<String> = Default::default();
             let mut frame_leaves: Vec<(String, super::bytecode::LocalKind)> = Vec::new();
-            for port in ports {
+            // Indices into `frame_leaves` of the leaves of non-input struct
+            // formals, written back to the frame at exit.
+            let mut writeback_leaves: Vec<usize> = Vec::new();
+            for (pi, port) in ports.iter().enumerate() {
+                // §13.5: a frame-array formal has a placeholder register.
+                if is_frame_array_formal(pi) {
+                    formals.push((port.name.name.clone(), 0));
+                    continue;
+                }
                 // An unpacked formal (`input bit [7:0] data[]`) is a whole
                 // array; its packed type alone passed the scalar gate below,
                 // so the register held no elements and `data[0]` read 0. So is
@@ -3203,8 +3281,51 @@ impl Simulator {
                     // §7.2, §13.5.2: a formal DECLARED as an unpacked struct
                     // is bound member-wise too; it lives in the frame on the
                     // same terms (`admit_struct_frame_formal`).
+                    // An automatic free function takes them too.
+                    // §13.5.2: an output, inout or ref one is copied in (but
+                    // for an output) and out by the binder member-wise; every
+                    // leaf is a register written back to the frame at exit.
                     if !is_type_param_formal
-                        && !cname.starts_with("__free_fn__")
+                        && automatic_fn
+                        && cname.starts_with("__free_fn__")
+                        && port.direction != PortDirection::Input
+                        && port.dimensions.is_empty()
+                        && self.flat_struct_of(&port.data_type).is_some()
+                        && let Some(su) =
+                            self.method_struct_formal_type(&port.data_type, Some(handle))
+                    {
+                        let mut leaves = Vec::new();
+                        self.struct_formal_scalar_leaves(&port.name.name, &su, 0, &mut leaves);
+                        let keys: HashSet<String> = leaves.iter().map(|l| l.0.clone()).collect();
+                        let rest = crate::compiler::struct_formal_leaves::rewrite(
+                            body,
+                            &port.name.name,
+                            &keys,
+                            &HashSet::default(),
+                        )
+                        .map(|(r, _)| r)
+                        .filter(|r| {
+                            let mut scan = crate::compiler::fb_scan::FbScan::new(None);
+                            for st in r {
+                                scan.stmt(st);
+                            }
+                            !scan.names.iter().any(|(n, _)| *n == port.name.name)
+                                && !scan.decls.iter().any(|d| *d == port.name.name)
+                        });
+                        if rest.is_none() {
+                            trace_decline("formal_struct_use");
+                            self.compiled_method_skip.insert((cid, mid, spec_id));
+                            return None;
+                        }
+                        let first = frame_leaves.len();
+                        frame_formals.insert(port.name.name.clone());
+                        frame_leaves.extend(leaves);
+                        writeback_leaves.extend(first..frame_leaves.len());
+                        formals.push((port.name.name.clone(), 0));
+                        continue;
+                    }
+                    if !is_type_param_formal
+                        && (!cname.starts_with("__free_fn__") || automatic_fn)
                         && let Some(su) =
                             self.method_struct_formal_type(&port.data_type, Some(handle))
                     {
@@ -3224,13 +3345,31 @@ impl Simulator {
                     }
                     if self.compiled_vif_name(&port.data_type).is_some()
                         && port.direction == PortDirection::Input
-                        && Self::simple_vif_body(body)
+                        && self.simple_vif_body(cname, ports, body)
                     {
                         formals.push((port.name.name.clone(), 32));
                         continue;
                     }
                     let Some(pw) = (if is_type_param_formal {
-                        Some(0)
+                        // A packed type parameter needs a sized register so
+                        // element selects can use its declared stride (§7.4.1).
+                        // Other bindings retain the frame value unchanged.
+                        let width = match &port.data_type {
+                            DT::TypeReference { name, dimensions, .. }
+                                if dimensions.is_empty() && !name.has_scope() =>
+                            {
+                                self.obj_type_param(handle, cname, &name.name.name)
+                                    .and_then(|binding| {
+                                        let dt = self.resolve_type_binding_dt(&binding)?;
+                                        crate::compiler::elaborate::packed_full_dims_chained(
+                                            &dt, &self.module.parameters, &self.module.typedef_types,
+                                        )?;
+                                        self.concrete_type_width(&binding)
+                                    })
+                            }
+                            _ => None,
+                        };
+                        Some(width.unwrap_or(0))
                     } else {
                         self.scalar_formal_integral(&port.data_type).map(|(w, _)| w)
                     }) else {
@@ -3263,8 +3402,11 @@ impl Simulator {
                     let keep_source = !matches!(port.data_type, DT::TypeReference { .. })
                         && !matches!(port.data_type, DT::IntegerAtom { .. })
                         && !Self::packed_dims_are_constant(&port.data_type);
-                    let param_w =
-                        self.method_formal_param_width(handle, cname, &port.data_type);
+                    let param_w = if is_type_param_formal {
+                        None
+                    } else {
+                        self.method_formal_param_width(handle, cname, &port.data_type)
+                    };
                     if let Some(w) = param_w {
                         w
                     } else if keep_source {
@@ -3282,7 +3424,7 @@ impl Simulator {
             // Leave ambiguous integral results to the activation frame. A
             // fixed two-state conversion could erase its four-state default.
             if !is_class_result && !is_string_result && !is_collection_result
-                && !is_real_result && !is_type_param_result
+                && !is_real_result && !is_type_param_result && !is_struct_result
                 && matches!(&_f.return_type, DataType::TypeReference { .. })
             {
                 let pkg = cname.strip_prefix("__free_fn__");
@@ -3305,6 +3447,7 @@ impl Simulator {
             // never param-resolved either.
             let param_able_result = !is_class_result
                 && !is_string_result
+                && !is_struct_result
                 && !is_void_result
                 && !is_collection_result
                 && !is_real_result
@@ -3314,6 +3457,9 @@ impl Simulator {
                 )
                 && !Self::packed_dims_are_literal(&_f.return_type);
             let pre = std::rc::Rc::new(super::bytecode::PreboundCompiledMethod {
+                struct_body: struct_body.clone(),
+                writeback_leaves: std::rc::Rc::new(writeback_leaves),
+                frame_array_formals: std::rc::Rc::new(frame_array_formals),
                 formal_widths: std::rc::Rc::new(formals.iter().map(|f| f.1).collect()),
                 class_formals: std::rc::Rc::new(class_formals),
                 return_type: std::rc::Rc::new(_f.return_type.clone()),
@@ -3455,11 +3601,13 @@ impl Simulator {
                             result_reg,
                         }) => {
                             let needs_decl_meta = Self::method_needs_decl_meta(&block, body);
+                            let frame_arrays = super::bytecode::frame_array_shapes(&block);
                             let entry = super::bytecode::CompiledMethodEntry {
                                 block: std::rc::Rc::new(block),
                                 this_reg,
                                 result_reg,
                                 needs_decl_meta,
+                                frame_arrays,
                             };
                             let rc = std::rc::Rc::new(entry);
                             self.compiled_method_block_cache.insert(
@@ -3482,16 +3630,15 @@ impl Simulator {
                 // Members the heap cannot faithfully round-trip (arrays,
                 // queues, assoc, structs, strings, reals) join the shadow-bail
                 // set: any reference bails to AST instead of reading garbage.
-                shadow_names.extend(self.class_nonloadable_member_names_for(handle, cname));
-                let bare_members = self.bare_class_member_names_for(handle, cname);
+                let nonloadable = self.class_nonloadable_member_names_for(handle, cname);
+                // Dotted accesses share the same storage exclusions.
+                let member_safe = self.loadable_class_members(cname, &nonloadable);
+                shadow_names.extend(nonloadable);
                 // Dispatch-handle members: the class-typed subset of the
                 // bare set (the CallMethod gate requires BOTH — an integral
                 // member like uvm_reg_field's `value` must not become a
                 // dispatch base).
                 let member_classes = self.class_typed_member_names_for(handle, cname);
-                // Dotted member accesses faithful by runtime bare key (see
-                // the fn doc): statics/nonloadable/enclosing excluded.
-                let member_safe = self.class_member_access_safe_names_for(handle, cname);
                 // Step 9a: string members — bare/dotted reads lower to
                 // LoadClassMember (byte-vector Value round-trips verbatim).
                 let string_members = self.class_string_member_names_for(handle, cname);
@@ -3974,9 +4121,6 @@ impl Simulator {
                         );
                     }
                 }
-                // class-perf P2: unanimous string-returning method names
-                // (string concat operand typing).
-                let string_method_names = self.class_unanimous_string_methods();
                 // Step 9g: DECLARED class types of bare lvalues — locals
                 // (from the method body's own VarDecls), static members,
                 // and instance members of the enclosing chain — filtered
@@ -4111,16 +4255,9 @@ impl Simulator {
                         cur = cd.extends.clone();
                     }
                 }
-                // Step 9h: receiver names admitted for CLASS-SCOPE static
-                // calls `X.m(args)` — every elaborated class name, the
-                // declaring chain's typedef aliases and type parameters, and
-                // module typedef aliases whose target is a TypeReference
-                // (class-ish). Anything that could be a VARIABLE of the
-                // frame is excluded (chain members/shadows, signals); the
-                // compiler arm additionally excludes locals. Resolution
-                // itself stays runtime-owned.
-                let mut scope_static_receivers: HashSet<String> =
-                    self.module.classes.keys().cloned().collect();
+                // Collect only the lexical aliases. Probe global class and
+                // typedef tables by reference when a scoped call occurs.
+                let mut scope_static_receivers = HashSet::default();
                 {
                     let mut cur = Some(cname.to_string());
                     let mut guard = 0;
@@ -4138,24 +4275,16 @@ impl Simulator {
                         }
                     }
                 }
-                // A free function's body (`__free_fn__<pkg>`, no class chain
-                // above) admits only the elaborated class names: an alias
-                // resolves against the caller's stale spec there (see the
-                // compiler's Step 9h arm).
-                if !cname.starts_with("__free_fn__") {
-                    for (tn, dt) in self.module.typedef_types.iter() {
-                        if matches!(dt, crate::ast::types::DataType::TypeReference { .. }) {
-                            scope_static_receivers.insert(tn.clone());
-                        }
-                    }
-                }
-                for nm in shadow_names.iter().chain(bare_members.iter()) {
-                    scope_static_receivers.remove(nm);
-                }
-                scope_static_receivers.retain(|n| !self.signal_name_to_id.contains_key(n.as_str()));
                 let admission = self.compiled_method_admission.clone().unwrap_or_else(|| {
-                    let mut facts = super::bytecode::MethodAdmission::default();
+                    let mut facts = super::bytecode::MethodAdmission {
+                        string_returns: self.class_unanimous_string_methods(),
+                        ..Default::default()
+                    };
                     for (class, declaration) in &self.module.classes {
+                        if let Some(parent) = &declaration.extends {
+                            facts.subclasses.entry(parent.clone())
+                                .or_default().push(class.clone());
+                        }
                         let mut fields = self.class_member_access_safe_names(class);
                         let string_fields = self.class_string_member_names(class);
                         fields.extend(string_fields.iter().cloned());
@@ -4195,6 +4324,31 @@ impl Simulator {
                                 Some((f.clone(), range))
                             })
                             .collect();
+                        let indexed: HashMap<String, u32> = widths
+                            .keys()
+                            // §7.4.1: a select of an element of a signed named
+                            // type is signed, which the table does not say.
+                            .filter(|f| {
+                                owners
+                                    .get(f.as_str())
+                                    .and_then(|(_, cd)| cd.property_types.get(f.as_str()))
+                                    .is_some_and(|dt| {
+                                        super::bytecode::signed_named_packed_elem_depth(
+                                            dt,
+                                            &self.module.typedef_types,
+                                        )
+                                        .is_none()
+                                    })
+                            })
+                            .filter_map(|f| {
+                                let (ew, ..) =
+                                    self.class_prop_packed_shape_for_class(class, f)?;
+                                (ew > 1).then(|| (f.clone(), ew))
+                            })
+                            .collect();
+                        if !indexed.is_empty() {
+                            facts.instance_indexed_fields.insert(class.clone(), indexed);
+                        }
                         facts.instance_field_ranges.insert(class.clone(), ranges);
                         facts
                             .instance_field_dims
@@ -4219,7 +4373,7 @@ impl Simulator {
                             // Reuse the inheritance walk. Only the effective declaration
                             // may supply the binding, never a hidden base property.
                             for (owner, cd) in seen.iter().zip(&chain) {
-                                for (name, (iface, _)) in &cd.virtual_iface_properties {
+                                for (name, (iface, _)) in cd.virtual_iface_properties.iter() {
                                     facts.vif_instances.entry(iface.clone()).or_default();
                                     if cd.static_properties.contains(name)
                                         || cd.array_properties.contains_key(name)
@@ -4603,8 +4757,11 @@ impl Simulator {
                     self.compiled_method_admission = Some(facts.clone());
                     facts
                 });
+                let bare_members =
+                    self.bare_class_member_names(cname, &member_safe, &admission.subclasses);
                 let dpi_fds = self.dpi_import_fd_table();
                 let compiled = {
+                    let mut bound_struct_formals = HashMap::default();
                     // §6.18 / §8.25: retain lexical aliases and resolve type
                     // parameters against this receiver's specialization.
                     let mut local_typedef_types = HashMap::default();
@@ -4619,9 +4776,15 @@ impl Simulator {
                         let Some(cd) = self.module.classes.get(&cn) else {
                             break;
                         };
-                        for name in &cd.type_param_names {
+                        for name in cd.type_param_names.iter() {
                             let binding = self.obj_type_param(handle, &cn, name).and_then(
                                 |binding| {
+                                    if self.resolve_type_binding_dt(&binding).is_some_and(|ty| {
+                                        matches!(self.resolve_dt_ref(&ty), DataType::Struct(su)
+                                            if Self::spreads_member_wise(su))
+                                    }) {
+                                        Self::record_struct_formals(cd, name, &mut bound_struct_formals);
+                                    }
                                     self.bound_type_dt(&binding)
                                         .or_else(|| self.bound_non_integral_dt(&binding))
                                 },
@@ -4636,7 +4799,7 @@ impl Simulator {
                                 unresolved_type_names.insert(name.clone());
                             }
                         }
-                        for (name, dt) in &cd.typedef_targets {
+                        for (name, dt) in cd.typedef_targets.iter() {
                             if matches!(dt, DataType::Enum(_)) {
                                 if let Some(members) = self.module.enum_members.get(name) {
                                     for (member, _) in members {
@@ -4698,9 +4861,11 @@ impl Simulator {
                         &self.module.arrays,
                         &self.widths,
                     );
-                    // §7.4.1: a store to an element of a packed array needs the
-                    // declared ranges here as in a process. Without them it
-                    // compiled to a store of the wrong bits.
+                    if let Some(mod_scope) = self.module_class_instance_scope(cname, handle) {
+                        compiler.set_scope_hint(Some(mod_scope));
+                    }
+                    // §7.4.1: the same declared labels and packed strides
+                    // govern signal stores in methods and processes.
                     compiler.set_packed_elem_widths(&self.module.packed_signal_elem_widths);
                     compiler.set_packed_full_dims(&self.module.packed_full_dims);
                     compiler.set_array_first_id(&self.array_first_id);
@@ -4737,6 +4902,24 @@ impl Simulator {
                         }
                     });
                     compiler.set_method_formal_types(ports);
+                    // §7.2, §13.4.1: unpacked-struct locals and result.
+                    if let Some(sb) = &pre.struct_body {
+                        compiler.method_result_leaves = sb.result_leaves.clone();
+                        compiler.struct_leaf_vars = sb.struct_vars.clone();
+                    }
+                    // §6.21, §13.5: a free function keeps its array locals and
+                    // the plan's array formals in frame arrays.
+                    if cname.starts_with("__free_fn__")
+                        && matches!(kind, CompiledBodyKind::Function(f)
+                            if matches!(f.lifetime, Some(crate::ast::types::Lifetime::Automatic)))
+                    {
+                        compiler.allow_frame_arrays = true;
+                        compiler.frame_array_formals = pre
+                            .frame_array_formals
+                            .iter()
+                            .map(|&(i, _)| ports[i].name.name.clone())
+                            .collect();
+                    }
                     if let CompiledBodyKind::Function(function) = kind {
                         compiler.set_method_return_type(&function.return_type);
                         let pkg = cname.strip_prefix("__free_fn__");
@@ -4821,7 +5004,7 @@ impl Simulator {
                         && let Some(cd) = self.module.classes.get(cname)
                         && !cd.type_param_names.is_empty()
                     {
-                        for (n, dt) in &cd.property_types {
+                        for (n, dt) in cd.property_types.iter() {
                             if let DataType::TypeReference { name, .. } = dt
                                 && cd.type_param_names.contains(&name.name.name)
                                 && !cd.static_properties.contains(n)
@@ -4940,8 +5123,10 @@ impl Simulator {
                     }
                     compiler.top_module_name = Some(self.module.name.clone());
                     compiler.vif_functions = Some(self.module.functions.as_map());
+                    compiler.clocking_blocks = Some(&self.module.clocking_blocks);
                     compiler.set_packed_struct_layouts(&self.packed_struct_layouts);
                     self.configure_method_collections(cname, &mut compiler);
+                    compiler.bound_struct_formals = bound_struct_formals;
                     compiler.method_admission = Some(admission);
                     // issue-301 plan fact: multi-dim packed coll elements.
                     compiler.coll_elem_packed_dims = (*pre.coll_elem_packed_dims).clone();
@@ -5007,6 +5192,8 @@ impl Simulator {
                     // read struct leaf spelled as its frame key. A rewrite
                     // that fails leaves `t.a` as written, which the
                     // compiler declines (`frame_formal_read`).
+                    let body: &[crate::ast::stmt::Statement] =
+                        pre.struct_body.as_ref().map_or(body, |p| p.body.as_slice());
                     let leaf_body = (!pre.frame_leaves.is_empty()).then(|| {
                         let mut cur = body.to_vec();
                         for formal in pre.frame_formals.iter() {
@@ -5020,9 +5207,10 @@ impl Simulator {
                             if keys.is_empty() {
                                 continue;
                             }
-                            if let Some((r, _)) =
-                                crate::compiler::struct_formal_leaves::rewrite(&cur, formal, &keys)
-                            {
+                            let handles = Self::handle_leaf_keys(&pre.frame_leaves);
+                            if let Some((r, _)) = crate::compiler::struct_formal_leaves::rewrite(
+                                &cur, formal, &keys, &handles,
+                            ) {
                                 cur = r;
                             }
                         }
@@ -5044,7 +5232,6 @@ impl Simulator {
                         &new_type_map,
                         &scope_static_receivers,
                         &handle_local_types,
-                        &string_method_names,
                         &free_fn_table,
                         &self.pkg_enum_consts,
                         cname,
@@ -5068,6 +5255,13 @@ impl Simulator {
                         pre.is_collection_result,
                         &body_refs,
                     );
+                    // §13.5.2: see `frame_array_block_ok`.
+                    let ref_frame_formal = pre
+                        .frame_array_formals
+                        .iter()
+                        .any(|&(_, d)| d == PortDirection::Ref);
+                    let compiler_outcome = compiler_outcome
+                        .filter(|(block, ..)| compiler.frame_array_block_ok(block, ref_frame_formal));
                     // Interface tokens have no AST-local alias table. Decline
                     // the whole activation if any statement still requires it.
                     compiler_outcome.filter(|(block, ..)| compiler.vif_registers.is_empty()
@@ -5177,11 +5371,13 @@ impl Simulator {
                     return None;
                 };
                 let needs_decl_meta = Self::method_needs_decl_meta(&block, body);
+                let frame_arrays = super::bytecode::frame_array_shapes(&block);
                 let entry = super::bytecode::CompiledMethodEntry {
                     block: std::rc::Rc::new(block),
                     this_reg,
                     result_reg,
                     needs_decl_meta,
+                    frame_arrays,
                 };
                 let rc = std::rc::Rc::new(entry);
                 self.compiled_method_block_cache.insert(
@@ -5197,10 +5393,21 @@ impl Simulator {
         // §13.5.2: the struct leaves the body reads, from the frame entries
         // the binder filled; a call whose entries do not match the plan runs
         // on the interpreter.
+        // §13.4.1: an unpacked-struct result's leaves start at the frame's
+        // result leaves, which the binder seeded.
+        let result_leaf_seeds: Vec<Value> = match &pre.struct_body {
+            Some(sb) if !sb.result_leaves.is_empty() => {
+                match self.frame_leaf_seeds(&sb.result_leaves) {
+                    Some(v) => v,
+                    None => return None,
+                }
+            }
+            _ => Vec::new(),
+        };
         let leaf_seeds = if pre.frame_leaves.is_empty() {
             Vec::new()
         } else {
-            match self.frame_leaf_seeds(&pre.frame_leaves) {
+            match self.frame_leaf_seeds_wb(&pre.frame_leaves, &pre.writeback_leaves) {
                 Some(seeds) => seeds,
                 None => {
                     if method_trace_enabled() {
@@ -5229,6 +5436,19 @@ impl Simulator {
                 .insert(key.clone())
                 .then(|| eprintln!("[FALLBACK] runs-compiled scope={key}"));
         }
+        // §6.21, §13.5: the activation's frame arrays, the array formals
+        // copied in from the storage the binder filled. A call whose
+        // formals cannot be read that way runs on the interpreter.
+        let frame_arrays = if entry.frame_arrays.is_empty() {
+            None
+        } else {
+            match self.frame_arrays_enter(&entry.frame_arrays, &pre.frame_array_formals, ports) {
+                Some(fa) => Some(fa),
+                None => return None,
+            }
+        };
+        let saved_frame_arrays = frame_arrays
+            .map(|(fa, entry)| (std::mem::replace(&mut self.frame_arrays, fa), entry));
         // Swap OUT whatever registers the CALLER's VM is using so this
         // method's execution gets a fresh file and a nested compiled method
         // (a `CallMethod` re-entering exec_method_call above) can never
@@ -5257,9 +5477,15 @@ impl Simulator {
         }
         // The leaf registers follow the formals (`compile_class_method`).
         let leaf_base = this_reg as usize + 1 + ports.len();
+        let result_leaf_base = leaf_base + leaf_seeds.len();
         for (j, v) in leaf_seeds.into_iter().enumerate() {
             if leaf_base + j < block.num_regs as usize {
                 self.vm_regs[leaf_base + j] = v;
+            }
+        }
+        for (j, v) in result_leaf_seeds.into_iter().enumerate() {
+            if result_leaf_base + j < block.num_regs as usize {
+                self.vm_regs[result_leaf_base + j] = v;
             }
         }
         // Step 9e: seed a void/ctor result cell with the frame's implicit
@@ -5411,6 +5637,23 @@ impl Simulator {
         let saved_return_value = self.return_value.take();
         self.return_flag = false;
         self.exec_insns(&block.instructions);
+        // §13.5.2: copy output, inout and ref frame-array formals back to
+        // the binder's storage, which the epilogue writes to the actuals.
+        if let Some((saved, entry_values)) = saved_frame_arrays {
+            let fa = std::mem::replace(&mut self.frame_arrays, saved);
+            self.frame_arrays_exit(
+                fa,
+                entry_values,
+                &entry.frame_arrays,
+                &pre.frame_array_formals,
+                ports,
+            );
+        }
+        if !pre.frame_array_formals.is_empty()
+            && let CompiledBodyKind::Function(f) = kind
+        {
+            self.record_frame_array_aliases(f, &pre.frame_array_formals);
+        }
         if let Some(f) = string_frame {
             self.method_string_frame_end(f);
         }
@@ -5430,11 +5673,54 @@ impl Simulator {
         if let Some(prev) = _prev_comp {
             CUR_METHOD_COMPILED.store(prev, Ordering::Relaxed);
         }
-        let result = self
+        let mut result = self
             .vm_regs
             .get(result_reg as usize)
             .cloned()
             .unwrap_or_else(|| Value::zero(32));
+        // §13.5.2: the leaves of output, inout and ref struct formals go back
+        // to the frame, which the epilogue copies to the actuals.
+        if !pre.writeback_leaves.is_empty() {
+            let leaf_base = this_reg as usize + 1 + ports.len();
+            let vals: Vec<(String, Value)> = pre
+                .writeback_leaves
+                .iter()
+                .filter_map(|&i| {
+                    let key = pre.frame_leaves.get(i)?.0.clone();
+                    Some((key, self.vm_regs.get(leaf_base + i)?.clone()))
+                })
+                .collect();
+            if let Some(fr) = self.local_stack.last_mut() {
+                let fr = fr.make_mut();
+                for (k, v) in vals {
+                    fr.insert(k, v);
+                }
+            }
+        }
+        // §13.4.1: write the result leaves to the frame and pack them as the
+        // interpreter's epilogue packs an unpacked-struct result.
+        if let Some(sb) = pre.struct_body.as_ref().filter(|sb| !sb.result_leaves.is_empty()) {
+            let leaf_base = this_reg as usize + 1 + ports.len() + pre.frame_leaves.len();
+            let vals: Vec<(String, Value)> = sb
+                .result_leaves
+                .iter()
+                .enumerate()
+                .filter_map(|(j, (k, _))| {
+                    self.vm_regs.get(leaf_base + j).map(|v| (k.clone(), v.clone()))
+                })
+                .collect();
+            if let Some(fr) = self.local_stack.last_mut() {
+                let fr = fr.make_mut();
+                for (k, v) in vals {
+                    fr.insert(k, v);
+                }
+            }
+            if let Some(su) = self.unpacked_struct_of(&pre.return_type) {
+                result = self
+                    .pack_unpacked_struct(&pre.fn_ret_name, &su)
+                    .unwrap_or_else(|| Value::new(32));
+            }
+        }
         // class-perf row 2: copy non-INPUT formal registers back into the
         // bound locals frame BEFORE restoring the caller's register file,
         // so the interpreter's epilogue write-back (output_bindings snapshot
@@ -5590,6 +5876,8 @@ impl Simulator {
         if pre.param_able_result
             || (spec_id == 0 && pre.returns_type_param)
             || !pre.frame_formals.is_empty()
+            || !pre.frame_array_formals.is_empty()
+            || pre.struct_body.as_ref().is_some_and(|b| !b.result_leaves.is_empty())
             || self.is_static_method(dclass, method)
         {
             never(self);
@@ -5676,16 +5964,7 @@ impl Simulator {
         // (via `push_queue_frame`) so the per-call `@key` registration is
         // correct and cleaned up on exit.
         let block = rc_entry.block.clone();
-        let has_forbidden = block.instructions.iter().any(|i| {
-            matches!(
-                i,
-                Insn::EvalExprFallback(..)
-                    | Insn::StmtFallback(..)
-                    | Insn::StoreDynElem(..)
-                    | Insn::LoadProcessLocal(..)
-                    | Insn::Cast(..)
-            )
-        });
+        let has_forbidden = block.instructions.iter().any(needs_method_frame);
         if has_forbidden {
             never(self);
             return None;
@@ -5912,7 +6191,9 @@ impl Simulator {
                 is_pure_leaf_insn(insn)
                     || matches!(insn, Insn::CallMethod(..) | Insn::CallScopedMethod(..))
             });
+        let real_formals_tmp: Box<[bool]> = Box::new([]);
         let entry = std::rc::Rc::new(FastCallEntry {
+            real_formals: real_formals_tmp.clone(),
             block,
             this_reg: rc_entry.this_reg,
             result_reg: rc_entry.result_reg,
@@ -5943,7 +6224,6 @@ impl Simulator {
         fname: &str,
         fd: &FunctionDeclaration,
     ) -> Option<std::rc::Rc<FastCallEntry>> {
-        use super::bytecode::Insn;
         let ids = &self.compiled_class_method_ids;
         let (cid, mid) = match (ids.get(cname), ids.get(fname)) {
             (Some(&c), Some(&m)) => (c, m),
@@ -5967,7 +6247,11 @@ impl Simulator {
         let Some(pre) = self.compiled_method_plans.get(&(cid, mid, 0)).cloned() else {
             return None; // no plan yet: this call goes the interpreter route
         };
-        if !pre.writeback_formals.is_empty() || !pre.frame_formals.is_empty() {
+        if !pre.writeback_formals.is_empty()
+            || !pre.frame_formals.is_empty()
+            || !pre.frame_array_formals.is_empty()
+            || pre.struct_body.as_ref().is_some_and(|b| !b.result_leaves.is_empty())
+        {
             never(self);
             return None;
         }
@@ -6019,26 +6303,20 @@ impl Simulator {
             return None;
         }
         let block = rc_entry.block.clone();
-        let has_forbidden = block.instructions.iter().any(|i| {
-            matches!(
-                i,
-                Insn::EvalExprFallback(..)
-                    | Insn::StmtFallback(..)
-                    | Insn::StoreDynElem(..)
-                    | Insn::LoadProcessLocal(..)
-                    | Insn::Cast(..)
-            )
-        });
+        let has_forbidden = block.instructions.iter().any(needs_method_frame);
         if has_forbidden {
             never(self);
             return None;
         }
-        // §13.5: see `vm_fast_entry_for` — a `real` formal's conversion
-        // belongs to the interpreter's binder.
-        if fd.ports.iter().any(|p| Self::dt_is_plain_real(&p.data_type)) {
-            never(self);
-            return None;
-        }
+        // §13.5: a `real` formal converts an integral actual to real as the
+        // interpreter's binder does (`vm_try_direct_free_fn_call`).
+        let real_formals: Vec<bool> =
+            fd.ports.iter().map(|p| Self::dt_is_plain_real(&p.data_type)).collect();
+        let real_formals_tmp: Box<[bool]> = if real_formals.iter().any(|&r| r) {
+            real_formals.into()
+        } else {
+            Box::new([])
+        };
         use crate::ast::types::DataType as DT;
         let mut coerce: Vec<(Box<str>, u32, Option<bool>)> = Vec::with_capacity(fd.ports.len());
         for port in fd.ports.iter() {
@@ -6088,6 +6366,7 @@ impl Simulator {
             }
         };
         let entry = std::rc::Rc::new(FastCallEntry {
+            real_formals: real_formals_tmp.clone(),
             block,
             this_reg: rc_entry.this_reg,
             result_reg: rc_entry.result_reg,
@@ -6140,6 +6419,15 @@ impl Simulator {
             let Some(src) = self.vm_regs.get(arg_base + i) else {
                 return None;
             };
+            // §13.5: `fit_scalar_formal_seed` for a `real` formal.
+            if entry.real_formals.get(i).copied().unwrap_or(false) {
+                args.push(if src.is_real {
+                    src.clone()
+                } else {
+                    Value::from_f64(src.to_f64())
+                });
+                continue;
+            }
             if src.is_real {
                 return None;
             }
@@ -6230,7 +6518,6 @@ impl Simulator {
         method: &str,
         mdef: &std::sync::Arc<crate::ast::decl::ClassMethod>,
     ) -> Option<std::rc::Rc<FastCallEntry>> {
-        use super::bytecode::Insn;
         let crate::ast::decl::ClassMethodKind::Function(f) = &mdef.kind else {
             return None;
         };
@@ -6262,7 +6549,12 @@ impl Simulator {
         let Some(pre) = self.compiled_method_plans.get(&(cid, mid, 0)).cloned() else {
             return None; // no plan yet: this call goes the interpreter route
         };
-        if pre.param_able_result || pre.is_collection_result || !pre.frame_formals.is_empty() {
+        if pre.param_able_result
+            || pre.is_collection_result
+            || !pre.frame_formals.is_empty()
+            || !pre.frame_array_formals.is_empty()
+            || pre.struct_body.as_ref().is_some_and(|b| !b.result_leaves.is_empty())
+        {
             never(self);
             return None;
         }
@@ -6300,21 +6592,14 @@ impl Simulator {
         // per-formal class/enum recordings). `InitLocalColl` stays legal
         // for the same reason as the other fast paths.
         let block = rc_entry.block.clone();
-        let has_forbidden = block.instructions.iter().any(|i| {
-            matches!(
-                i,
-                Insn::EvalExprFallback(..)
-                    | Insn::StmtFallback(..)
-                    | Insn::StoreDynElem(..)
-                    | Insn::LoadProcessLocal(..)
-                    | Insn::Cast(..)
-            )
-        });
+        let has_forbidden = block.instructions.iter().any(needs_method_frame);
         if has_forbidden {
             never(self);
             return None;
         }
+        let real_formals_tmp: Box<[bool]> = Box::new([]);
         let entry = std::rc::Rc::new(FastCallEntry {
+            real_formals: real_formals_tmp.clone(),
             block,
             this_reg: rc_entry.this_reg,
             result_reg: rc_entry.result_reg,
@@ -6545,7 +6830,7 @@ impl Simulator {
     }
 
     #[inline]
-    fn intern_method_slot(&self, method: &str) -> Option<u16> {
+    pub(super) fn intern_method_slot(&self, method: &str) -> Option<u16> {
         if let Some(&s) = self.method_slot_ids.borrow().get(method) {
             return Some(s);
         }
@@ -7215,14 +7500,54 @@ impl Simulator {
         )
     }
 
-    /// Is `port`, a formal of a method of `class_name`, declared with unpacked
-    /// dimensions, either directly or through a typedef?
+    /// §8.25, §13.5.1. Only this specialization binds `param` to a
+    /// member-wise value. Keep these positions out of the shared table.
+    fn record_struct_formals(
+        class: &super::elaborate::ElaboratedClass,
+        param: &str,
+        positions: &mut HashMap<(String, String), HashSet<usize>>,
+    ) {
+        use crate::ast::decl::ClassMethodKind as Kind;
+        for method in class.methods.values() {
+            let (name, ports) = match &method.kind {
+                Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => {
+                    (&f.name.name.name, &f.ports)
+                }
+                Kind::Task(t) => (&t.name.name.name, &t.ports),
+            };
+            for (i, port) in ports.iter().enumerate() {
+                if matches!(&port.data_type, DataType::TypeReference { name: n, .. }
+                    if !n.has_scope() && n.name.name == param)
+                {
+                    positions
+                        .entry((class.name.clone(), name.clone()))
+                        .or_default()
+                        .insert(i);
+                }
+            }
+        }
+    }
+
+    /// §7.2, §13.5.1: the scalar call ABI cannot carry an array or the
+    /// separate leaves of an unpacked struct. Keep the actual expression
+    /// for member-wise binding, including a nested function result.
     fn formal_is_unpacked_collection(
         &self,
         class_name: &str,
         port: &crate::ast::decl::FunctionPort,
     ) -> bool {
         if !port.dimensions.is_empty() {
+            return true;
+        }
+        let mut dt = &port.data_type;
+        if let DataType::TypeReference { name, .. } = dt
+            && !class_name.is_empty()
+            && !name.has_scope()
+            && let Some(local) = self.class_local_typedef(class_name, &name.name.name)
+        {
+            dt = local;
+        }
+        if matches!(self.resolve_dt_ref(dt), DataType::Struct(su) if Self::spreads_member_wise(su)) {
             return true;
         }
         let DataType::TypeReference { name, .. } = &port.data_type else {
@@ -7393,10 +7718,34 @@ impl Simulator {
     /// kind) in the current activation frame, for the leaf registers of a
     /// compiled body. None — the call runs on the interpreter — unless every
     /// entry exists and already is the value a register of its kind holds:
-    /// a real for a real leaf, text for a string, and for an integral leaf
-    /// its declared width and signedness, with no x or z in a 2-state one.
-    /// The registers then start bit-identical to what the interpreter would
-    /// read.
+    /// a real for a real leaf, text for a string, for an integral leaf its
+    /// declared width and signedness, with no x or z in a 2-state one, and
+    /// for a class handle the 32-bit known value a handle is (§6.15: null is
+    /// 0). The registers then start bit-identical to what the interpreter
+    /// would read.
+    /// `frame_leaf_seeds`, taking the leaves at `writeback` (those of an
+    /// output, inout or ref struct formal, §13.5.2) as the frame holds them:
+    /// an output member starts unwritten, as the binder seeded it.
+    fn frame_leaf_seeds_wb(
+        &self,
+        leaves: &[(String, super::bytecode::LocalKind)],
+        writeback: &[usize],
+    ) -> Option<Vec<Value>> {
+        if writeback.is_empty() {
+            return self.frame_leaf_seeds(leaves);
+        }
+        let frame = self.local_stack.last()?;
+        let mut out = Vec::with_capacity(leaves.len());
+        for (i, leaf) in leaves.iter().enumerate() {
+            if writeback.contains(&i) {
+                out.push(frame.get(leaf.0.as_str())?.clone());
+            } else {
+                out.push(self.frame_leaf_seeds(std::slice::from_ref(leaf))?.pop()?);
+            }
+        }
+        Some(out)
+    }
+
     fn frame_leaf_seeds(
         &self,
         leaves: &[(String, super::bytecode::LocalKind)],
@@ -7420,7 +7769,7 @@ impl Simulator {
                             && v.is_signed == signed
                             && !(two_state && v.has_xz())
                     }
-                    LocalKind::Handle => false,
+                    LocalKind::Handle => !v.is_real && v.width == 32 && !v.has_xz(),
                 };
                 fits.then(|| v.clone())
             })
@@ -7429,7 +7778,7 @@ impl Simulator {
 
     /// An actual naming the variable `name` of the caller's frame, which the
     /// callee's binder resolves by name like any interpreted actual.
-    fn frame_name_expr(name: &str) -> Expression {
+    pub(super) fn frame_name_expr(name: &str) -> Expression {
         let span = crate::ast::Span::dummy();
         Expression::new(
             ExprKind::Ident(Box::new(HierarchicalIdentifier {
@@ -7791,9 +8140,43 @@ impl Simulator {
             }
         }
         // 3. module-scope signal (get_expr_type_name returns "mailbox" here).
+        // §8.30.1: a USER class that SHADOWS a builtin container name — e.g.
+        // `package p; class weak_reference #(type T=int); ... endclass endpackage`,
+        // used as `p::weak_reference#(B) wr = new;` — must NOT be misread as
+        // the builtin `std::weak_reference` (get_expr_type_name returns the
+        // collapsed bare leaf `weak_reference`, losing the `p::` scope).
+        // Since the builtin containers are never in `module.classes`, a
+        // module var whose declared type resolves to a user-declared class is
+        // a real class handle, not a container.
+        let is_user_class_var = || {
+            let ExprKind::Ident(h) = &lvalue.kind else { return false };
+            if h.path.len() != 1 {
+                return false;
+            }
+            let Some(dt) = self.module.var_decl_types.get(&h.path[0].name.name) else {
+                return false;
+            };
+            let crate::ast::types::DataType::TypeReference { name, .. } = self.resolve_dt_ref(dt)
+            else {
+                return false;
+            };
+            // §8.30.1: `pkg::weak_reference` names a USER class, not the
+            // builtin `std::weak_reference`. Rebuild the fully-scoped name
+            // from the scopes the parser kept (`::` prefix, outermost first).
+            let mut base = name.name.name.clone();
+            for s in name.scopes.iter().rev() {
+                base = format!("{}::{base}", s.name.name);
+            }
+            self.module.classes.contains_key(&base)
+        };
         self.get_expr_type_name(lvalue)
             .as_deref()
-            .and_then(|t| self.builtin_container_kind(t))
+            .and_then(|t| {
+                if is_user_class_var() {
+                    return None;
+                }
+                self.builtin_container_kind(t)
+            })
             // 4. a member of an unpacked struct, whatever holds the struct.
             .or_else(|| match self.lvalue_static_type(lvalue)? {
                 DataType::TypeReference { name, .. } => {
@@ -8382,7 +8765,7 @@ impl Simulator {
             if !cd.param_order.is_empty() || !cd.type_param_names.is_empty() {
                 break;
             }
-            for (name, dt) in &cd.property_types {
+            for (name, dt) in cd.property_types.iter() {
                 if !seen.insert(name.clone())
                     || cd.param_sized_props.contains_key(name)
                     || self.class_member_names().hidden_colls.contains(name)
@@ -8531,12 +8914,12 @@ impl Simulator {
                 }
             }
         } else if let Some(cd) = self.module.classes.get(cname) {
-            for (name, (bounds, _)) in &cd.static_nd_arrays {
+            for (name, (bounds, _)) in cd.static_nd_arrays.iter() {
                 if bounds.len() == 2 && !self.class_member_names().hidden_colls.contains(name) {
                     compiler.matrix_members.insert(name.clone(), true);
                 }
             }
-            for (name, shape) in &cd.prop_coll_shapes {
+            for (name, shape) in cd.prop_coll_shapes.iter() {
                 use super::elaborate::Dim;
                 if !cd.static_properties.contains(name)
                     && cd.param_order.is_empty()
@@ -8570,7 +8953,7 @@ impl Simulator {
                     compiler.matrix_members.insert(name.clone(), false);
                 }
             }
-            for (name, dt) in &cd.property_types {
+            for (name, dt) in cd.property_types.iter() {
                 if self.class_member_names().hidden_colls.contains(name) {
                     continue;
                 }
@@ -8599,7 +8982,7 @@ impl Simulator {
                 if !decl.param_order.is_empty() {
                     break;
                 }
-                for (n, _, _, w) in &decl.static_fixed_arrays {
+                for (n, _, _, w) in decl.static_fixed_arrays.iter() {
                     if self.class_member_names().hidden_colls.contains(n) {
                         continue;
                     }
@@ -8623,7 +9006,7 @@ impl Simulator {
                 compiler.set_tasks(&self.module.tasks);
             }
             if cd.param_order.is_empty() {
-                for (n, (dims, w)) in &cd.array_nd_properties {
+                for (n, (dims, w)) in cd.array_nd_properties.iter() {
                     if cd
                         .property_types
                         .get(n)

@@ -62,6 +62,9 @@ pub(super) mod vpi {
     pub const TIME_UNIT: c_int = 11;
     pub const TIME_PRECISION: c_int = 12;
     pub const DEF_NAME: c_int = 9;
+    pub const CELL: c_int = 51;
+    pub const CONFIG: c_int = 52;
+    pub const LIBRARY: c_int = 58;
     pub const SCALAR: c_int = 17;
     pub const VECTOR: c_int = 18;
     pub const SIGNED: c_int = 65;
@@ -1625,6 +1628,8 @@ pub(crate) extern "C" fn vpi_handle_by_name(
     scope: *mut libc::c_void,
 ) -> *mut libc::c_void {
     if name.is_null() {
+        // §36.10.1, §38.2: a failed VPI call is reported by vpi_chk_error.
+        vpi_error(vpi::ERROR, "vpi_handle_by_name: null name".into());
         return std::ptr::null_mut();
     }
     let full_name = unsafe { std::ffi::CStr::from_ptr(name) }
@@ -1632,51 +1637,78 @@ pub(crate) extern "C" fn vpi_handle_by_name(
         .trim()
         .to_string();
 
-    try_active_sim("vpi_handle_by_name", |sim| {
-        // VPI object model (vpi_model.rs): every declared object, scope and
-        // generate block by its full name, or relative to `scope`.
-        if let Some(h) = vpi_model::handle_by_name(sim, &full_name, vpi_lookup(scope).as_deref()) {
-            return h;
+    let handle = try_active_sim("vpi_handle_by_name", |sim| {
+        let handle = find_by_name(sim, &full_name, scope);
+        // A design without SystemVerilog sources has VHDL names only, which
+        // match in any case (IEEE 1076-2008 §15.4.2) and are kept in lower case.
+        if handle.is_null()
+            && sim.module.source_files.is_empty()
+            && sim.module.adopted_libs.is_empty()
+            && xezim_core::vhdl::configured()
+        {
+            return find_by_name(sim, &full_name.to_ascii_lowercase(), scope);
         }
-        // The top module itself, and any instance in the hierarchy.
-        let rel = vpi_strip_top(sim, &full_name);
-        if rel.is_empty() {
-            return vpi_module_handle(sim, -1);
-        }
-        if let Some(i) = sim.instance_index_by_path(&rel) {
-            return vpi_module_handle(sim, i as isize);
-        }
-
-        let mut rest: &str = full_name.as_str();
-        loop {
-            // An instance's 1-bit placeholder signal must not be handed out
-            // as a signal object.
-            if !vpi_is_instance_name(sim, rest) {
-                // Arrays first: a continuous assignment that reads an element
-                // leaves a 1-bit placeholder signal under the array's own
-                // name, which must not shadow the array.
-                if let Some(h) = vpi_memory_of(sim, rest) {
-                    return h.into_raw();
-                }
-                // Multi-dimensional arrays, their sub-arrays, and elements
-                // of arrays too large to have named elements.
-                if let Some(h) = vpi_api::array_object_of(sim, rest) {
-                    return h.into_raw();
-                }
-                if let Some(&id) = sim.signal_name_to_id.get(rest) {
-                    return new_vpi_handle(sim, rest, id);
-                }
-                if let Some(h) = vpi_slice_of(sim, rest) {
-                    return h.into_raw();
-                }
-            }
-            match rest.find('.') {
-                Some(dot) => rest = &rest[dot + 1..],
-                None => return std::ptr::null_mut(),
-            }
-        }
+        handle
     })
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or(std::ptr::null_mut());
+    if handle.is_null() {
+        // §36.10.1, §38.2, §38.21: no object of that name is an error the
+        // caller can retrieve with vpi_chk_error, not a silent NULL.
+        vpi_error(
+            vpi::ERROR,
+            format!("vpi_handle_by_name: no object named '{full_name}'"),
+        );
+    }
+    handle
+}
+
+fn find_by_name(
+    sim: &mut Simulator,
+    full_name: &str,
+    scope: *mut libc::c_void,
+) -> *mut libc::c_void {
+    // VPI object model (vpi_model.rs): every declared object, scope and
+    // generate block by its full name, or relative to `scope`.
+    if let Some(h) = vpi_model::handle_by_name(sim, full_name, vpi_lookup(scope).as_deref()) {
+        return h;
+    }
+    // The top module itself, and any instance in the hierarchy.
+    let rel = vpi_strip_top(sim, full_name);
+    if rel.is_empty() {
+        return vpi_module_handle(sim, -1);
+    }
+    if let Some(i) = sim.instance_index_by_path(&rel) {
+        return vpi_module_handle(sim, i as isize);
+    }
+
+    let mut rest: &str = full_name;
+    loop {
+        // An instance's 1-bit placeholder signal must not be handed out
+        // as a signal object.
+        if !vpi_is_instance_name(sim, rest) {
+            // Arrays first: a continuous assignment that reads an element
+            // leaves a 1-bit placeholder signal under the array's own
+            // name, which must not shadow the array.
+            if let Some(h) = vpi_memory_of(sim, rest) {
+                return h.into_raw();
+            }
+            // Multi-dimensional arrays, their sub-arrays, and elements
+            // of arrays too large to have named elements.
+            if let Some(h) = vpi_api::array_object_of(sim, rest) {
+                return h.into_raw();
+            }
+            if let Some(&id) = sim.signal_name_to_id.get(rest) {
+                return new_vpi_handle(sim, rest, id);
+            }
+            if let Some(h) = vpi_slice_of(sim, rest) {
+                return h.into_raw();
+            }
+        }
+        match rest.find('.') {
+            Some(dot) => rest = &rest[dot + 1..],
+            None => return std::ptr::null_mut(),
+        }
+    }
 }
 
 /// An unpacked array (`int mem [0:3]`) as a `vpiMemory` object. Its words
@@ -2158,6 +2190,10 @@ pub extern "C" fn vpi_get_str(
         vpi::NAME => h.name.clone(),
         vpi::FULL_NAME => h.full_name.clone(),
         vpi::DEF_NAME if h.kind == VpiKind::Module => h.def_name.clone(),
+        // §33.7: library.cell binding of a module instance.
+        vpi::LIBRARY if h.kind == VpiKind::Module => "work".to_string(),
+        vpi::CELL if h.kind == VpiKind::Module => h.def_name.clone(),
+        vpi::CONFIG if h.kind == VpiKind::Module => String::new(),
         // §38.38: the STRING spelling of the object's type, which must agree
         // with the code `vpi_get(vpiType, h)` reports. Clients print this in
         // diagnostics — cocotb logs a warning for every object whose type it
@@ -2554,6 +2590,13 @@ pub extern "C" fn vpi_get(property: libc::c_int, handle: *mut libc::c_void) -> l
         .unwrap_or(vpi::UNDEFINED);
     }
     let Some(h) = vpi_lookup(handle) else {
+        // §36.10.1, §38.2, §38.6: an error returns vpiUndefined and is
+        // reported by vpi_chk_error. (vpiTimeUnit/vpiTimePrecision and
+        // vpiSaveRestartID above are the NULL-handle exceptions.)
+        vpi_error(
+            vpi::ERROR,
+            format!("vpi_get({property}): null or invalid handle"),
+        );
         return vpi::UNDEFINED;
     };
     let h = h.as_ref();

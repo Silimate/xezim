@@ -155,3 +155,63 @@ endmodule"#;
     ];
     assert_eq!(run(src).0, expected);
 }
+
+/// Calls `rounds` times each a method of two classes that declare one local
+/// type name for different types, and look a value up in a queue.
+fn local_types(rounds: usize, dims: &str) -> String {
+    let class = |name: &str, ty: &str| {
+        format!(
+            "class {name}; int q[$] = '{{1, 4, 9}}; function int run(int k); typedef {ty} local_t{dims}; if (k inside {{q}}) return q.size() + $bits({ty}); return 0; endfunction endclass\n"
+        )
+    };
+    format!(
+        "{}{}module top;
+  a_c a = new;
+  b_c b = new;
+  int sum;
+  initial begin
+    for (int k = 0; k < {rounds}; k++) sum += a.run(k % 10) + b.run(k % 10);
+    $display(\"T|%0d\", sum);
+  end
+endmodule",
+        class("a_c", "byte"),
+        class("b_c", "shortint"),
+    )
+}
+
+/// §6.18: a local `typedef` entered again adds no name that a collection
+/// member could be declared with.
+#[test]
+fn repeated_local_types_ask_no_class() {
+    for dims in ["", " [$]"] {
+        let (lines, few) = run(&local_types(2, dims));
+        assert_eq!(lines, ["T|30"]);
+        let (lines, many) = run(&local_types(60, dims));
+        assert_eq!(lines, ["T|540"]);
+        assert_eq!(few, many, "scans grew with the number of calls{dims}");
+    }
+}
+
+/// §7.10: a member whose type is a typedef with unpacked dimensions is still
+/// a collection after a method declared such a type of its own.
+#[test]
+fn a_member_of_a_dimensioned_type_is_found_after_a_local_type() {
+    let src = "typedef int list_t[$];
+class holder;
+  list_t items = '{3, 5};
+  function int run(int k);
+    typedef int pair_t[2];
+    pair_t p = '{k, 2 * k};
+    items.push_back(p[1]);
+    return items.size();
+  endfunction
+endclass
+module top;
+  holder h = new;
+  initial begin
+    for (int k = 1; k <= 3; k++) $display(\"T|%0d\", h.run(k));
+    $display(\"T|%p\", h.items);
+  end
+endmodule";
+    assert_eq!(run(src).0, ["T|3", "T|4", "T|5", "T|'{3, 5, 2, 4, 6}"]);
+}

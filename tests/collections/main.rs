@@ -96,6 +96,7 @@ mod typedef_and_fixed_collections;
 mod block_local_shadow_module;
 mod pattern_equality;
 mod slice_equality;
+mod array_members_of_local_structures;
 mod compiled_string_queue_element_compare;
 mod package_refs_in_subroutines;
 mod nested_assoc_foreach;
@@ -127,6 +128,7 @@ mod foreach_subarray;
 mod assoc_coll_rows;
 mod local_array_write_bounds;
 mod dyn_rows_copy_595;
+mod dyn_rows_output_formal;
 mod dyn_row_print_order_597;
 
 mod row_of_2d_array_assign;
@@ -204,6 +206,7 @@ mod real_unpacked_concat_items;
 mod review_unpacked_concat_1322;
 mod unpacked_case_compare;
 mod unpacked_concat_fixed_row;
+mod unpacked_concat_typed_pattern_bounds;
 mod unpacked_row_pattern_store;
 mod unpacked_row_pattern_followups;
 mod unpacked_row_whole_array_store;
@@ -295,3 +298,10 @@ mod push_row_sources;
 mod queue_element_semantics;
 mod queue_of_queues_concat;
 mod three_level_member_patterns;
+mod queue_of_struct_arrays;
+mod dynamic_to_fixed_row;
+
+mod declaration_and_selects;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;

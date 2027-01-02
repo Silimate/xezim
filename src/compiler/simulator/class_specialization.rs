@@ -84,7 +84,7 @@ impl Simulator {
             .get_mut(cname)
             .map(std::sync::Arc::make_mut)
         {
-            for (a, t) in cd.extends_type_args.iter_mut().zip(texts) {
+            for (a, t) in std::sync::Arc::make_mut(&mut cd.extends_type_args).iter_mut().zip(texts) {
                 if let Some(t) = t {
                     *a = t;
                 }
@@ -272,7 +272,7 @@ impl Simulator {
             && let Some(cd) = self.module.classes.get_mut(cname).map(std::sync::Arc::make_mut)
         {
             for (i, new_text) in updates {
-                cd.extends_type_args[i] = new_text;
+                std::sync::Arc::make_mut(&mut cd.extends_type_args)[i] = new_text;
             }
         }
     }
@@ -318,7 +318,7 @@ impl Simulator {
             .get_mut(cname)
             .map(std::sync::Arc::make_mut)
         {
-            for (a, t) in cd.extends_type_args.iter_mut().zip(texts) {
+            for (a, t) in std::sync::Arc::make_mut(&mut cd.extends_type_args).iter_mut().zip(texts) {
                 if let Some(t) = t {
                     *a = t;
                 }
@@ -391,7 +391,7 @@ impl Simulator {
         }
         let order = &pcd.param_order;
         let mut texts: Vec<Option<String>> = vec![None; order.len()];
-        for a in &cd.extends_type_args {
+        for a in cd.extends_type_args.iter() {
             if let Some((n, v)) = Self::named_spec_arg(a) {
                 if let Some(i) = order.iter().position(|p| p == n) {
                     texts[i] = Some(v.to_string());
@@ -399,7 +399,7 @@ impl Simulator {
             }
         }
         let mut exprs: Vec<Option<Expression>> = vec![None; order.len()];
-        for e in &cd.extends_args {
+        for e in cd.extends_args.iter() {
             if let ExprKind::NamedArg(__z) = &e.kind
             {
                 if let Some(x) = __z.expr.as_ref() {
@@ -477,8 +477,8 @@ impl Simulator {
             .get_mut(cname)
             .map(std::sync::Arc::make_mut)
         {
-            cd.extends_type_args = new_texts;
-            cd.extends_args = new_exprs;
+            cd.extends_type_args = std::sync::Arc::new(new_texts);
+            cd.extends_args = std::sync::Arc::new(new_exprs);
         }
     }
 
@@ -861,7 +861,7 @@ impl Simulator {
             .map(|s| s.trim().to_string())
             .collect();
         let mut out = Vec::new();
-        for (prop, dt) in &cd.property_types {
+        for (prop, dt) in cd.property_types.iter() {
             if cd.virtual_iface_properties.contains_key(prop) {
                 continue;
             }
@@ -975,7 +975,7 @@ impl Simulator {
                 break;
             };
             let mut binds: HashMap<String, String> = HashMap::default();
-            for tp in &parent.type_param_names {
+            for tp in parent.type_param_names.iter() {
                 let frag = parent
                     .param_order
                     .iter()
@@ -997,7 +997,7 @@ impl Simulator {
                     binds.insert(tp.clone(), b);
                 }
             }
-            for (prop, dt) in &parent.property_types {
+            for (prop, dt) in parent.property_types.iter() {
                 if seen.contains(prop.as_str())
                     || parent.virtual_iface_properties.contains_key(prop)
                     || parent.static_properties.contains(prop)
@@ -1058,7 +1058,7 @@ impl Simulator {
         }
         let mut c = (*orig).clone();
         c.name = name.clone();
-        c.virtual_iface_properties.extend(adds);
+        std::sync::Arc::make_mut(&mut c.virtual_iface_properties).extend(adds);
         self.module
             .classes
             .insert(name.clone(), std::sync::Arc::new(c));
@@ -1172,7 +1172,7 @@ impl Simulator {
         if let Some(tp) = self.dep_type_param(cname) {
             // A type parameter takes no `#(...)`: any `extends BASE(args)`
             // arguments are the base constructor's (§8.7) and stay.
-            c.extends_type_args = self.base_projection_args(&tp, &b);
+            c.extends_type_args = std::sync::Arc::new(self.base_projection_args(&tp, &b));
         }
         self.module
             .classes
@@ -1235,7 +1235,7 @@ impl Simulator {
             }
             if let Some(cd) = self.module.classes.get_mut(c).map(std::sync::Arc::make_mut) {
                 for (i, full) in fixed {
-                    cd.type_param_defaults[i].1 = full;
+                    std::sync::Arc::make_mut(&mut cd.type_param_defaults)[i].1 = full;
                 }
             }
         }
@@ -1254,7 +1254,7 @@ impl Simulator {
             if let Some(e) = &cd.extends {
                 if cd.type_param_names.iter().any(|t| t == e) {
                     self.dep_base
-                        .insert(c.clone(), (e.clone(), cd.extends_type_args.clone()));
+                        .insert(c.clone(), (e.clone(), (*cd.extends_type_args).clone()));
                 }
             }
         }
@@ -1287,7 +1287,7 @@ impl Simulator {
                         .any(|p| Self::replace_ident_token(a, p, "\u{1}") != *a)
                 });
                 if names_param {
-                    let ea = cd.extends_type_args.clone();
+                    let ea = (*cd.extends_type_args).clone();
                     self.dep_base.insert(c.clone(), (e, ea));
                     added = true;
                 }
@@ -1322,7 +1322,7 @@ impl Simulator {
                 if let Some(cd) = self.module.classes.get_mut(c).map(std::sync::Arc::make_mut) {
                     cd.extends = Some(bkey.clone());
                     if let Some(proj) = proj {
-                        cd.extends_type_args = proj;
+                        cd.extends_type_args = std::sync::Arc::new(proj);
                     }
                 }
                 self.dep_default.insert(c.clone(), bkey);
@@ -1353,7 +1353,7 @@ impl Simulator {
                 continue;
             }
             let args: Vec<String> = if direct {
-                cd.extends_type_args.clone()
+                (*cd.extends_type_args).clone()
             } else {
                 targs
             };
@@ -1374,7 +1374,7 @@ impl Simulator {
             let key = self.ensure_spec_class(&b, &args);
             if let Some(cd) = self.module.classes.get_mut(c).map(std::sync::Arc::make_mut) {
                 if (!direct && cd.extends_type_args.is_empty()) || (direct && !args.is_empty()) {
-                    cd.extends_type_args = args;
+                    cd.extends_type_args = std::sync::Arc::new(args);
                 }
                 cd.extends = Some(key);
             }
@@ -1476,7 +1476,7 @@ impl Simulator {
                 {
                     cd.extends = Some(real);
                     if cd.extends_type_args.is_empty() && !resolved_args.is_empty() {
-                        cd.extends_type_args = resolved_args;
+                        cd.extends_type_args = std::sync::Arc::new(resolved_args);
                     }
                 }
             }
@@ -1534,7 +1534,7 @@ impl Simulator {
                 .get_mut(cname)
                 .map(std::sync::Arc::make_mut)
             {
-                cd.virtual_iface_properties.extend(adds);
+                std::sync::Arc::make_mut(&mut cd.virtual_iface_properties).extend(adds);
                 vif_added = true;
             }
         }
@@ -1574,6 +1574,7 @@ impl Simulator {
                 }
             }
         }
+        Self::alias_hidden_collections(&mut self.module);
     }
 
     /// Run side-effecting static initializers (those containing function
@@ -1701,7 +1702,7 @@ impl Simulator {
                 if let Some(cd) = self.get_class_def(&cname) {
                     let is_param = self.class_is_parameterized(&cd.name);
                     if is_param {
-                        for (prop, is_assoc, w) in &cd.static_collections {
+                        for (prop, is_assoc, w) in cd.static_collections.iter() {
                             static_colls.push((
                                 cd.name.clone(),
                                 prop.clone(),
@@ -1710,7 +1711,7 @@ impl Simulator {
                                 cd.property_inits.get(prop).cloned(),
                             ));
                         }
-                        for (prop, _, _, w) in &cd.static_fixed_arrays {
+                        for (prop, _, _, w) in cd.static_fixed_arrays.iter() {
                             static_fixed.push((
                                 cd.name.clone(),
                                 prop.clone(),
@@ -1719,7 +1720,7 @@ impl Simulator {
                             ));
                         }
                     }
-                    for (prop, expr) in &cd.property_inits {
+                    for (prop, expr) in cd.property_inits.iter() {
                         if is_param
                             && cd.static_properties.contains(prop)
                             && !cd.static_collections.iter().any(|(n, ..)| n == prop)
@@ -2143,6 +2144,150 @@ impl Simulator {
         ident(text)
     }
 
+    /// The integer value of an `extends` argument expression, given the
+    /// integer parameters of its class.
+    fn eval_extends_expr(
+        e: &Expression,
+        bindings: &std::collections::HashMap<String, String>,
+    ) -> Option<String> {
+        let mut ptab: HashMap<String, Value> = HashMap::default();
+        for (k, v) in bindings {
+            if let Ok(n) = v.parse::<i64>() {
+                ptab.insert(k.clone(), Self::signed_i64_value(n));
+            }
+        }
+        super::elaborate::const_eval_class_param_i64(e, Some(&ptab)).map(|n| n.to_string())
+    }
+
+    /// A parametric type or value fragment of `cd`'s `extends` clause, such as
+    /// `logic[(W-1):0]` or `(W*2)`. Substitute the bound parameters of `cd`,
+    /// then fold the result so an ancestor method's parameters resolve (e.g.
+    /// `N` = W*2, `$bits(T)` over `logic[W-1:0]`).
+    fn bind_extends_expr(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        arg: &str,
+        bindings: &std::collections::HashMap<String, String>,
+    ) -> String {
+        let mut sub = arg.to_string();
+        for (p, binding) in bindings.iter() {
+            if cd.param_order.iter().any(|x| x == p) {
+                sub = Self::replace_ident_token(&sub, p, binding);
+            }
+        }
+        self.fold_vector_frag_ranges(&sub)
+            .or_else(|| self.fold_const_spec_text(&sub))
+            .unwrap_or(sub)
+    }
+
+    /// `carry_spec_arg_names` for a specialization `head#(args)tail`, with
+    /// each argument that names a bound parameter folded to its value:
+    /// `H#(U + 1)` with `U` = 6 is `H#(7)` (§8.25), at any depth.
+    fn bind_nested_spec_args(
+        &self,
+        arg: &str,
+        carried: &std::collections::HashMap<String, String>,
+    ) -> String {
+        // The first `#(` outside a string, and its closing parenthesis.
+        let (mut open, mut close) = (None, None);
+        let (mut depth, mut in_string, mut prev) = (0usize, false, ' ');
+        for (i, c) in arg.char_indices() {
+            match c {
+                '"' if prev != '\\' => in_string = !in_string,
+                '(' if !in_string => {
+                    if open.is_none() && prev == '#' {
+                        open = Some(i + 1);
+                        depth = 0;
+                    }
+                    depth += 1;
+                }
+                ')' if !in_string => {
+                    depth = depth.saturating_sub(1);
+                    if open.is_some() && depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            prev = c;
+        }
+        let (Some(open), Some(close)) = (open, close) else {
+            return arg.to_string();
+        };
+        let (head, args) = (&arg[..open], &arg[open..close]);
+        // `C#(U)::D#(U)`: the rest may hold another list.
+        let tail = self.bind_nested_spec_args(&arg[close..], carried);
+        let bound: Vec<String> = Self::split_spec_args(args)
+            .iter()
+            .map(|a| {
+                let a = a.trim();
+                if let Some((name, value)) = Self::named_spec_arg(a) {
+                    let value = self.bind_nested_spec_arg(value, carried);
+                    return format!(".{name}({value})");
+                }
+                self.bind_nested_spec_arg(a, carried)
+            })
+            .collect();
+        format!("{head}{}{tail}", bound.join(","))
+    }
+
+    fn bind_nested_spec_arg(
+        &self,
+        arg: &str,
+        carried: &std::collections::HashMap<String, String>,
+    ) -> String {
+        if arg.contains("#(") {
+            return self.bind_nested_spec_args(arg, carried);
+        }
+        // The text of a string names no parameter.
+        if arg.contains('"') {
+            return arg.to_string();
+        }
+        // One pass over the names, as in a list of one argument.
+        let list = Self::carry_spec_arg_names(&format!("#({arg})"), carried);
+        let bound = &list[2..list.len() - 1];
+        if bound == arg {
+            return arg.to_string();
+        }
+        self.fold_vector_frag_ranges(bound)
+            .or_else(|| self.fold_const_spec_text(bound))
+            .unwrap_or_else(|| bound.to_string())
+    }
+
+    /// §8.25: the `i`th argument `arg` of `cd`'s `extends` clause, not a bare
+    /// parameter name, with the parameters of `cd` bound. `extends B #(U + 1)`
+    /// names the specialization by its value. A form without a text
+    /// (`$clog2(U)`) is evaluated as an expression.
+    fn carry_extends_text(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        i: usize,
+        arg: &str,
+        carried: &std::collections::HashMap<String, String>,
+    ) -> String {
+        if arg.contains("#(") {
+            return self.bind_nested_spec_args(arg, carried);
+        }
+        if arg == "<unknown>"
+            && cd.extends_args.len() == cd.extends_type_args.len()
+            && let Some(v) = Self::eval_extends_expr(&cd.extends_args[i], carried)
+        {
+            return v;
+        }
+        // Any other argument keeps its text: a literal's width is part of an
+        // untyped parameter's type (`-8'd5`), and a string names no parameter.
+        let names_param = !arg.contains('"')
+            && cd.param_order.iter().any(|p| {
+                carried.contains_key(p) && Self::replace_ident_token(arg, p, "") != arg
+            });
+        if names_param {
+            self.bind_extends_expr(cd, arg, carried)
+        } else {
+            arg.to_string()
+        }
+    }
+
     /// Compute the specialization signature for `ancestor_class` given a
     /// leaf class `leaf_class` with spec signature `leaf_sig`.
     ///
@@ -2244,7 +2389,15 @@ impl Simulator {
                 if !has_proj && cd.extends_args.len() == cd.extends_type_args.len() {
                     cd.extends_args
                         .iter()
-                        .map(|e| {
+                        .zip(cd.extends_type_args.iter())
+                        .map(|(e, text)| {
+                            // A parameter inside a nested `#(...)`.
+                            if text.contains("#(") && !text.contains("<unknown>") {
+                                let bound = self.bind_nested_spec_args(text, &bindings);
+                                if bound != *text {
+                                    return bound;
+                                }
+                            }
                             if let crate::ast::expr::ExprKind::Ident(h) = &e.kind {
                                 if h.path.len() == 1 && h.path[0].selects.is_empty() {
                                     return name_arg(&h.path[0].name.name);
@@ -2254,18 +2407,9 @@ impl Simulator {
                             // must be evaluated with this class's bindings — the
                             // raw fragment "N*3" matches no registered spec and
                             // the ancestor silently fell back to its defaults.
-                            let mut ptab: HashMap<String, Value> = HashMap::default();
-                            for (k, v) in &bindings {
-                                if let Ok(n) = v.parse::<i64>() {
-                                    ptab.insert(k.clone(), Self::signed_i64_value(n));
-                                }
-                            }
-                            if let Some(n) =
-                                super::elaborate::const_eval_class_param_i64(e, Some(&ptab))
-                            {
-                                return n.to_string();
-                            }
-                            self.expr_to_spec_fragment(e).unwrap_or_default()
+                            Self::eval_extends_expr(e, &bindings)
+                                .or_else(|| self.expr_to_spec_fragment(e))
+                                .unwrap_or_default()
                         })
                         .collect()
                 } else {
@@ -2274,7 +2418,7 @@ impl Simulator {
                     // argument would shift one slot left; the textual list keeps
                     // every position.
                     let mut v: Vec<String> = Vec::with_capacity(cd.extends_type_args.len());
-                    for t in &cd.extends_type_args {
+                    for t in cd.extends_type_args.iter() {
                         let t = t.trim();
                         if Self::spec_projection(t).is_some() {
                             // `BASE#[i]`: an argument of this class's binding of
@@ -2293,25 +2437,10 @@ impl Simulator {
                             && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                         v.push(if is_name {
                             name_arg(t)
+                        } else if t.contains("#(") {
+                            self.bind_nested_spec_args(t, &bindings)
                         } else {
-                            // A parametric type or value fragment: `logic[(W-1):0]`
-                            // or `(W*2)` in an `extends` clause. Substitute this
-                            // class's bound parameters, then fold the result so an
-                            // ancestor method's parameters resolve (e.g. `N` = W*2,
-                            // `$bits(T)` over `logic[W-1:0]`).
-                            let mut sub = t.to_string();
-                            for (p, binding) in bindings.iter() {
-                                if cd.param_order.iter().any(|x| x == p) {
-                                    sub = Self::replace_ident_token(&sub, p, binding);
-                                }
-                            }
-                            if let Some(folded) = self.fold_vector_frag_ranges(&sub) {
-                                folded
-                            } else if let Some(folded) = self.fold_const_spec_text(&sub) {
-                                folded
-                            } else {
-                                sub
-                            }
+                            self.bind_extends_expr(cd, t, &bindings)
                         });
                     }
                     v
@@ -2732,10 +2861,10 @@ impl Simulator {
         for class in scopes {
             let definition = self.module.classes.get(class)?;
             let arguments = Self::split_spec_args(&signature(class));
-            for parameter in &definition.type_param_names {
+            for parameter in definition.type_param_names.iter() {
                 parameters.remove(parameter);
             }
-            for (parameter, _) in &definition.param_defaults {
+            for (parameter, _) in definition.param_defaults.iter() {
                 parameters.remove(parameter);
             }
             let mut supplied = Vec::new();
@@ -2749,7 +2878,7 @@ impl Simulator {
             }
             for _ in 0..definition.param_defaults.len() {
                 let mut changed = false;
-                for (parameter, initializer) in &definition.param_defaults {
+                for (parameter, initializer) in definition.param_defaults.iter() {
                     if supplied.contains(&parameter.as_str()) || parameters.contains_key(parameter)
                     {
                         continue;
@@ -2769,10 +2898,10 @@ impl Simulator {
                         parameters = self.copy_param_table();
                         for scope in self.class_parameter_scopes(class) {
                             let definition = self.module.classes.get(scope)?;
-                            for parameter in &definition.type_param_names {
+                            for parameter in definition.type_param_names.iter() {
                                 parameters.remove(parameter);
                             }
-                            for (parameter, _) in &definition.param_defaults {
+                            for (parameter, _) in definition.param_defaults.iter() {
                                 parameters.remove(parameter);
                             }
                         }
@@ -2912,6 +3041,7 @@ impl Simulator {
         let has_dollar = b.contains(&b'$');
         let allowed_sys = typed
             && (frag.contains("$clog2(")
+                || frag.contains("$bits(")
                 || frag.contains("$signed(")
                 || frag.contains("$unsigned("));
         if (has_dollar && !allowed_sys)
@@ -2952,7 +3082,7 @@ impl Simulator {
     /// A `bit`/`logic`/`reg` vector fragment whose packed range bounds are
     /// constant expressions, with each bound folded to a decimal; None when
     /// every bound is already a number or one does not fold.
-    fn fold_vector_frag_ranges(&self, frag: &str) -> Option<String> {
+    pub(super) fn fold_vector_frag_ranges(&self, frag: &str) -> Option<String> {
         let kw = ["bit", "logic", "reg"]
             .into_iter()
             .find(|k| frag.starts_with(k))?;
@@ -3086,6 +3216,7 @@ impl Simulator {
                         if matches!(
                             bx_system_call2.name.as_str(),
                             "$clog2"
+                                | "$bits"
                                 | "$signed"
                                 | "$unsigned"
                                 | "$__xz_type_cast"
@@ -3191,6 +3322,14 @@ impl Simulator {
                 }
                 _ => {}
             }
+        }
+        if let ExprKind::SystemCall(sc) = &init.kind
+            && sc.name == "$bits"
+            && sc.args.len() == 1
+            && let Some(n) = spec_operand_name(&sc.args[0])
+            && let Some(&w) = self.module.typedefs.get(&n)
+        {
+            return Some(w.to_string());
         }
         let mut ids = Vec::new();
         names_in(&init, &mut ids);
@@ -3592,6 +3731,17 @@ impl Simulator {
         let order = &cd.param_order;
         let pname = order.get(i)?;
         let earlier = &order[..i.min(bound.len())];
+        // The default sees the converted value of an earlier parameter.
+        let mut cut: Vec<String> = Vec::new();
+        for (j, b) in bound.iter().enumerate() {
+            if let Some(v) = self.cut_value_param_frag(&cd.name, cd, j, &bound[..j], b) {
+                if cut.is_empty() {
+                    cut = bound.to_vec();
+                }
+                cut[j] = v;
+            }
+        }
+        let bound = if cut.is_empty() { bound } else { &cut };
         let bound_of = |nm: &str| {
             earlier
                 .iter()
@@ -3997,14 +4147,19 @@ impl Simulator {
         }
         // Fold/canonicalize a slot fragment so dependent defaults in later
         // slots see the folded integer value (`cdep#($clog2(8))` -> `"3,6"`).
-        let fold_slot = |i: usize, f: &str| -> String {
+        let fold_slot = |i: usize, f: &str, bound: &[String]| -> String {
             let typed = order.get(i).is_some_and(|p| {
                 self.value_param_integral_context(class_name, p).is_some()
             });
-            typed
+            let folded = typed
                 .then(|| self.fold_const_spec_frag(f.trim(), true))
                 .flatten()
-                .unwrap_or_else(|| self.canonicalize_spec_frag(f))
+                .unwrap_or_else(|| self.canonicalize_spec_frag(f));
+            if typed {
+                self.cut_value_param_frag(class_name, cd, i, bound, &folded).unwrap_or(folded)
+            } else {
+                folded
+            }
         };
         // Resolve each provided fragment: if it is the bare name of the
         // parameter at its own position and that param has a default,
@@ -4029,7 +4184,7 @@ impl Simulator {
                     frags[i] = d;
                 }
             }
-            frags[i] = fold_slot(i, &frags[i]);
+            frags[i] = fold_slot(i, &frags[i], &frags[..i]);
         }
         // Pad missing trailing positions with their defaults, each evaluated
         // in the scope of the parameters before it (§6.20.2). A default that
@@ -4047,13 +4202,100 @@ impl Simulator {
             match self.param_default_fragment(cd, frags.len(), &frags) {
                 Some(d) => {
                     let idx = frags.len();
-                    let folded = fold_slot(idx, &d);
+                    let folded = fold_slot(idx, &d, &frags);
                     frags.push(folded);
                 }
                 None => break, // no reducible default here — leave partial
             }
         }
         frags.join(",")
+    }
+
+    /// §6.20.2, §8.25: the decimal argument `frag` of the integral parameter
+    /// `param_order[i]` converted to the parameter's declared type: 20 for a
+    /// `bit [3:0]` parameter is 4, 200 for a `byte` is -56. `bound` holds the
+    /// arguments before it, which the declared range may name. None when the
+    /// value already fits or the width is not a constant here.
+    fn cut_value_param_frag(
+        &self,
+        class_name: &str,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        i: usize,
+        bound: &[String],
+        frag: &str,
+    ) -> Option<String> {
+        use crate::ast::types::{DataType, PackedDimension};
+        // A literal above the range of `i64` is not folded to a decimal.
+        let decimal = frag.trim().parse::<i128>().ok();
+        let value = match decimal {
+            Some(v) => v,
+            None => {
+                let NumberLiteral::Integer { size, signed, base, value, .. } =
+                    Self::parse_spec_number(frag)?
+                else {
+                    return None;
+                };
+                let radix = match base {
+                    NumberBase::Binary => 2,
+                    NumberBase::Octal => 8,
+                    NumberBase::Decimal => 10,
+                    NumberBase::Hex => 16,
+                };
+                let v = i128::from(u64::from_str_radix(&value.replace('_', ""), radix).ok()?);
+                match size {
+                    Some(n @ 1..=64) => {
+                        let modulus = 1i128 << n;
+                        let v = v % modulus;
+                        if signed && v >= modulus / 2 { v - modulus } else { v }
+                    }
+                    _ if signed => return None,
+                    _ => v,
+                }
+            }
+        };
+        let pname = cd.param_order.get(i)?;
+        let dt = self.class_param_decl_type(class_name, pname)?;
+        if let DataType::TypeReference { name, .. } = &dt
+            && cd.type_param_names.contains(&name.name.name)
+        {
+            return None;
+        }
+        let resolved = self.resolve_dt(&dt);
+        let (mut width, signed) = self.value_param_integral_context(class_name, pname)?;
+        if let DataType::IntegerVector { dimensions, .. } | DataType::Implicit { dimensions, .. } =
+            &resolved
+            && !dimensions.is_empty()
+        {
+            let mut top: HashMap<String, Value> = HashMap::default();
+            for (p, b) in cd.param_order.iter().zip(bound) {
+                // A parameter without a known value hides a design one.
+                let v = b.trim().parse::<i64>().map_or_else(|_| Value::new(32), Self::signed_i64_value);
+                top.insert(p.clone(), v);
+            }
+            let env = super::elaborate::ParamEnv::Overlay {
+                base: &self.module.parameters,
+                top: &top,
+            };
+            let mut w: u64 = 1;
+            for d in dimensions {
+                let PackedDimension::Range { left, right, .. } = d else {
+                    return None;
+                };
+                let l = super::elaborate::const_eval_i64_with_params_env(left, Some(&env))?;
+                let r = super::elaborate::const_eval_i64_with_params_env(right, Some(&env))?;
+                w = w.checked_mul(l.abs_diff(r).checked_add(1)?)?;
+            }
+            width = u32::try_from(w).ok()?;
+        }
+        if width == 0 || width > 64 {
+            return None;
+        }
+        let modulus = 1i128 << width;
+        let mut cut = value.rem_euclid(modulus);
+        if signed && cut >= modulus / 2 {
+            cut -= modulus;
+        }
+        (decimal != Some(cut)).then(|| cut.to_string())
     }
 
     /// The active method's lexical specialization, including an inherited
@@ -4118,6 +4360,18 @@ impl Simulator {
             return std::borrow::Cow::Borrowed(name);
         };
         std::borrow::Cow::Owned(self.spec_static_coll_key_in_class(name, &ctx))
+    }
+
+    /// §8.9: the store of the static collection `name` of the running method's
+    /// class, for compiled code. A method of an object finds it through the
+    /// object, as the interpreter does.
+    pub(super) fn own_static_coll_store(&self, name: &str) -> String {
+        if self.this_stack.last().copied().flatten().is_some_and(|h| h != 0)
+            && let Some(store) = self.instance_assoc_member(name)
+        {
+            return store;
+        }
+        self.spec_static_coll_key(name).into_owned()
     }
 
     /// The per-specialization store of the static collection `name` when
@@ -4435,6 +4689,13 @@ impl Simulator {
                 // §8.23: a NESTED class sees its lexically enclosing class's
                 // statics — hop to the enclosing class when the extends
                 // chain is exhausted.
+                if cd.is_interface && !cd.implements.is_empty() {
+                    for imp in cd.implements.iter() {
+                        if let Some(k) = self.static_prop_key_inner(imp, prop, spec_override) {
+                            return Some(k);
+                        }
+                    }
+                }
                 cur = cd.extends.clone().or_else(|| cd.enclosing.clone());
             } else {
                 break;
@@ -4448,24 +4709,91 @@ impl Simulator {
     /// plan / skip / fast-call lookup so a parameterized class's caches are keyed
     /// per specialization — two specializations of the same method never share a
     /// compiled plan. The common (non-parameterized) path always returns 0 and is
+    /// Declaring module instance path for a module-scoped class instance
+    /// (§23.8). Returns `None` when `cname` is not a non-top module-scoped
+    /// class, or when multiple instances of `declaring_module` exist and the
+    /// instance's creation/activation scope cannot disambiguate them.
+    pub(super) fn module_class_instance_scope(&self, cname: &str, handle: usize) -> Option<String> {
+        if !self.any_modclass() {
+            return None;
+        }
+        let decl_module = self
+            .module
+            .classes
+            .get(cname)
+            .and_then(|cd| cd.declaring_module.as_deref())
+            .filter(|m| *m != self.module.name)?;
+        let creation = (handle != 0)
+            .then(|| self.heap.get(handle).and_then(|o| o.as_ref()))
+            .flatten()
+            .map(|i| self.instance_relative_scope(i.creation_scope()))
+            .unwrap_or_default();
+        let mut only: Option<&str> = None;
+        let mut count = 0usize;
+        for inst in &self.module.instances {
+            if inst.def_name != decl_module {
+                continue;
+            }
+            let p = inst.path.as_str();
+            if !creation.is_empty()
+                && (creation == p
+                    || creation
+                        .strip_prefix(p)
+                        .is_some_and(|r| r.starts_with('.')))
+            {
+                return Some(p.to_string());
+            }
+            only = Some(p);
+            count += 1;
+        }
+        if count == 1 {
+            return only.map(str::to_string);
+        }
+        if handle == 0 {
+            return None;
+        }
+        let act = self.activation_scope.borrow().clone().unwrap_or_default();
+        if !act.is_empty() {
+            for inst in &self.module.instances {
+                if inst.def_name == decl_module {
+                    let p = inst.path.as_str();
+                    if act == p
+                        || act.strip_prefix(p).is_some_and(|r| r.starts_with('.'))
+                    {
+                        return Some(p.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// untouched.
     pub(super) fn instance_spec_id(&mut self, handle: usize) -> u32 {
-        let spec = if handle != 0 {
+        let (spec, inst_class) = if handle != 0 {
             self.heap
                 .get(handle)
                 .and_then(|o| o.as_ref())
-                .and_then(|inst| inst.spec().cloned())
+                .map(|inst| (inst.spec().cloned(), Some(inst.class_name.clone())))
+                .unwrap_or((None, None))
         } else {
-            self.current_spec.clone()
+            (self.current_spec.clone(), None)
         };
-        let Some(spec) = spec else {
-            return 0;
+        let spec = spec.or_else(|| self.event_binding_spec(handle));
+        let mod_scope = inst_class
+            .as_deref()
+            .and_then(|cn| self.module_class_instance_scope(cn, handle));
+        let key = match (spec, mod_scope) {
+            (None, None) => return 0,
+            (Some(s), None) => s,
+            (Some((base, sig)), Some(sc)) => (base, format!("{sig}@mod:{sc}")),
+            (None, Some(sc)) => (String::new(), format!("@mod:{sc}")),
         };
-        if let Some(&id) = self.compiled_spec_intern.get(&spec) {
+        if let Some(&id) = self.compiled_spec_intern.get(&key) {
             return id;
         }
         let next = self.compiled_spec_intern.len() as u32 + 1; // 0 reserved
-        self.compiled_spec_intern.insert(spec, next);
+        self.compiled_spec_intern.insert(key, next);
         next
     }
 
@@ -4542,9 +4870,9 @@ impl Simulator {
             let parent: &str = cd.extends.as_deref()?;
             if let Some(pcd) = self.module.classes.get(parent) {
                 let order: Vec<String> = if pcd.param_order.is_empty() {
-                    pcd.type_param_names.clone()
+                    (*pcd.type_param_names).clone()
                 } else {
-                    pcd.param_order.clone()
+                    (*pcd.param_order).clone()
                 };
                 let mut next: std::collections::HashMap<String, String> =
                     std::collections::HashMap::new();
@@ -4562,7 +4890,7 @@ impl Simulator {
                             carried
                                 .get(a)
                                 .cloned()
-                                .unwrap_or_else(|| Self::carry_spec_arg_names(a, &carried)),
+                                .unwrap_or_else(|| self.carry_extends_text(cd, i, a, &carried)),
                         )
                     } else if let Some(arg) = cd.extends_type_args.get(i) {
                         // `BASE#[i]`: the argument of this class's binding of
@@ -4610,9 +4938,9 @@ impl Simulator {
         carried: &std::collections::HashMap<String, String>,
     ) -> String {
         let order: Vec<String> = if cd.param_order.is_empty() {
-            cd.type_param_names.clone()
+            (*cd.type_param_names).clone()
         } else {
-            cd.param_order.clone()
+            (*cd.param_order).clone()
         };
         let mut out: Vec<String> = Vec::with_capacity(order.len());
         for (i, p) in order.iter().enumerate() {
@@ -4975,7 +5303,7 @@ impl Simulator {
         }
         let mut scope = module.parameters.clone();
         for c in chain.iter().rev() {
-            for (name, init) in &c.param_defaults {
+            for (name, init) in c.param_defaults.iter() {
                 if let Some(init) = init {
                     let v = super::elaborate::eval_const_expr_val_env(init, &scope);
                     // A default that cannot fold here (a type-parameter
@@ -5110,7 +5438,7 @@ impl Simulator {
             {
                 return None;
             }
-            for (td_name, dt) in &cd.typedef_targets {
+            for (td_name, dt) in cd.typedef_targets.iter() {
                 if !matches!(dt, DataType::Enum(_)) {
                     continue;
                 }
@@ -5213,7 +5541,7 @@ impl Simulator {
             if let Some(cd) = cd
                 && cd.is_interface
             {
-                for imp in &cd.implements {
+                for imp in cd.implements.iter() {
                     if !seen.contains(imp) {
                         chain_classes.push(imp.clone());
                         seen.push(imp.clone());
@@ -5256,7 +5584,7 @@ impl Simulator {
             let Some(cd) = self.module.classes.get(cn).filter(|_| guard < 64) else {
                 break;
             };
-            for (td_name, dt) in &cd.typedef_targets {
+            for (td_name, dt) in cd.typedef_targets.iter() {
                 let DataType::Enum(et) = dt else {
                     continue;
                 };
@@ -5567,6 +5895,37 @@ impl Simulator {
         None
     }
 
+    fn iface_or_base_spec_for(&self, start_class: &str, target: &str) -> Option<String> {
+        let mut cur = start_class.to_string();
+        for _ in 0..32 {
+            let cd = self.module.classes.get(&cur)?;
+            if let Some(ext) = &cd.extends {
+                if ext == target && !cd.extends_type_args.is_empty() {
+                    return Some(cd.extends_type_args.join(","));
+                }
+            }
+            if cd.is_interface
+                && let Some((_, pvs)) = cd.implements_param_values.iter().find(|(n, _)| n == target)
+                && !pvs.is_empty()
+            {
+                let frags: Vec<String> = pvs
+                    .iter()
+                    .filter_map(|pv| match pv {
+                        crate::ast::decl::ParamValue::Expr(e) => self.expr_to_spec_fragment(e),
+                        crate::ast::decl::ParamValue::Type(dt) => {
+                            super::elaborate::data_type_to_spec_fragment(dt)
+                        }
+                    })
+                    .collect();
+                if !frags.is_empty() {
+                    return Some(frags.join(","));
+                }
+            }
+            cur = cd.extends.clone()?;
+        }
+        None
+    }
+
     pub(super) fn class_static_get(&mut self, start_class: &str, prop: &str) -> Option<Value> {
         // A bare-scope read (`db::cnt`) binds the default specialization
         // (see `bind_bare_scope_spec`): same cell as `db#()::cnt`, with
@@ -5650,6 +6009,23 @@ impl Simulator {
                     let saved = std::mem::replace(
                         &mut self.current_spec,
                         Some((decl_class.to_string(), asig)),
+                    );
+                    self.class_context_stack.push(Some(decl_class.to_string()));
+                    self.this_stack.push(None);
+                    let v = self.resolve_value_param_in_current(prop);
+                    self.this_stack.pop();
+                    self.class_context_stack.pop();
+                    self.current_spec = saved;
+                    v
+                } else if pd_expr.is_some()
+                    && start_class != decl_class
+                    && self.current_spec.is_none()
+                    && let Some(asig) = self.iface_or_base_spec_for(start_class, decl_class)
+                {
+                    let csig = self.canonicalize_spec_sig(decl_class, &asig);
+                    let saved = std::mem::replace(
+                        &mut self.current_spec,
+                        Some((decl_class.to_string(), csig)),
                     );
                     self.class_context_stack.push(Some(decl_class.to_string()));
                     self.this_stack.push(None);

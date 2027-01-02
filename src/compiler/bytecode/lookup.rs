@@ -44,9 +44,18 @@ impl<'a> BytecodeCompiler<'a> {
         }
         let key = format!("{}::{}", hier.path[0].name.name, hier.path[1].name.name);
         self.pkg_enum_consts
-            .get(&key)
+            .and_then(|m| m.get(&key))
             .or_else(|| self.pkg_enum_consts_ref.and_then(|m| m.get(&key)))
             .cloned()
+    }
+
+    /// The scope that a name of this body is looked up in before the flat
+    /// tables. §23.3.3: a rooted name (`mark_actual_rooted` in core) is a port
+    /// actual of the parent, so a declaration of the child must not catch it.
+    pub(super) fn scope_of(&self, hier: &HierarchicalIdentifier) -> Option<&String> {
+        self.scope_hint
+            .as_ref()
+            .filter(|_| hier.root != Some(crate::ast::expr::HierRoot::Root))
     }
 
     pub(super) fn lookup_signal_id(&self, hier: &HierarchicalIdentifier) -> Option<usize> {

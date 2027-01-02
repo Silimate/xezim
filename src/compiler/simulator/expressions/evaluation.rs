@@ -327,12 +327,118 @@ impl Simulator {
         v
     }
 
+    fn select_package_value(&mut self, key: &str, value: &Value, expr: &Expression) -> Value {
+        // §11.5.1: derive the result directly from the selected
+        // dimension. Asking infer_width about this same expression
+        // re-enters evaluation when a bound is outside the range.
+        let (dl, dr) = self
+            .module
+            .packed_full_dims
+            .get(key)
+            .and_then(|d| d.first().copied())
+            .or_else(|| {
+                self.module
+                    .param_decl_types
+                    .get(key)
+                    .and_then(|dt| self.packed_select_dims(dt, value.width))
+                    .and_then(|d| d.first().copied())
+            })
+            .filter(|(l, r)| {
+                l != r
+                    || value.width == 1
+                    || self.module.packed_signal_elem_widths.contains_key(key)
+            })
+            .unwrap_or((i64::from(value.width) - 1, 0));
+        let count = dl.abs_diff(dr).saturating_add(1);
+        let stride = (u64::from(value.width) / count).max(1) as i64;
+        let label = |v: Value| (!v.has_xz()).then(|| v.to_i64()).flatten();
+        let (start, end, n) = match &expr.kind {
+            ExprKind::Index { index, .. } => {
+                let i = label(self.eval_expr(index));
+                (i, i, 1)
+            }
+            ExprKind::RangeSelect(r) => {
+                let l = label(self.eval_expr(&r.left));
+                let rgt = label(self.eval_expr(&r.right));
+                match r.kind {
+                    RangeKind::Constant => {
+                        let n = l
+                            .zip(rgt)
+                            .map_or(1, |(a, b)| a.abs_diff(b).saturating_add(1));
+                        (l, rgt, n)
+                    }
+                    kind => {
+                        let n = rgt.unwrap_or(1).max(1);
+                        let end = l.and_then(|i| {
+                            if matches!(kind, RangeKind::IndexedUp) {
+                                i.checked_add(n - 1)
+                            } else {
+                                i.checked_sub(n - 1)
+                            }
+                        });
+                        (l, end, n as u64)
+                    }
+                }
+            }
+            _ => unreachable!(),
+        };
+        let width = u32::try_from(n.saturating_mul(stride as u64)).unwrap_or(value.width);
+        let Some((a, b)) = start.zip(end) else {
+            return Value::new(width);
+        };
+        let offset = if dl >= dr {
+            a.min(b).checked_sub(dr)
+        } else {
+            dr.checked_sub(a.max(b))
+        };
+        let Some(lo) = offset.and_then(|i| i.checked_mul(stride)) else {
+            return Value::new(width);
+        };
+        let Some(hi) = lo.checked_add(i64::from(width) - 1) else {
+            return Value::new(width);
+        };
+        value.range_select_signed(hi, lo)
+    }
+
     pub(in crate::compiler::simulator) fn eval_expr_ctx_inner(
         &mut self,
         expr: &Expression,
         ctx_width: u32,
         unsigned_context: bool,
     ) -> Value {
+        // §26.3: preserve the owner and packed shape before the
+        // package-variable rewrite strips a scope from a select.
+        if !self.module.packages.is_empty() {
+            let base = match &expr.kind {
+                ExprKind::Index { expr, .. } => Some(expr.as_ref()),
+                ExprKind::RangeSelect(range) => Some(range.expr.as_ref()),
+                _ => None,
+            };
+            if let Some(base) = base {
+                let key = match &base.kind {
+                    ExprKind::MemberAccess(m) if m.scoped => Self::expr_scoped_chain_key(base),
+                    ExprKind::Ident(h) if h.path.len() == 2 && h.path[1].scoped =>
+                        Some(format!("{}::{}", h.path[0].name.name, h.path[1].name.name)),
+                    _ => None,
+                };
+                if let Some(key) = key
+                    && let Some((pkg, leaf)) = key.split_once("::")
+                    && self.module.packages.contains(pkg)
+                    && let Some(value) = self.module.parameters.get(&key).cloned()
+                    && !self.has_array_entry(&key)
+                    && !self.has_array_2d_or_nd(&key)
+                    && !self.has_dynamic_array(&key)
+                    && !self.has_assoc_entry(&key)
+                    // §6.20.2: an untyped parameter can have an empty
+                    // dimension entry. Its initializer supplies the width.
+                    && (self.pkg_qual_collection_key(pkg, leaf).is_none()
+                        || matches!(self.module.param_decl_types.get(&key),
+                            None | Some(DataType::Implicit { .. })))
+                {
+                    return self.select_package_value(&key, &value, expr);
+                }
+            }
+        }
         // §14.3: an element of an unpacked-array clockvar (`cb.sig[i]`), or a
         // member of one, reads the element's sample (`tick_clocking_blocks`).
         if !self.clocking_array_leaves.is_empty() {
@@ -961,6 +1067,9 @@ impl Simulator {
                 ExprKind::MemberAccess(_) | ExprKind::Index { .. }
             ) && Self::chain_has_call_base(expr)
             {
+                if let Some(held) = self.held_call_select(expr) {
+                    return self.eval_expr_ctx(&held, ctx_width);
+                }
                 if let Some(v) = self.eval_unpacked_call_member(expr) {
                     return v;
                 }
@@ -1061,6 +1170,13 @@ impl Simulator {
                 Value::from_sv_string_literal(s)
             }
             ExprKind::Ident(hier) => {
+                if hier.root == Some(crate::ast::expr::HierRoot::Root)
+                    && hier.path.len() > 1
+                    && !self.packed_struct_layouts.is_empty()
+                    && let Some(v) = self.parent_packed_member(hier)
+                {
+                    return v;
+                }
                 // §14.3: the flat spelling of `cb.sig[i]` (the select on the
                 // last segment) on an unpacked-array clockvar.
                 if !self.clocking_array_leaves.is_empty()
@@ -1740,7 +1856,9 @@ impl Simulator {
                     };
                     if !is_static_prop {
                         if let Some(Some(handle)) = self.this_stack.last().copied() {
-                            if self.null_this_property_fault(handle, name) {
+                            if handle == 0 && self.dyn_name_lookup_innermost(name).is_none()
+                                && self.null_this_property_fault(handle, name)
+                            {
                                 return Value::new(32);
                             }
                             // §8.10: a shadowed property resolves to the copy
@@ -2623,7 +2741,10 @@ impl Simulator {
                     && let Some(rhs) = self.type_operator_operand(right)
                 {
                     let negated = matches!(op, BinaryOp::Neq | BinaryOp::CaseNeq);
-                    return Value::from_u64((self.pattern_type_matches(&lhs, &rhs) ^ negated) as u64, 1);
+                    let matched = crate::compiler::packed_assignment_pattern_plan::types_match_with_unpacked(
+                        &lhs.0, &lhs.1, &rhs.0, &rhs.1, self,
+                    );
+                    return Value::from_u64((matched ^ negated) as u64, 1);
                 }
                 if matches!(op, BinaryOp::Add | BinaryOp::Sub)
                     && let Some(value) =
@@ -3138,7 +3259,8 @@ impl Simulator {
                 {
                     let want_ones = matches!(op, BinaryOp::BitOr);
                     let r0 = self.eval_expr_ctx(right, self_det_w);
-                    if Self::absorbs_operand(&r0, want_ones) {
+                    if (!want_ones || r0.width >= self_det_w)
+                        && Self::absorbs_operand(&r0, want_ones) {
                         let w = self_det_w.max(1);
                         return if want_ones {
                             Value::ones(w)
@@ -3178,11 +3300,11 @@ impl Simulator {
                         | BinaryOp::WildcardNeq
                 );
                 let left_unsigned =
-                    joint_unsigned && !(literal_comparison && Self::expr_is_signed_literal(left));
+                    joint_unsigned && !(literal_comparison && Self::expr_is_negative_literal(left));
                 // §11.6.1: an exponent is self-determined and keeps its type.
                 let right_unsigned = joint_unsigned
                     && !matches!(op, BinaryOp::Power)
-                    && !(literal_comparison && Self::expr_is_signed_literal(right));
+                    && !(literal_comparison && Self::expr_is_negative_literal(right));
                 let mut l = match pre_l.take() {
                     Some(mut v) => {
                         if left_unsigned && !v.is_real {
@@ -3213,7 +3335,8 @@ impl Simulator {
                 // Restricted to <=64 bits, where `raw_bits` sees every bit.
                 if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr) && pre_r.is_none() {
                     let want_ones = matches!(op, BinaryOp::BitOr);
-                    if Self::absorbs_operand(&l, want_ones) && self.pure_call_name(right).is_some()
+                    if (!want_ones || l.width >= self_det_w)
+                        && Self::absorbs_operand(&l, want_ones) && self.pure_call_name(right).is_some()
                     {
                         let w = self_det_w.max(1);
                         return if want_ones {
@@ -3345,27 +3468,35 @@ impl Simulator {
                     };
                     return Value::from_u64(t as u64, 1);
                 }
-                // ===/!==/==?/!=? widening of a signed INTEGER LITERAL: the
-                // commercial consensus sign-extends `-16` against a wider
-                // unsigned operand (`u64 !== -16` is false for 64'hFF..F0)
-                // while a signed VARIABLE in the same position zero-extends
-                // per the propagated unsigned type. The distinction lives in
-                // the EXPRESSION (literal vs variable), so it is applied here
-                // rather than in Value::case_eq.
-                if matches!(
-                    op,
-                    BinaryOp::CaseEq
-                        | BinaryOp::CaseNeq
-                        | BinaryOp::WildcardEq
-                        | BinaryOp::WildcardNeq
-                ) {
-                    let (mut a, mut b) = (wl, wr);
-                    if a.is_signed && a.width < b.width && Self::expr_is_signed_literal(left) {
-                        a = a.resize(b.width);
-                    }
-                    if b.is_signed && b.width < a.width && Self::expr_is_signed_literal(right) {
-                        b = b.resize(a.width);
-                    }
+                    // §11.4.5/§11.4.6 widening of a signed NEGATIVE literal: the
+                    // commercial consensus sign-extends `-16` against a wider
+                    // unsigned operand (`u64 !== -16` is false for 64'hFF..F0)
+                    // while a signed VARIABLE — or a bare signed sized literal
+                    // (`4'sb1101`) — in the same position follows §11.8 and
+                    // zero-extends when the expression is unsigned. The
+                    // distinction lives in the EXPRESSION (unary-minus vs
+                    // sized literal/variable), so it is applied here rather
+                    // than in Value::case_eq.
+                    if matches!(
+                        op,
+                        BinaryOp::CaseEq
+                            | BinaryOp::CaseNeq
+                            | BinaryOp::WildcardEq
+                            | BinaryOp::WildcardNeq
+                    ) {
+                        let (mut a, mut b) = (wl, wr);
+                        if a.is_signed
+                            && a.width < b.width
+                            && Self::expr_is_negative_literal(left)
+                        {
+                            a = a.resize(b.width);
+                        }
+                        if b.is_signed
+                            && b.width < a.width
+                            && Self::expr_is_negative_literal(right)
+                        {
+                            b = b.resize(a.width);
+                        }
                     return match op {
                         BinaryOp::CaseEq => a.case_eq(&b),
                         BinaryOp::CaseNeq => a.case_eq(&b).logic_not(),
@@ -3773,6 +3904,28 @@ impl Simulator {
                 inner.replicate(n as usize)
             }
             ExprKind::Index { expr, index } => {
+                // §7.4.1: packed record parameters have one entry for
+                // each declared element of an array member.
+                let param_member = match &expr.kind {
+                    ExprKind::Ident(h) if h.path.len() == 2 && h.path[0].selects.is_empty()
+                        && h.path[1].selects.is_empty() && !h.path[1].scoped =>
+                        Some((&h.path[0].name.name, &h.path[1].name.name)),
+                    ExprKind::MemberAccess(m) if !m.scoped => match &m.expr.kind {
+                        ExprKind::Ident(h) if h.path.len() == 1 && h.path[0].selects.is_empty() =>
+                            Some((&h.path[0].name.name, &m.member.name)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((name, field)) = param_member
+                    && self.module.parameters.contains_key(name)
+                    && self.frame_get(name).is_none()
+                    && !self.enclosing_class_property_shadows(name)
+                    && let Some(i) = self.eval_scalar_self(index)
+                    && let Some(v) = self.module.parameters.get(&format!("{name}.{field}[{i}]"))
+                {
+                    return v.clone();
+                }
                 // §7.8.1, §11.4.2: probing whether an associative row is
                 // a queue must not consume the first key's side effects.
                 if self.has_any_assoc_arrays()
@@ -3921,7 +4074,9 @@ impl Simulator {
                             }
                         }
                         // §7.4.6: out of range or x/z reads the element default.
-                        return Value::new(32);
+                        return self
+                            .coll_missing_elem_value(&src)
+                            .unwrap_or_else(|| Value::new(32));
                     }
                 }
                 // §8.25: class constant arrays precede packed-property probes.
@@ -4873,8 +5028,11 @@ impl Simulator {
                     }
                     // A bare name inside a SUBMODULE process resolves under
                     // the process's instance scope (name_resolve_hint), like
-                    // scalar reads/writes already do.
-                    if !self.has_array_entry(&*name) && !self.is_associative_array(&name)
+                    // scalar reads/writes already do. A port actual of the
+                    // parent (§23.3.3) does not.
+                    if !self.has_array_entry(&*name)
+                        && !self.is_associative_array(&name)
+                        && Self::name_root(expr) != Some(crate::ast::expr::HierRoot::Root)
                     {
                         if let Some(scoped) = self.hint_scoped(&name) {
                             if self.has_array_entry(&scoped)
@@ -5151,7 +5309,9 @@ impl Simulator {
                         // struct, so we slice at struct-field-offset +
                         // i*elem_w. Detect 2-segment Ident form and route
                         // through packed_struct_fields.
-                        if let ExprKind::Ident(h) = &expr.kind {
+                        if let ExprKind::Ident(h) = &expr.kind
+                        && self.frame_bound_bare_name(h).is_none()
+                    {
                             if h.path.len() == 2 {
                                 let struct_var = h.path[0].name.name.as_str();
                                 let field_name = h.path[1].name.name.as_str();
@@ -5247,6 +5407,12 @@ impl Simulator {
                             // §11.5.1: an x/z index reads an all-x element,
                             // sized from the array's element width.
                             let Some(i) = self.eval_expr(index).to_index() else {
+                                // A qualified packed vector also reaches this fallback.
+                                if (self.array_bounds_opt(&base).is_some() || self.is_associative_array(&base))
+                                    && let Some(v) = self.coll_missing_elem_value(base.as_ref())
+                                {
+                                    return v;
+                                }
                                 let ew = self.array_bounds_opt(base.as_ref())
                                     .map(|a| a.2)
                                     .or_else(|| self.assoc_elem_width(base.as_ref()))
@@ -5263,9 +5429,16 @@ impl Simulator {
                                 }
                             }
                             // §7.4.6: a declared array with no such element
-                            // is an out-of-range read: x at the element
-                            // width (the bit-select fallback below made it
-                            // a 1-bit x that a store zero-extended).
+                            // is an out-of-range read of the element
+                            // type's default (Table 7-1; the bit-select
+                            // fallback below made it a 1-bit x that a
+                            // store zero-extended).
+                            // A qualified packed vector also reaches this fallback.
+                            if (self.array_bounds_opt(&base).is_some() || self.is_associative_array(&base))
+                                && let Some(v) = self.coll_missing_elem_value(base.as_ref())
+                            {
+                                return v;
+                            }
                             if let Some(ew) = self.array_bounds_opt(base.as_ref()).map(|a| a.2) {
                                 return Value::new(ew.max(1));
                             }
@@ -5282,7 +5455,9 @@ impl Simulator {
                         _ => Value::new(1),
                     };
                 }
-                if let ExprKind::Ident(h) = &expr.kind {
+                if let ExprKind::Ident(h) = &expr.kind
+                    && self.frame_bound_bare_name(h).is_none()
+                {
                     let nm = self.resolve_hier_name(h);
                     if let Some(dims) = self.module.packed_full_dims.get(&*nm) {
                         if let Some(&(dl, dr)) = dims.first() {
@@ -5361,8 +5536,10 @@ impl Simulator {
                 {
                     return v;
                 }
-                // Unpacked array slice: concatenate elements
-                if let ExprKind::Ident(hier) = &expr.kind {
+                // Unpacked array slice: concatenate elements (not a frame local).
+                if let ExprKind::Ident(hier) = &expr.kind
+                    && self.frame_bound_bare_name(hier).is_none()
+                {
                     let name = self.resolve_hier_name(hier);
                     if let Some((arr_lo, arr_hi, elem_w)) = self.array_bounds_opt(&*name) {
                         let is_dyn = self.has_dynamic_array(&*name);
@@ -5420,7 +5597,9 @@ impl Simulator {
                 // single-element select above; without it a port actual written
                 // as `.p(arr[1:0])` carried 2 bits into a 256-bit port.
                 {
-                    if let ExprKind::Ident(h) = &expr.kind {
+                    if let ExprKind::Ident(h) = &expr.kind
+                        && self.frame_bound_bare_name(h).is_none_or(|n| self.frame_packed_array(n))
+                    {
                         let nm = self.resolve_hier_name(h);
                         if let Some(&elem_w) = self
                             .module
@@ -5471,7 +5650,9 @@ impl Simulator {
                 // Ascending packed vector part-select (`logic [0:7] pa; pa[0:3]`):
                 // labels index from the MSB end, so map [a:b] to internal
                 // [(W-1)-a : (W-1)-b] (LRM §7.4.1, §11.5.1).
-                if let ExprKind::Ident(h) = &expr.kind {
+                if let ExprKind::Ident(h) = &expr.kind
+                    && self.frame_bound_bare_name(h).is_none()
+                {
                     let nm = self.resolve_hier_name(h);
                     if let Some((_, hi_l)) = self.module.ascending_packed.get(&*nm).copied() {
                         // Label p is physical bit `high - p`. Every position
@@ -5534,7 +5715,7 @@ impl Simulator {
                 // mirroring the WRITE path. Ascending plain vectors were
                 // intercepted by the ascending arm above.
                 let plain_dim: Option<(i64, i64)> = match &expr.kind {
-                    ExprKind::Ident(h) => {
+                    ExprKind::Ident(h) if self.frame_bound_bare_name(h).is_none() => {
                         let nm = self.resolve_hier_name(h);
                         self.module
                             .packed_full_dims
@@ -5821,10 +6002,25 @@ impl Simulator {
                 if let ExprKind::Ident(_) = lvalue_ref.kind {
                     return self.eval_expr(lvalue_ref);
                 }
+                // §11.3.6: the value returned by an assignment whose target is
+                // a concatenation is UNSIGNED, as wide as the sum of the
+                // concatenated target widths — even when every target is
+                // signed, and independently of the RHS signedness. (A 3-bit
+                // signed `a` with a 5-bit signed `b` makes `({a,b} = 8'shff)`
+                // return 255, not -1.)
+                let is_concat_target = matches!(lvalue_ref.kind, ExprKind::Concatenation(_));
                 if v.is_real || lpw == 0 {
-                    v
+                    let mut rv = v;
+                    if is_concat_target {
+                        rv.is_signed = false;
+                    }
+                    rv
                 } else {
-                    v.resize_for_assign(lpw)
+                    let mut rv = v.resize_for_assign(lpw);
+                    if is_concat_target {
+                        rv.is_signed = false;
+                    }
+                    rv
                 }
             }
             ExprKind::SystemCall(bx_system_call2) => {let (name, args) = (&bx_system_call2.name, &bx_system_call2.args);

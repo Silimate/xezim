@@ -419,6 +419,7 @@ mod default_nettype_1635;
 
 mod ferror_status;
 mod fgets_destination_capacity;
+mod fseek_positioning;
 
 mod power_negative_exp;
 mod string_line_cont;
@@ -487,3 +488,11 @@ mod return_variable_default;
 mod return_variable_scope;
 mod scoped_timing_regressions;
 mod free_function_parameters;
+mod readmem_value_checks;
+mod fmonitor_multiple_and_closed_write;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;
+mod scoped_language;
+
+mod semantics;

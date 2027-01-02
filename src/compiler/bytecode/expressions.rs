@@ -4,6 +4,23 @@ use super::*;
 use super::instructions::RangeSelectData;
 
 impl<'a> BytecodeCompiler<'a> {
+    /// §8.23: global declarations are shared, but shadowing depends
+    /// on the method. Free functions cannot resolve module aliases in
+    /// a caller's specialization.
+    pub(super) fn is_static_receiver(&self, name: &str) -> bool {
+        let Some(class) = self.method_class.as_deref() else {
+            return false;
+        };
+        (self.scope_static_receivers.contains(name)
+            || self.classes.is_some_and(|classes| classes.contains_key(name))
+            || (!class.starts_with("__free_fn__")
+                && matches!(self.typedef_types.and_then(|types| types.get(name)),
+                    Some(crate::ast::types::DataType::TypeReference { .. }))))
+            && !self.class_shadow_names.contains(name)
+            && !self.bare_member_names.contains(name)
+            && !self.signal_name_to_id.contains_key(name)
+    }
+
     /// Compile whole unpacked-struct `==`, `!=`, `===`, `!==` leaf-by-leaf.
     /// Returns `None` if neither side names a registered unpacked struct,
     /// `Some(Some(reg))` on success, or `Some(None)` (after bailing) when an
@@ -142,7 +159,7 @@ impl<'a> BytecodeCompiler<'a> {
         // does, rather than reading a class-scope name.
         if !matches!(expr.kind, ExprKind::Call(_))
             && let Some((prefix, _)) = crate::compiler::simulator::Simulator::typed_ctor_call(expr)
-            && self.scope_static_receivers.contains(prefix)
+            && self.is_static_receiver(prefix.as_str())
         {
             let call = Expression::new(
                 ExprKind::Call(Box::new(CallData {
@@ -221,8 +238,15 @@ impl<'a> BytecodeCompiler<'a> {
         {
             self.emit(Insn::SetSigned(result));
         }
+        // §11.5.1: invalid bits of a two-state select read as zero,
+        // including the missing portion of a partially valid range.
+        let result = if matches!(expr.kind, ExprKind::Index { .. } | ExprKind::RangeSelect(_)) {
+            self.two_state_select_value(expr, result)
+        } else {
+            result
+        };
         // §7.4.6, §11.5.1: an index outside the range reads 0 from a 2-state
-        // variable, but the selects above leave x there.
+        // variable, also in a member, which the line above leaves as it is.
         if self.selects_two_state_member(expr) {
             self.emit(Insn::DropXz(result));
         }
@@ -301,6 +325,17 @@ impl<'a> BytecodeCompiler<'a> {
         ctx_width: u32,
         unsigned_context: bool,
     ) -> Option<RegId> {
+        // §7.4, §7.5: an element of a frame array (see `frame_arrays.rs`);
+        // any other use of one fails the compile.
+        if !self.frame_array_vars.is_empty()
+            && matches!(
+                expr.kind,
+                ExprKind::Index { .. } | ExprKind::RangeSelect(_) | ExprKind::Ident(_)
+            )
+            && self.names_frame_array(expr)
+        {
+            return self.compile_frame_array_read(expr);
+        }
         // §7.4.2: a two-dimensional local bank (an inlined task's scratch
         // matrix) is read element by element; a row, a select inside an
         // element or any other shape keeps the interpreter.
@@ -583,7 +618,7 @@ impl<'a> BytecodeCompiler<'a> {
                     && hier.path.iter().all(|seg| seg.selects.is_empty())
                 {
                     let key = format!("{}::{}", hier.path[0].name.name, hier.path[1].name.name);
-                    if let Some(v) = self.pkg_enum_consts.get(&key).cloned() {
+                    if let Some(v) = self.pkg_enum_consts.and_then(|m| m.get(&key)).cloned() {
                         let r = self.alloc_reg();
                         self.emit(Insn::LoadConst(r, Box::new(v)));
                         return Some(r);
@@ -707,6 +742,64 @@ impl<'a> BytecodeCompiler<'a> {
                         if bare == "new" {
                             self.bail("Expr_New");
                             return None;
+                        }
+                        // §26.3: a parameter of the declaring package is immutable.
+                        // Use only its qualified entry. A bare parameter lookup can
+                        // take a namesake in the module or another package.
+                        // §26.3: inside an inlined package callee, its own package.
+                        let scope_pkg: Option<String> = if self.inlining_stack.is_empty() {
+                            self.method_pkg.as_ref().map(|(p, _)| p.clone())
+                        } else {
+                            self.inline_pkg_stack.last().cloned().flatten()
+                        };
+                        if self.free_function_mode
+                            && (self.inlining_stack.is_empty()
+                                || !self.local_var_regs.contains_key(bare))
+                            && hier.path[0].selects.is_empty()
+                            && !(self.inlining_stack.is_empty()
+                                && self.method_bound_names.contains(bare))
+                            && let Some(pkg) = scope_pkg.as_deref()
+                            && let Some((_, params)) = &self.method_pkg
+                            && let Some(value) = params.get(&format!("{pkg}::{bare}"))
+                        {
+                            let value = value.clone();
+                            let r = self.alloc_reg();
+                            self.emit(Insn::LoadConst(r, Box::new(value)));
+                            return Some(r);
+                        }
+                        // §26.3: a parameter the declaring package imports, when
+                        // exactly one of its imports supplies the name.
+                        if self.free_function_mode
+                            && (self.inlining_stack.is_empty()
+                                || !self.local_var_regs.contains_key(bare))
+                            && hier.path[0].selects.is_empty()
+                            && !(self.inlining_stack.is_empty()
+                                && self.method_bound_names.contains(bare))
+                            && let Some(pkg) = scope_pkg.as_deref()
+                            && let Some((_, params)) = &self.method_pkg
+                            && let Some(imports) =
+                                self.method_pkg_imports.and_then(|all| all.get(pkg))
+                            && !self.method_admission.as_ref().is_some_and(|facts| {
+                                facts.package_cells.contains_key(&format!("{pkg}::{bare}"))
+                            })
+                        {
+                            let mut found: Option<&Value> = None;
+                            let mut ambiguous = false;
+                            for (ipkg, item) in imports {
+                                if item.as_deref().is_some_and(|i| i != bare) {
+                                    continue;
+                                }
+                                if let Some(v) = params.get(&format!("{ipkg}::{bare}")) {
+                                    ambiguous |= found.is_some();
+                                    found = Some(v);
+                                }
+                            }
+                            if let (Some(value), false) = (found, ambiguous) {
+                                let value = value.clone();
+                                let r = self.alloc_reg();
+                                self.emit(Insn::LoadConst(r, Box::new(value)));
+                                return Some(r);
+                            }
                         }
                         // class-perf free-function tier: a free (package/
                         // module-scope) function frame has NO class scope —
@@ -943,6 +1036,25 @@ impl<'a> BytecodeCompiler<'a> {
                 Some(dest)
             }
             ExprKind::Binary { op, left, right } => {
+                // §6.23: a type-reference comparison is matching types
+                // (§6.22.1), not a value comparison; the compiled
+                // `$__xz_type_op` placeholder is constant 0, so both sides
+                // compared equal. Route it to the interpreter.
+                let is_type_op = |e: &Expression| {
+                    matches!(&e.kind, ExprKind::SystemCall(c) if c.name == "$__xz_type_op")
+                };
+                if matches!(
+                    op,
+                    BinaryOp::Eq | BinaryOp::Neq | BinaryOp::CaseEq | BinaryOp::CaseNeq
+                ) && is_type_op(left)
+                    && is_type_op(right)
+                {
+                    if let Some(r) = self.emit_expr_fallback(expr, ctx_width, "type_op_eq") {
+                        return Some(r);
+                    }
+                    self.bail("type_op_eq");
+                    return None;
+                }
                 // §11.4.7: a constant left operand that decides `&&` or `||` is
                 // the result, and the right operand is not evaluated, so it
                 // need not compile (`Cfg.HasUnit && f(x)`).
@@ -1661,6 +1773,10 @@ impl<'a> BytecodeCompiler<'a> {
             }
             ExprKind::Paren(inner) => self.compile_expr_typed(inner, ctx_width, unsigned_context),
             ExprKind::Index { expr, index } => {
+                if let Some(dims) = self.scoped_cell_dims(expr).filter(|d| d.len() > 1) {
+                    let dims = dims.to_vec();
+                    return self.compile_member_elem_select(whole, ctx_width, expr, index, &dims);
+                }
                 if self.method_mode && self.member_coll_elem_width(expr) == Some(0) {
                     // Keep opaque and specialization-dependent values out of integral sizing.
                     self.bail("unresolved_collection_element_width");
@@ -2338,6 +2454,17 @@ impl<'a> BytecodeCompiler<'a> {
                     self.bail("bit_sel_base_maps");
                     return None;
                 }
+                if self.method_mode
+                    && let ExprKind::MemberAccess(m) = &expr.kind
+                    && !m.scoped
+                    && self.vif_read_plan(&m.expr, &m.member.name).is_some()
+                {
+                    if let Some(r) = self.emit_expr_fallback(whole, ctx_width, "vif_index") {
+                        return Some(r);
+                    }
+                    self.bail("vif_index");
+                    return None;
+                }
                 let base_start = self.insns.len();
                 let base_reg = self.next_reg;
                 let base = self.compile_expr(expr, 0)?;
@@ -2402,6 +2529,11 @@ impl<'a> BytecodeCompiler<'a> {
                 }
                 let idx = self.compile_expr(index, 0)?;
                 let idx = match sel_dim {
+                    Some(d) if d.0.min(d.1) < 0 && self.lrm_self_width(index) > 32 => {
+                        // §7.4.1: a wide signed index requires a signed
+                        // label offset of the same width.
+                        self.emit_packed_elem_offset(Some(d), index, idx, 1)
+                    }
                     Some(d) => {
                         let idx = self.widen_part_select_base(index, idx);
                         self.emit_packed_slot_index(Some(d), idx)
@@ -3167,7 +3299,7 @@ impl<'a> BytecodeCompiler<'a> {
                 // §21.3.3 `$sformatf` with a LITERAL template and specs the
                 // native filler covers exactly — parsed once here, filled
                 // from register Values at exec. Anything else (non-literal
-                // fmt, %t/%p/%m/…, arg-count mismatch) keeps the AST path.
+                // fmt, %t/%p/…, arg-count mismatch) keeps the AST path.
                 "$urandom" if self.method_mode && args.is_empty() => {
                     let dest = self.alloc_reg();
                     self.emit(Insn::Urandom(dest));
@@ -3176,7 +3308,7 @@ impl<'a> BytecodeCompiler<'a> {
                 "$sformatf" | "$psprintf" => {
                     let mut native: Option<(Vec<FmtSeg>, Vec<RegId>)> = None;
                     if let Some(ExprKind::StringLiteral(fmt)) = args.first().map(|a| &a.kind) {
-                        if let Some((segs, nargs)) = Self::parse_format_template(fmt) {
+                        if let Some((segs, nargs)) = self.parse_format_template(fmt) {
                             if nargs == args.len() - 1 {
                                 let start = self.insns.len();
                                 let start_reg = self.next_reg;
@@ -3420,6 +3552,13 @@ impl<'a> BytecodeCompiler<'a> {
                     // §6.24.1, §6.12.1: `longint'(r)` rounds a real operand.
                     self.emit_real_to_int_fit(r, inner, w);
                     self.emit(Insn::Resize(r, w));
+                    // §5.7.1: a one-bit cast gives the operand a fixed
+                    // width even if it came from an unbased fill literal.
+                    let r = if w == 1 {
+                        let fixed = self.alloc_reg();
+                        self.emit(Insn::Replicate(fixed, r, 1));
+                        fixed
+                    } else { r };
                     // §6.24.1: the cast value is what a variable of the
                     // target type holds, so a 2-state target (`int'`,
                     // `bit [7:0]'`) maps x/z bits to 0.
@@ -3610,6 +3749,21 @@ impl<'a> BytecodeCompiler<'a> {
                 // the time unit of the executing scope, which the runtime
                 // knows (the interpreter's own read); a read with arguments
                 // stays on the interpreter.
+                "$__xz_time_at" | "$__xz_stime_at" | "$__xz_realtime_at"
+                    if self.method_mode && args.len() == 1 =>
+                {
+                    // Elaboration attaches the lexical unit as a real literal.
+                    let ExprKind::Number(n) = &args[0].kind else { return None };
+                    let crate::ast::expr::NumberLiteral::Real(unit) = **n else { return None };
+                    let kind = match name.as_str() {
+                        "$__xz_time_at" => TimeReadKind::Time,
+                        "$__xz_stime_at" => TimeReadKind::STime,
+                        _ => TimeReadKind::RealTime,
+                    };
+                    let r = self.alloc_reg();
+                    self.emit(Insn::ScopedTime(r, kind, unit as i32));
+                    Some(r)
+                }
                 "$time" | "$stime" | "$realtime" if args.is_empty() => {
                     let kind = match name.as_str() {
                         "$time" => TimeReadKind::Time,
@@ -3824,6 +3978,35 @@ impl<'a> BytecodeCompiler<'a> {
                         return Some(dest);
                     }
                 }
+                // §7.2, §7.4.2: `s.e[1].dw[0].value` with constant indices
+                // is one static range of `s`, as `compile_packed_member_read`
+                // reads a plain member path. Checked before
+                // `compile_indexed_packed_member` so nested constant-indexed
+                // packed-struct member reads fuse directly to `LoadSignalRange`
+                // instead of materializing an oversized intermediate slice.
+                // §7.2.1: the member keeps its declared type's sign (the
+                // element selects on the way only pick the element), so the
+                // read compiles only when that type is known.
+                if let Some((base_id, key, path, off, w)) =
+                    self.packed_const_member_path_target(expr)
+                    && let Some(signed) = self.packed_member_signed(
+                        &key,
+                        &path
+                            .split('.')
+                            .map(|seg| seg.split('[').next().unwrap_or(seg))
+                            .collect::<Vec<_>>()
+                            .join("."),
+                    )
+                {
+                    let root = self.alloc_reg();
+                    self.emit(Insn::LoadSignal(root, as_sig_id(base_id)));
+                    let dest = self.alloc_reg();
+                    self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, root, off + w - 1, off)));
+                    if signed {
+                        self.emit(Insn::SetSigned(dest));
+                    }
+                    return Some(dest);
+                }
                 let member_start = self.insns.len();
                 let member_reg = self.next_reg;
                 if let Some(dest) = self.compile_indexed_packed_member(base, &member.name) {
@@ -3908,37 +4091,11 @@ impl<'a> BytecodeCompiler<'a> {
                     && h.path[0].selects.is_empty()
                 {
                     let key = format!("{}::{}", h.path[0].name.name, member.name);
-                    if let Some(v) = self.pkg_enum_consts.get(&key).cloned() {
+                    if let Some(v) = self.pkg_enum_consts.and_then(|m| m.get(&key)).cloned() {
                         let r = self.alloc_reg();
                         self.emit(Insn::LoadConst(r, Box::new(v)));
                         return Some(r);
                     }
-                }
-                // §7.2, §7.4.2: `s.e[1].dw[0].value` with constant indices
-                // is one static range of `s`, as `compile_packed_member_read`
-                // reads a plain member path.
-                // §7.2.1: the member keeps its declared type's sign (the
-                // element selects on the way only pick the element), so the
-                // read compiles only when that type is known.
-                if let Some((base_id, key, path, off, w)) =
-                    self.packed_const_member_path_target(expr)
-                    && let Some(signed) = self.packed_member_signed(
-                        &key,
-                        &path
-                            .split('.')
-                            .map(|seg| seg.split('[').next().unwrap_or(seg))
-                            .collect::<Vec<_>>()
-                            .join("."),
-                    )
-                {
-                    let root = self.alloc_reg();
-                    self.emit(Insn::LoadSignal(root, as_sig_id(base_id)));
-                    let dest = self.alloc_reg();
-                    self.emit(Insn::RangeSelectConst(RangeSelectConstData::boxed(dest, root, off + w - 1, off)));
-                    if signed {
-                        self.emit(Insn::SetSigned(dest));
-                    }
-                    return Some(dest);
                 }
                 let start = self.insns.len();
                 let reg = self.next_reg;
@@ -4171,6 +4328,15 @@ impl<'a> BytecodeCompiler<'a> {
                     } else {
                         store_reg
                     };
+                    // §11.3.6: an assignment whose target is a concatenation
+                    // returns an UNSIGNED value as wide as the sum of the
+                    // target widths — even when every target is signed,
+                    // independently of the RHS signedness (`({a,b}=8'shff)` on
+                    // signed 3-bit `a`/5-bit `b` returns 255, not -1). Mark
+                    // the result unsigned; the store already executed.
+                    if matches!(lvalue.kind, ExprKind::Concatenation(_)) {
+                        self.emit(Insn::ClearSigned(out));
+                    }
                     if ctx_width > 0 && ctx_width > width && !self.lvalue_is_real(lvalue) {
                         // Resize is in-place (`Resize(dst, w)` reads+rewrites
                         // `dst`); when `out` is the lvalue's own live register
@@ -4212,11 +4378,30 @@ impl<'a> BytecodeCompiler<'a> {
                     _ => false,
                 };
                 if needs_scope_lookup {
+                    if let Some(r) = self.compile_scoped_static(func, args) {
+                        return Some(r);
+                    }
                     self.bail("scoped_call");
                     return None;
                 }
                 if let Some(reg) = self.compile_module_queue_pop(func, args) {
                     return Some(reg);
+                }
+                // §7.5.2: `size()` of a frame array.
+                if let Some(r) = self.compile_frame_array_size(func, args) {
+                    return r;
+                }
+                // §7.5.1, §7.12: `a.size()` of a register-bound array (an
+                // inlined open-array formal or a fixed local) is its element
+                // count, an int, as `$size(a)` folds.
+                if args.is_empty()
+                    && let Some(n) = self.local_array_size_call(func)
+                {
+                    let mut v = Value::from_u64(n as u64 & 0xFFFF_FFFF, 32);
+                    v.is_signed = true;
+                    let r = self.alloc_reg();
+                    self.emit(Insn::LoadConst(r, Box::new(v)));
+                    return Some(r);
                 }
                 // §18.8 (#846): mode builtins address a variable/constraint
                 // through its receiver expression. CallMethod carries only
@@ -4927,9 +5112,7 @@ impl<'a> BytecodeCompiler<'a> {
                     // stale spec (the `uvm_report_server::get_server()`
                     // string corruption), so for a free function the
                     // simulator admits only elaborated class names here.
-                    && self
-                        .scope_static_receivers
-                        .contains(h.path[0].name.name.as_str())
+                    && self.is_static_receiver(h.path[0].name.name.as_str())
                     && !args.iter().any(arg_could_be_ref_bound)
                 {let (_rx, member) = (&bx_member_access8.expr, &bx_member_access8.member);
                     let call_start = self.insns.len();
@@ -4991,6 +5174,13 @@ impl<'a> BytecodeCompiler<'a> {
                 let start = self.insns.len();
                 let first_reg = self.next_reg;
                 if let Some(r) = self.compile_pure_call(func, args) {
+                    return Some(r);
+                }
+                self.truncate_insns(start);
+                self.next_reg = first_reg;
+                // §7.2, §13.5: a function over unpacked-struct formals or
+                // locals that returns a scalar inlines over their members.
+                if let Some(r) = self.compile_struct_scalar_call(func, args) {
                     return Some(r);
                 }
                 self.truncate_insns(start);
@@ -5369,6 +5559,31 @@ impl<'a> BytecodeCompiler<'a> {
         self.names_declared(stripped).then(|| stripped.to_string())
     }
 
+    /// The element count of `a` when `func` is `a.size` and `a` is a
+    /// register-bound array (`local_var_array`), in either parse: a member
+    /// access or a two-segment name.
+    pub(super) fn local_array_size_call(&self, func: &Expression) -> Option<usize> {
+        if self.local_var_array.is_empty() {
+            return None;
+        }
+        let (recv, method) = Self::coll_call_receiver(func)?;
+        if method != "size" {
+            return None;
+        }
+        let ExprKind::Ident(h) = &recv.kind else {
+            return None;
+        };
+        let [seg] = h.path.as_slice() else {
+            return None;
+        };
+        if h.root.is_some() || !seg.selects.is_empty() {
+            return None;
+        }
+        self.local_var_array
+            .get(seg.name.name.as_str())
+            .map(|ab| ab.regs.len())
+    }
+
     /// `name` (an array query) of the declared variable `nm`, at dimension
     /// `dim`, when its declaration fixes the answer; None when only run time
     /// knows it (a dynamic array, queue, associative array, string or
@@ -5667,6 +5882,225 @@ impl BytecodeCompiler<'_> {
 }
 
 impl BytecodeCompiler<'_> {
+    /// §8.10, §8.23. Keep explicit class calls on the VM when the
+    /// arguments are values or live instance properties. The call checkpoint
+    /// rolls back all argument instructions if any operand declines.
+    fn compile_scoped_static(&mut self, func: &Expression, args: &[Expression]) -> Option<RegId> {
+        if !self.method_mode || !self.inlining_stack.is_empty() {
+            return None;
+        }
+        use crate::ast::types::DataType;
+        let (class, receiver, method) = match &func.kind {
+            ExprKind::MemberAccess(m) if m.scoped => {
+                let (base, receiver) = match &m.expr.kind {
+                    ExprKind::MemberAccess(a) if a.scoped => (
+                        &a.expr.kind,
+                        StaticReceiver::MemberTypedef(a.member.name.as_str().into()),
+                    ),
+                    ExprKind::Specialization(spec)
+                        if !spec.type_args_text.is_empty() =>
+                    {
+                        (
+                            &spec.base.kind,
+                            StaticReceiver::Specialized(spec.type_args_text.as_str().into()),
+                        )
+                    }
+                    other => (other, StaticReceiver::Plain),
+                };
+                let ExprKind::Ident(h) = base else {
+                    return None;
+                };
+                let [c] = h.path.as_slice() else { return None };
+                if h.root.is_some() || !c.selects.is_empty() {
+                    return None;
+                }
+                (&c.name.name, receiver, &m.member.name)
+            }
+            ExprKind::Ident(h) if h.root.is_none() => {
+                let [c, m] = h.path.as_slice() else {
+                    return None;
+                };
+                if !m.scoped || !c.selects.is_empty() || !m.selects.is_empty() {
+                    return None;
+                }
+                (&c.name.name, StaticReceiver::Plain, &m.name.name)
+            }
+            _ => return None,
+        };
+        if !self.is_static_receiver(class)
+            || self.local_var_regs.contains_key(class)
+            || self.local_array_regs.contains_key(class)
+            || class.contains("::")
+            || matches!(method.as_str(), "new" | "rand_mode" | "constraint_mode")
+        {
+            return None;
+        }
+        let classes = self.classes?;
+        let caller = self
+            .method_class
+            .as_ref()
+            .and_then(|name| classes.get(name));
+        let ports = if caller.is_some_and(|cd| cd.type_param_names.contains(class)) {
+            // A type parameter is resolved at execution in the active
+            // specialization. No class of the same spelling may take the
+            // direct call path, and no argument can need a live alias.
+            if !matches!(receiver, StaticReceiver::Plain)
+                || !args.is_empty()
+                || classes.contains_key(class)
+            {
+                return None;
+            }
+            &[][..]
+        } else {
+            // A typedef in the caller may point at a specialization
+            // containing the caller's own parameters. Check its declaration
+            // here but resolve its arguments in the active frame.
+            let owner = if let Some(owner) = classes.get(class) {
+                if !matches!(receiver, StaticReceiver::Specialized(_))
+                    && (!owner.param_order.is_empty() || !owner.type_param_names.is_empty())
+                {
+                    return None;
+                }
+                owner
+            } else {
+                if !matches!(receiver, StaticReceiver::Plain) {
+                    return None;
+                }
+                let DataType::TypeReference { name, dimensions, .. } =
+                    caller?.typedef_targets.get(class)?
+                else {
+                    return None;
+                };
+                if !dimensions.is_empty() || !name.scopes.is_empty() {
+                    return None;
+                }
+                classes.get(&name.name.name)?
+            };
+            // §6.18: validate the target's declaration, but leave the
+            // specialization and its static storage to the runtime.
+            let cd = if let StaticReceiver::MemberTypedef(alias) = &receiver {
+                let alias = alias.as_ref();
+                let DataType::TypeReference {
+                    name,
+                    dimensions,
+                    type_args,
+                    ..
+                } = owner.typedef_targets.get(alias)?
+                else {
+                    return None;
+                };
+                if classes.contains_key(alias)
+                    || !dimensions.is_empty()
+                    || !name.scopes.is_empty()
+                    || type_args.is_empty()
+                {
+                    return None;
+                }
+                classes.get(&name.name.name)?
+            } else {
+                owner
+            };
+            if !cd.static_methods.contains(method) {
+                return None;
+            }
+            let crate::ast::decl::ClassMethodKind::Function(f) = &cd.methods.get(method)?.kind
+            else {
+                return None;
+            };
+            // §13.5.2: a ref formal must alias its actual throughout the
+            // call. Keep bare instance properties in the caller frame and
+            // let the shared binder resolve them before entering the callee.
+            if let StaticReceiver::Specialized(text) = &receiver
+                && f.ports.iter().any(|p| p.direction == crate::ast::types::PortDirection::Ref)
+            {
+                use crate::ast::types::PortDirection;
+                let caller = caller?;
+                if args.len() != f.ports.len()
+                    || f.ports.iter().any(|p| !p.dimensions.is_empty()
+                        || !matches!(p.direction, PortDirection::Ref | PortDirection::Input))
+                {
+                    return None;
+                }
+                let mut members = Vec::with_capacity(args.len());
+                for arg in args {
+                    let name = self.loop_collection_name(arg)?;
+                    if self.method_bound_names.contains(name)
+                        || !caller.property_types.contains_key(name)
+                        || caller.static_properties.contains(name)
+                        || caller.prop_coll_shapes.contains_key(name)
+                        || caller.queue_property_names.contains(name)
+                    {
+                        return None;
+                    }
+                    members.push(Name(name.into()));
+                }
+                let dest = self.alloc_reg();
+                let mut data = CallStaticScopedData::boxed(
+                    dest,
+                    Box::new(NamePair(class.as_str().into(), method.as_str().into())),
+                    dest,
+                    0,
+                );
+                data.receiver = StaticReceiver::SpecializedMembers(text.clone(), members.into());
+                self.emit(Insn::CallStaticScoped(data));
+                return Some(dest);
+            }
+            if args.len() > f.ports.len()
+                || f.ports.iter().any(|p| {
+                    p.direction != crate::ast::types::PortDirection::Input
+                        || !p.dimensions.is_empty()
+                })
+                || f.ports[args.len()..].iter().any(|p| p.default.is_none())
+                || self.call_has_coll_formal_actual(func, args)
+            {
+                return None;
+            }
+            f.ports.as_slice()
+        };
+        // Reserve contiguous slots first and capture each actual before
+        // evaluating the next one, which may change an earlier local.
+        let dest = self.alloc_reg();
+        let start = self.alloc_reg();
+        for _ in 1..args.len() {
+            self.alloc_reg();
+        }
+        for (i, arg) in args.iter().enumerate() {
+            // §13.5.1: size arithmetic and unbased literals at the formal width.
+            // A class input passes the object handle by value. An
+            // integral resize would change its identity.
+            let is_handle = matches!(&ports[i].data_type,
+                DataType::TypeReference { name, dimensions, type_args, .. }
+                    if dimensions.is_empty() && type_args.is_empty()
+                        && name.scopes.is_empty() && classes.contains_key(&name.name.name)
+                        && (matches!(arg.kind, ExprKind::This | ExprKind::Null)
+                            || self.method_handle_chain_class(arg).is_some()));
+            let width = if is_handle || Self::dt_is_string(&ports[i].data_type) {
+                0
+            } else if crate::compiler::simulator::Simulator::actual_ctx_fixed(&ports[i]) {
+                self.port_effective_width(ports, i, Some(class))
+            } else {
+                return None;
+            };
+            let r = self.compile_expr(arg, width)?;
+            let slot = (start as usize + i) as RegId;
+            self.emit(Insn::Move(slot, r));
+            // Materialize a one-bit fill before the dispatcher converts
+            // the slot to a sized literal (§5.7.1).
+            if width != 0 && Self::case_fill(arg).is_some() {
+                self.emit(Insn::Resize(slot, width));
+            }
+        }
+        let mut data = CallStaticScopedData::boxed(
+            dest,
+            Box::new(NamePair(class.as_str().into(), method.as_str().into())),
+            start,
+            args.len() as u32,
+        );
+        data.receiver = receiver;
+        self.emit(Insn::CallStaticScoped(data));
+        Some(dest)
+    }
+
     // §8.20, §13.5: a direct instance function with integral input ports.
     fn process_object_call(&mut self, func: &Expression, args: &[Expression]) -> Option<RegId> {
         use crate::ast::{

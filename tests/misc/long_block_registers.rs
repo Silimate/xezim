@@ -200,3 +200,113 @@ fn the_start_of_register_reuse_changes_no_value() {
         );
     }
 }
+
+/// Functions that read a local straight after its store. With registers used
+/// again, the value is then copied, chosen or raised to a power into the very
+/// register that it came from.
+const SIGNED_LOCALS: [(&str, &str, &str); 7] = [
+    (
+        "int",
+        "two_state",
+        "byte a [2]; a[1] = v; return same(a[1]);",
+    ),
+    (
+        "int",
+        "four_state",
+        "logic signed [7:0] a [2]; a[1] = v; return same(a[1]);",
+    ),
+    (
+        "bit [31:0]",
+        "enumeration",
+        "few a [2]; int c; a[1] = few'(v[3:0]); c = a[1]; return {c[15:0], 15'b0, a[1] < 0};",
+    ),
+    (
+        "int",
+        "constant",
+        "logic signed [7:0] a [2]; int c; a[1] = -8'sd5; c = a[1]; return c ^ v;",
+    ),
+    (
+        "bit [99:0]",
+        "wide",
+        "logic signed [79:0] a [2]; a[1] = {v, 72'h0}; return same_wide(a[1]);",
+    ),
+    (
+        "int",
+        "choice",
+        "byte a [2], b [2]; b[1] = 0; a[1] = v ^ 8'h04; return same(v[0] ? a[1] : b[1]);",
+    ),
+    (
+        "int",
+        "power",
+        "logic signed [7:0] a [2], e, m; e = 5; m = 1; a[1] = byte'(3); \
+         return ((a[1] ** e) < m) ? 32'(v) : 32'd9;",
+    ),
+];
+
+/// One block for each of the functions, behind `filler` statements.
+fn signed_locals(filler: u32) -> String {
+    let (mut functions, mut blocks, mut shows) = (String::new(), String::new(), String::new());
+    for (ty, name, body) in SIGNED_LOCALS {
+        functions += &format!(
+            "  function automatic {ty} {name}(input logic [7:0] v);\n    {body}\n  endfunction\n"
+        );
+        blocks +=
+            &format!("  {ty} r_{name}; int s_{name};\n  always_comb begin\n    s_{name} = v;\n");
+        for i in 0..filler {
+            blocks += &format!("    s_{name} = (s_{name} ^ {}) + v;\n", i * 77 + 3);
+        }
+        blocks += &format!("    r_{name} = {name}(v);\n  end\n");
+        shows += &format!("    $display(\"CHECK {name} %h\", r_{name});\n");
+    }
+    format!(
+        r#"module top;
+  typedef enum bit signed [1:0] {{M2 = -2, M1 = -1, Z0 = 0, P1 = 1}} few;
+  logic [7:0] v;
+  function automatic int same(input int x); return x; endfunction
+  function automatic bit signed [99:0] same_wide(input bit signed [99:0] x);
+    return x;
+  endfunction
+{functions}{blocks}  task show(input logic [7:0] x);
+    v = x; #1;
+{shows}  endtask
+  initial begin show(8'h81); show(8'h7e); show(8'hff); $finish; end
+endmodule
+"#
+    )
+}
+
+/// IEEE 1800-2023 §10.7 and §11.8.1: a signed value is sign-extended, also
+/// when its register is the one that the next statement writes. 3 ** 5 is -13
+/// in eight signed bits (§11.6.1), so the comparison holds.
+#[test]
+fn a_value_keeps_its_sign_in_a_register_used_again() {
+    let expected = [
+        "CHECK two_state ffffff81",
+        "CHECK four_state ffffff81",
+        "CHECK enumeration 00010000",
+        "CHECK constant ffffff7a",
+        "CHECK wide fffff81000000000000000000",
+        "CHECK choice ffffff85",
+        "CHECK power 00000081",
+        "CHECK two_state 0000007e",
+        "CHECK four_state 0000007e",
+        "CHECK enumeration fffe0001",
+        "CHECK constant ffffff85",
+        "CHECK wide 000007e000000000000000000",
+        "CHECK choice 00000000",
+        "CHECK power 0000007e",
+        "CHECK two_state ffffffff",
+        "CHECK four_state ffffffff",
+        "CHECK enumeration ffff0001",
+        "CHECK constant ffffff04",
+        "CHECK wide fffffff000000000000000000",
+        "CHECK choice fffffffb",
+        "CHECK power 000000ff",
+    ];
+    let (short, long) = (signed_locals(0), signed_locals(500));
+    for env in MODES {
+        let always = [env, &[("XEZIM_REG_REUSE_FROM", "0")]].concat();
+        assert_eq!(run(&short, &always).0, expected, "reuse from 0, {env:?}");
+        assert_eq!(run(&long, env).0, expected, "long blocks, {env:?}");
+    }
+}

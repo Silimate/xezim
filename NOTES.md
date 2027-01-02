@@ -10,6 +10,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Correctness**
 
+* A signed operand with a right shift, `/`, `%` or `**` in it is computed at
+  the width of a wider signed operand beside it, also where the target is
+  narrower (§11.6.1). `int r = (b >> 1) + l` with a `byte` b of -37 and a
+  `longint` l of 5 shifted 32 bits and gave 2147483634; it is -14.
+* `x * k`, `x / k` and `x % k` with a constant k of more than 64 bits use all
+  of its bits (§11.4.3). `70'h20_0000_0000_0000_0001` counted as 1, so its
+  square was the number itself.
 * A cbNBASynch callback runs after the edges of its time are seen and before
   the non-blocking updates, also when one of several processes of that time
   waits in a `foreach` over several dimensions or in a task that C calls. It ran

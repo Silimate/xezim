@@ -240,6 +240,43 @@ impl<'a> BytecodeCompiler<'a> {
         Some(result)
     }
 
+    /// §11.6.1: whether the low bits of `e` depend on the width that its
+    /// context gives it: a shift to the right, `/`, `%` or `**` in an operand
+    /// that takes this width.
+    fn low_bits_need_width(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x)
+            | ExprKind::Unary {
+                op: UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot,
+                operand: x,
+            } => Self::low_bits_need_width(x),
+            ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => Self::low_bits_need_width(then_expr) || Self::low_bits_need_width(else_expr),
+            ExprKind::Binary { op, left, right } => match op {
+                BinaryOp::ShiftRight
+                | BinaryOp::ArithShiftRight
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::Power => true,
+                BinaryOp::ShiftLeft | BinaryOp::ArithShiftLeft => Self::low_bits_need_width(left),
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::BitXnor => {
+                    Self::low_bits_need_width(left) || Self::low_bits_need_width(right)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Compile an operand of `?:` or of an equality. When the other operand is
     /// a handle, so is this one, and a conditional here has to know it
     /// (§11.4.11).
@@ -1111,7 +1148,14 @@ impl<'a> BytecodeCompiler<'a> {
                         || (!is_shift
                             && !matches!(op, BinaryOp::Power)
                             && self.expr_signedness(right) == Some(false)));
-                let sub_ctx = if joint_unsigned
+                // §11.6.1: the wider operand sizes the other one too. The low
+                // bits of a sum don't depend on that, those of a shift to the
+                // right or a quotient inside it do: in an `int` target,
+                // `(sb >> 1) + li` with a negative byte and a `longint`
+                // shifts 64 bits.
+                let sub_ctx = if (joint_unsigned
+                    || Self::low_bits_need_width(left)
+                    || Self::low_bits_need_width(right))
                     && !is_self_determined
                     && !is_shift
                     && !matches!(op, BinaryOp::Power)

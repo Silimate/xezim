@@ -911,3 +911,88 @@ endmodule
         ],
     );
 }
+
+/// §11.5.1, §11.6.1, §11.8.1: an index is sized apart from the store around it.
+/// The width of a class property, a method's result or a signal of a virtual
+/// interface isn't known there, so a narrow member beside one still counts as
+/// an `int`: in the index of an element, a bit select, the base of a part-select,
+/// an index in an index and a target in a concatenation. A 6-bit operand of
+/// such an index still makes its sum wrap at 6 bits.
+#[test]
+fn indexes_with_an_operand_of_unknown_width_and_a_narrow_member() {
+    check(
+        r#"
+interface bus_if; logic [15:0] pos; endinterface
+module top;
+  typedef struct { logic [2:0] k; logic [11:0] n; logic [31:0] m; logic [63:0] q; } r_t;
+  class ctl; int i; logic [15:0] h; logic [3:0] low; function logic [15:0] get(); return h; endfunction endclass
+  r_t v;
+  ctl c = new;
+  bus_if bus();
+  virtual bus_if vif;
+  logic [31:0] mem [0:63];
+  logic [7:0] rows [0:31];
+  logic [5:0] top6 = 60;
+  logic [63:0] a = 64'h1234_5678_9abc;
+  logic [127:0] wide = 128'h0123_4567_89ab_cdef_1122_3344_5566_7788;
+  bit tick;
+  function automatic void elements();
+    v.n = mem[(c.i + v.k) >> 1] + 1; $display("%h", v.n);
+    v.m = mem[(c.i + v.k) >> 1] + 1; $display("%h", v.m);
+    v.q = mem[(c.i + v.k) >> 1] + a; $display("%h", v.q);
+    v.q = mem[(v.k + c.get()) / 2] + a; $display("%h", v.q);
+    v.q = mem[(vif.pos + v.k) >> 1] + a; $display("%h", v.q);
+  endfunction
+  function automatic void bits();
+    v.n = a[(c.i + v.k) >> 1] + 1; $display("%h", v.n);
+    v.q = a + a[(c.i + v.k) >> 1]; $display("%h", v.q);
+  endfunction
+  function automatic void parts();
+    v.q = wide[((c.i + v.k) >> 1) +: 16] + a; $display("%h", v.q);
+    v.q = wide[((c.i + v.k) >> 1) -: 8] + a; $display("%h", v.q);
+  endfunction
+  function automatic void nested();
+    v.q = mem[mem[(c.i + v.k) >> 3] + v.k] + a; $display("%h", v.q);
+    v.q = mem[(c.i + mem[v.k >> 1]) >> 1] + a; $display("%h", v.q);
+  endfunction
+  function automatic void joined();
+    v.q = mem[{c.get(), 1'b0} >> 1] + a; $display("%h", v.q);
+    v.q = mem[({c.low, 1'b0} >> 1) + top6] + a; $display("%h", v.q);
+  endfunction
+  function automatic void targets();
+    {v.n, rows[(c.i + v.k) >> 1]} = a + 1; $display("%h %h", v.n, rows[10]);
+    {v.n, rows[(c.i + v.k) >> 2]} <= a + 2;
+  endfunction
+  always @(posedge tick) begin
+    v.k = 5;
+    elements(); bits(); parts(); nested(); joined(); targets();
+  end
+  initial begin
+    c.i = 16; c.h = 16; c.low = 10; bus.pos = 16; vif = bus;
+    foreach (mem[j]) mem[j] = j * 7;
+    foreach (rows[j]) rows[j] = 0;
+    #1 tick = 1;
+    #1 $display("%h %h", v.n, rows[5]);
+    $finish;
+  end
+endmodule
+"#,
+        &[
+            "047",
+            "00000047",
+            "0000123456789b02",
+            "0000123456789b02",
+            "0000123456789b02",
+            "001",
+            "0000123456789abc",
+            "000012345678f459",
+            "0000123456789bad",
+            "0000123456789b41",
+            "0000123456789b25",
+            "0000123456789b2c",
+            "0000123456789ae6",
+            "89a bd",
+            "89a be",
+        ],
+    );
+}

@@ -8,6 +8,7 @@ interface bus_if;
   logic [8:1] shifted;
   logic [3:0][7:0] rows;
   logic [7:0] mem[4];
+  logic signed [7:0] smem[4];
 endinterface
 
 // The braces make the operands self-determined.
@@ -40,10 +41,27 @@ endinterface
       return n; \
     endfunction
 
+// §7.4.3: a part-select of a packed array takes whole rows.
+`define RUNS(NAME, P) \
+    function int NAME(int a, int b, logic [31:0] flat); \
+      logic [15:0] x, y; int n; \
+      a = a % 3; x = flat[a*8+:16]; y = flat[(2-a)*8+:16]; n = 0; \
+      for (int i = 0; i < 1; i++) begin \
+        if ({P v[a+:2] + P v[2:1]} !== {16'(x + flat[23:8])}) n++; \
+        if ({P v[a+1-:2], P v[3-:2]} !== {x, flat[31:16]}) n++; \
+        if ({P z[a+1+:2] >> 3} !== {x >> 3}) n++; \
+        if ({P up[a+:2], P up[1:2]} !== {y, flat[23:8]}) n++; \
+        if ({P t[1][a+:2], P t[0][2:1]} !== {x, flat[23:8]}) n++; \
+        if ({P q[1][a+:2], P un[b/2][2:1]} !== {x, flat[23:8]}) n++; \
+        if ({P vif.rows[a+:2], P vif.rows[2:1]} !== {x, flat[23:8]}) n++; \
+      end \
+      return n; \
+    endfunction
+
 `define PROPS \
     virtual bus_if vif; logic [3:0][7:0] v; logic [4:1][8:1] z; bit [3:0][7:0] tw; \
     logic signed [3:0][7:0] sg; logic [1:0][3:0][7:0] t; us_t u; ps_t p; logic [7:0] x1[4]; \
-    logic [3:0][7:0] un[2]; logic [3:0][7:0] q[$];
+    logic [3:0][7:0] un[2]; logic [3:0][7:0] q[$]; logic [0:3][0:7] up; logic signed [7:0] s1[4];
 
 // Through one name: `this.`, none, or another handle.
 `define PATH(NAME, P) \
@@ -56,7 +74,9 @@ endinterface
     `OPERANDS(mixed_``NAME, logic [7:0], P x1[a], P v[b]) \
     `OPERANDS(array_``NAME, logic [7:0], P un[1][a], P un[0][b]) \
     `OPERANDS(queue_``NAME, logic [7:0], P q[1][a], P q[0][b]) \
-    `OPERANDS(bus_``NAME, logic [7:0], P vif.rows[a], P vif.mem[b])
+    `OPERANDS(bus_``NAME, logic [7:0], P vif.rows[a], P vif.mem[b]) \
+    `OPERANDS(signed_bus_``NAME, logic signed [7:0], P vif.smem[a], P s1[b]) \
+    `RUNS(runs_``NAME, P)
 
 `define BODY(C) \
     C peer; \
@@ -65,7 +85,8 @@ endinterface
     `PATH(peer, peer.) \
     function void fill(logic [31:0] flat); \
       v = flat; z = flat; tw = flat; sg = flat; t = {flat, flat}; u.r = flat; p.r = flat; p.f = 8'h5a; \
-      for (int i = 0; i < 4; i++) x1[i] = flat[i*8+:8]; \
+      for (int i = 0; i < 4; i++) begin x1[i] = flat[i*8+:8]; s1[i] = flat[i*8+:8]; end \
+      up = flat; \
       un[0] = flat; un[1] = flat; q.delete(); q.push_back(flat); q.push_back(flat); \
     endfunction
 
@@ -90,7 +111,9 @@ endinterface
         `CHECK(O.mixed_``NAME, (c / 4, c % 4, FLAT)) \
         `CHECK(O.array_``NAME, (c / 4, c % 4, FLAT)) \
         `CHECK(O.queue_``NAME, (c / 4, c % 4, FLAT)) \
-        `CHECK(O.bus_``NAME, (c / 4, c % 4, FLAT))
+        `CHECK(O.bus_``NAME, (c / 4, c % 4, FLAT)) \
+        `CHECK(O.signed_bus_``NAME, (c / 4, c % 4, FLAT)) \
+        `CHECK(O.runs_``NAME, (c / 4, c % 4, FLAT))
 
 typedef logic [3:0][7:0] row_t;
 typedef struct { logic [3:0][7:0] r; } us_t;
@@ -139,6 +162,9 @@ class param #(int W = 4, type T = logic [7:0]);
       if (this.vif.data[k] !== flat[k]) n++;
       if (vif.data[3:0] !== flat[3:0]) n++;
       if (vif.data[k/2+:4] !== flat[k/2+:4]) n++;
+      if (vif.shifted[k+1] !== flat[k]) n++;
+      if (vif.rows[r] !== flat[r*8+:8]) n++;
+      if (vif.rows[r][k] !== flat[r*8+k]) n++;
       if (vif.mem[r][k] !== flat[r*8+k]) n++;
       if (this.pinned[r][3:0] !== flat[r*8+:4]) n++;
       if (this.st[k] !== flat[k]) n++;
@@ -151,9 +177,6 @@ class param #(int W = 4, type T = logic [7:0]);
   function int rest(int r, int k, logic [31:0] flat);
     int n;
     for (int i = 0; i < 1; i++) begin
-      if (vif.shifted[k+1] !== flat[k]) n++;
-      if (vif.rows[r] !== flat[r*8+:8]) n++;
-      if (vif.rows[r][k] !== flat[r*8+k]) n++;
       if (this.rows[r][k] !== flat[r*8+k]) n++;
       if (this.high[k%W+4] !== flat[k%W]) n++;
       if (this.pa[1].r[r] !== flat[r*8+:8]) n++;
@@ -216,7 +239,7 @@ module top;
     alone a; heir h; param #(4) p4; param #(6, bit [7:0]) p6; param_heir ph; nested_heir nh;
     checks = 0; errors = 0;
     bus.data = FLAT; bus.shifted = FLAT; bus.rows = FLAT;
-    for (int i = 0; i < 4; i++) bus.mem[i] = FLAT[i*8+:8];
+    for (int i = 0; i < 4; i++) begin bus.mem[i] = FLAT[i*8+:8]; bus.smem[i] = FLAT[i*8+:8]; end
     a = new; a.peer = a; a.vif = bus; a.fill(FLAT);
     h = new; h.peer = h; h.vif = bus; h.fill(FLAT);
     p4 = new; p4.vif = bus;

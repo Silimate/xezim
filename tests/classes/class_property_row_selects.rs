@@ -32,7 +32,7 @@ fn run(name: &str, env: &[(&str, &str)]) -> (String, String) {
 fn passes(env: &[(&str, &str)]) {
     for (name, checks) in [
         ("class_property_row_selects", 17408),
-        ("class_property_row_operands", 1184),
+        ("class_property_row_operands", 1376),
     ] {
         let (stdout, _) = run(name, env);
         assert!(
@@ -65,9 +65,8 @@ fn packed_property_selects_when_interpreted() {
 const SITES: &[(&str, &str)] = &[("XEZIM_METHOD_TIER", "0"), ("XEZIM_FALLBACK_SITES", "1")];
 
 /// A reference model that fetches operands bit by bit spends its time here,
-/// so the reads through `this` stay compiled. Only a run of whole elements
-/// (`v[2:1]`, `v[r+:2]`) is left to the interpreter. Methods of a class below
-/// the top are not compiled.
+/// so the reads through `this` stay compiled, runs of whole rows (`v[2:1]`,
+/// `v[r+:2]`) among them. Methods of a class below the top are not compiled.
 #[test]
 fn packed_property_selects_through_this_compile() {
     let (_, stderr) = run("class_property_row_selects", SITES);
@@ -79,8 +78,7 @@ fn packed_property_selects_through_this_compile() {
         assert!(
             !line.contains(".read_this")
                 || line.contains("scope=u.sub_")
-                || line.contains("runs-compiled")
-                || line.contains("range_sel_member_elements"),
+                || line.contains("runs-compiled"),
             "{line}"
         );
     }
@@ -92,7 +90,12 @@ fn packed_property_selects_through_this_compile() {
 #[test]
 fn selects_that_count_from_zero_compile() {
     let (_, stderr) = run("class_property_row_operands", SITES);
-    for method in ["param.selects", "heir.rows_this", "heir.signed_this"] {
+    for method in [
+        "param.selects",
+        "heir.rows_this",
+        "heir.signed_this",
+        "heir.runs_this",
+    ] {
         let scope = format!("scope={method}");
         let lines: Vec<_> = stderr.lines().filter(|l| l.contains(&scope)).collect();
         assert!(

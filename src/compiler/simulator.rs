@@ -2123,9 +2123,8 @@ pub struct Simulator {
     /// §9.4.2.3/§14.13: clocking-event waiters (`@(cb iff g)`) whose edge
     /// fired this slot but whose `iff` guard is judged only once the block
     /// has sampled — the clocking event, and so its guard, occurs after the
-    /// clockvars update. Each entry holds the waiter and the guard of the
-    /// term that fired; see `resolve_deferred_clocking_guards`.
-    deferred_clocking_guarded: PidIndexedVec<(EventWaiter, Rc<Expression>)>,
+    /// clockvars update. See `resolve_deferred_clocking_guards`.
+    deferred_clocking_guarded: PidIndexedVec<HeldClockingWaiter>,
     /// LRM §4.4 "reactive region" — drained AFTER the observed region
     /// has fired and BEFORE the postponed region runs. In a strict LRM
     /// implementation this hosts `program`-block procedural code so a

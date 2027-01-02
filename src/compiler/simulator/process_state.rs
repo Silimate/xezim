@@ -53,6 +53,14 @@ impl<T> PidVec<T> {
         entry
     }
 
+    /// Put `entry` in the place of entry `index`, which is returned.
+    pub(crate) fn replace(&mut self, index: usize, entry: (usize, T)) -> (usize, T) {
+        *self.counts.entry(entry.0).or_insert(0) += 1;
+        let old = std::mem::replace(&mut self.items[index], entry);
+        Self::forget(&mut self.counts, old.0);
+        old
+    }
+
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&(usize, T)) -> bool) {
         let counts = &mut self.counts;
         self.items.retain(|entry| {
@@ -81,6 +89,24 @@ impl<T> PidVec<T> {
             }
         }
         taken
+    }
+
+    /// Move the last `places.len()` entries forward, in order: entry `k` of
+    /// them goes behind the first `places[k]` of the others. `places` ascends.
+    pub(crate) fn merge_tail(&mut self, places: &[usize]) {
+        let from = self.items.len().saturating_sub(places.len());
+        if places.first().is_none_or(|&p| p >= from) {
+            return;
+        }
+        let tail = self.items.split_off(from);
+        let mut head = std::mem::take(&mut self.items).into_iter();
+        self.items.reserve(from + tail.len());
+        for (entry, &place) in tail.into_iter().zip(places) {
+            let before = place.saturating_sub(from - head.len());
+            self.items.extend(head.by_ref().take(before));
+            self.items.push(entry);
+        }
+        self.items.extend(head);
     }
 
     pub(crate) fn extend(&mut self, entries: impl IntoIterator<Item = (usize, T)>) {
@@ -246,10 +272,22 @@ impl WaiterPid for AwaitWaiter {
     }
 }
 
-impl WaiterPid for (EventWaiter, Rc<Expression>) {
+/// A clocking-event waiter whose `iff` guard is still to be judged.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct HeldClockingWaiter {
+    pub(super) waiter: EventWaiter,
+    /// The guard of the term that fired.
+    pub(super) guard: Rc<Expression>,
+    /// Its sequence number, if it was parked.
+    pub(super) seq: Option<u64>,
+    /// How many of `deferred_clocking_conts` are before it.
+    pub(super) place: usize,
+}
+
+impl WaiterPid for HeldClockingWaiter {
     #[inline]
     fn waiter_pid(&self) -> usize {
-        self.0.pid
+        self.waiter.pid
     }
 }
 

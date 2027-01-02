@@ -67,6 +67,9 @@ impl SigWatchers {
     /// that never is, drop them once they outnumber the rest.
     fn purge(&mut self, entries: &BTreeMap<u64, ParkedWaiter>) {
         if self.seqs.len() >= 16 && self.seqs.len() > 2 * self.live as usize {
+            // One that came back (`park_event_waiter_at`) is listed twice.
+            self.seqs.sort();
+            self.seqs.dedup();
             self.seqs.retain(|q| entries.contains_key(q));
         }
     }
@@ -391,10 +394,11 @@ impl EventWaiters {
         }
     }
 
-    /// Park `w`; `class` as `Simulator::waiter_class` judged it.
-    fn insert(&mut self, w: EventWaiter, class: WaiterClass, nsig: usize) -> u64 {
-        let seq = self.next;
-        self.next += 1;
+    /// Park `w`, in the place `at` it had before if given; `class` as
+    /// `Simulator::waiter_class` judged it.
+    fn insert(&mut self, w: EventWaiter, class: WaiterClass, nsig: usize, at: Option<u64>) -> u64 {
+        let seq = at.unwrap_or(self.next);
+        self.next = self.next.max(seq + 1);
         if !is_intra_nba_pid(w.pid) {
             *self.by_pid.entry(w.pid).or_default() += 1;
         }
@@ -569,7 +573,7 @@ impl<'de> serde::Deserialize<'de> for EventWaiters {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut waiters = Self::default();
         for w in Vec::<EventWaiter>::deserialize(d)? {
-            waiters.insert(w, WaiterClass::Unhooked, 0);
+            waiters.insert(w, WaiterClass::Unhooked, 0, None);
         }
         waiters.scan_all = true;
         Ok(waiters)
@@ -764,11 +768,17 @@ impl Simulator {
 
     /// Park `w` on its event control.
     pub(super) fn park_event_waiter(&mut self, w: EventWaiter) {
+        self.park_event_waiter_at(w, None);
+    }
+
+    /// `park_event_waiter`, in the place `at` the waiter had before if given.
+    /// Returns its sequence number.
+    pub(super) fn park_event_waiter_at(&mut self, w: EventWaiter, at: Option<u64>) -> u64 {
         let class = self.waiter_class(&w);
         let nsig = self.signal_table.len();
-        let seq = self.event_waiters.insert(w, class, nsig);
+        let seq = self.event_waiters.insert(w, class, nsig, at);
         if class != WaiterClass::Indexed {
-            return;
+            return seq;
         }
         // An indexed waiter is skipped until one of its signals is written,
         // which is only right from a baseline that is the current value.
@@ -784,6 +794,7 @@ impl Simulator {
         for id in stale {
             self.event_waiters.queue_drain(id);
         }
+        seq
     }
 
     /// Examine one parked waiter for a drain and account for its leaving

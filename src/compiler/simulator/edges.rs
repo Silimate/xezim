@@ -666,7 +666,7 @@ impl Simulator {
             }
         }
         if deferred_ix != usize::MAX {
-            self.hold_clocking_guard(waiter, deferred_ix);
+            self.hold_clocking_guard(seq, waiter, deferred_ix);
             if let Some(h) = saved_hint {
                 *self.name_resolve_hint.borrow_mut() = h;
             }

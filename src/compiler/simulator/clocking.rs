@@ -1326,12 +1326,15 @@ impl Simulator {
     /// The clocking event occurs after the block samples, so the guard reads
     /// this edge's clockvars (and post-NBA design state). A true guard
     /// resumes the waiter with the other clocking continuations; a false one
-    /// re-arms it for the block's next clocking event.
+    /// re-arms it for the block's next clocking event. With `wake_fifo` both
+    /// keep the waiter's place, as if its guard had been judged at the edge.
     #[cold]
     #[inline(never)]
     pub(super) fn resolve_deferred_clocking_guards(&mut self) {
         let pending = std::mem::take(&mut self.deferred_clocking_guarded);
-        for (mut waiter, g) in pending {
+        let mut places = Vec::new();
+        for held in pending {
+            let (mut waiter, g) = (held.waiter, held.guard);
             // A prior guard can call a function that kills another waiter
             // already extracted into this batch. Do not evaluate or re-arm it.
             if self.killed_pids.contains(&waiter.pid) {
@@ -1357,6 +1360,7 @@ impl Simulator {
             if ok && waiter.remaining_events <= 1 {
                 let cont = std::mem::replace(&mut waiter.continuation, ProcCont::empty());
                 self.deferred_clocking_conts.push((waiter.pid, cont));
+                places.push(held.place);
             } else {
                 if ok {
                     waiter.remaining_events -= 1;
@@ -1377,19 +1381,21 @@ impl Simulator {
                 if waiter.value_ctx.is_some() {
                     self.rebase_value_terms(&mut waiter);
                 }
-                self.park_event_waiter(waiter);
+                let at = held.seq.filter(|_| self.wake_fifo);
+                let seq = self.park_event_waiter_at(waiter, at);
                 // An event used up: see `examine_event_waiter`.
-                if ok
-                    && self.wake_fifo
-                    && let Some(seq) = self.event_waiters.last_seq()
-                {
+                if ok && self.wake_fifo {
                     let turn = ProcCont::renew_waiter(seq);
                     self.deferred_clocking_conts.push((RENEW_PID, turn));
+                    places.push(held.place);
                 }
             }
             if let Some(h) = saved_hint {
                 *self.name_resolve_hint.borrow_mut() = h;
             }
+        }
+        if self.wake_fifo {
+            self.deferred_clocking_conts.merge_tail(&places);
         }
     }
 
@@ -1398,14 +1404,14 @@ impl Simulator {
     /// `resolve_deferred_clocking_guards` judges it.
     #[cold]
     #[inline(never)]
-    pub(super) fn hold_clocking_guard(&mut self, waiter: &mut EventWaiter, ix: usize) {
+    pub(super) fn hold_clocking_guard(&mut self, seq: u64, waiter: &mut EventWaiter, ix: usize) {
         let Some(g) = waiter.resolved_sensitivities[ix].iff.clone() else {
             return;
         };
         let cont = std::mem::replace(&mut waiter.continuation, ProcCont::empty());
         let mut held = waiter.clone();
         held.continuation = cont;
-        self.deferred_clocking_guarded.push((held, g));
+        self.push_held_clocking_waiter(held, g, Some(seq));
     }
 
     /// A clocking-event wait reached after its block's edge in the same
@@ -1430,9 +1436,35 @@ impl Simulator {
     #[cold]
     pub(super) fn park_clocking_guard(&mut self, w: EventWaiter) {
         match w.resolved_sensitivities.iter().find_map(|t| t.iff.clone()) {
-            Some(g) => self.deferred_clocking_guarded.push((w, g)),
+            Some(g) => self.push_held_clocking_waiter(w, g, None),
             None => self.park_event_waiter(w),
         }
+    }
+
+    fn push_held_clocking_waiter(
+        &mut self,
+        waiter: EventWaiter,
+        guard: Rc<Expression>,
+        seq: Option<u64>,
+    ) {
+        let place = self.deferred_clocking_conts.len();
+        self.deferred_clocking_guarded.push(HeldClockingWaiter {
+            waiter,
+            guard,
+            seq,
+            place,
+        });
+    }
+
+    /// Take entry `ix` out of `deferred_clocking_conts`. With `wake_fifo` a
+    /// turn of no waiter stays for it: the guarded waiters behind it count the
+    /// entries before them, also while their guards are judged.
+    pub(super) fn remove_deferred_clocking_cont(&mut self, ix: usize) -> ProcCont {
+        if !self.wake_fifo {
+            return self.deferred_clocking_conts.remove(ix).1;
+        }
+        let none = (RENEW_PID, ProcCont::empty());
+        self.deferred_clocking_conts.replace(ix, none).1
     }
 
     /// Resume the clocking-event waiters (`@(cb)` / `##N`) that fired this slot,
@@ -1465,6 +1497,9 @@ impl Simulator {
         let mut ran_any = false;
         while !self.deferred_clocking_conts.is_empty() {
             let conts = std::mem::take(&mut self.deferred_clocking_conts);
+            for h in self.deferred_clocking_guarded.iter_mut() {
+                h.place = 0;
+            }
             for (pid, stmts) in conts {
                 if self.finished {
                     break;

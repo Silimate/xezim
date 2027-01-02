@@ -505,6 +505,11 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 **Performance**
 
+* A long block is compiled to its end. A block has 65,536 temporaries, and the
+  statements after the one that took the last ran in the interpreter. Such a
+  block is now compiled once more, and from 1,024 on a statement uses those of
+  the finished ones again. `XEZIM_REG_REUSE_FROM` sets a limit from which every
+  block does so.
 * A function of the top module that reads an integer or vector parameter of
   the module is compiled (§6.20, §23.9). Every call of it ran in the
   interpreter, also from a compiled block; only in an instance below the top

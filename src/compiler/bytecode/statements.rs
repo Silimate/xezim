@@ -63,7 +63,48 @@ impl<'a> BytecodeCompiler<'a> {
             && self.signal_name_to_id.contains_key(n)
     }
 
+    /// Compile `stmt`, a whole block or a statement in one. A block that runs
+    /// out of registers is rolled back and compiled once more, now using the
+    /// registers of its finished statements again; every other block keeps one
+    /// register per value. A statement of an inlined function (§13.4) is no
+    /// block: below a continuous assignment, which compiles as an expression,
+    /// each one would copy the whole state.
     pub fn compile_stmt(&mut self, stmt: &Statement) -> bool {
+        if self.in_block
+            || self.method_mode
+            || self.reuse_from.is_some()
+            || !self.inlining_stack.is_empty()
+        {
+            return self.compile_stmt_or_fallback(stmt);
+        }
+        // A failed try leaves names, kinds and waits behind, so the second one
+        // starts from a copy of the whole state.
+        let before = self.clone();
+        self.in_block = true;
+        let ok = self.compile_stmt_or_fallback(stmt);
+        self.in_block = false;
+        if !self.ran_out {
+            // This try counts, so print what it left to the interpreter.
+            for line in std::mem::take(&mut self.held_trace) {
+                eprintln!("{line}");
+            }
+            return ok;
+        }
+        *self = before;
+        self.reuse_from = Some(REUSE_REGISTERS_FROM);
+        self.compile_stmt_or_fallback(stmt)
+    }
+
+    /// Whether the first try at the block is over (see `compile_stmt`).
+    fn first_try_ran_out(&self) -> bool {
+        self.in_block && self.ran_out
+    }
+
+    /// Compile `stmt`, or leave it to the interpreter where it may fall back.
+    fn compile_stmt_or_fallback(&mut self, stmt: &Statement) -> bool {
+        if self.first_try_ran_out() {
+            return false;
+        }
         // §6.21: a block-local declaration that SHADOWS a module signal needs
         // the whole enclosing block interpreted as one unit — the AST path
         // pushes a shadow frame for the block's duration, which per-statement
@@ -150,11 +191,23 @@ impl<'a> BytecodeCompiler<'a> {
         if strict_ok && !self.register_overflow && !unresolved {
             self.bail_reason = saved_reason;
             self.register_overflow = saved_overflow;
+            // Nothing after the statement reads its registers, so the next one
+            // may take them again.
+            if self.reuse_from.is_some_and(|from| start_reg >= from)
+                && self.leaves_no_register(stmt)
+            {
+                self.peak_reg = self.peak_reg.max(self.next_reg);
+                self.next_reg = start_reg;
+            }
             return true;
         }
         // A loop that bailed part-way may leave its own patch frames pushed.
         self.loop_break_patches.truncate(loop_depth.0);
         self.loop_continue_patches.truncate(loop_depth.1);
+        // No fallback for want of registers yet: the block is tried again.
+        if self.first_try_ran_out() {
+            return false;
+        }
         if self.register_overflow {
             self.bail("bytecode_register_limit");
         }
@@ -194,6 +247,21 @@ impl<'a> BytecodeCompiler<'a> {
         }
         self.register_overflow = saved_overflow;
         false
+    }
+
+    /// Whether no later code reads a register that `stmt`, now compiled, has
+    /// allocated. That holds for an assignment or a call, and for every
+    /// statement but a declaration in an inlined subroutine, whose locals are
+    /// all automatic there. A method's static locals keep theirs.
+    fn leaves_no_register(&self, stmt: &Statement) -> bool {
+        match stmt.kind {
+            StatementKind::VarDecl { .. } | StatementKind::ParamDecl { .. } => false,
+            _ if self.method_mode => false,
+            StatementKind::BlockingAssign { .. }
+            | StatementKind::NonblockingAssign { .. }
+            | StatementKind::Expr(_) => true,
+            _ => !self.inlining_stack.is_empty(),
+        }
     }
 
     /// Is `lvalue` a module variable of virtual interface type, or an element

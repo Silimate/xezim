@@ -4900,9 +4900,13 @@ impl<'a> TsLoweringState<'a> {
                     xc_live.push(*d);
                     continue;
                 }
+                // §11.8.1: the copy keeps the sign. `d` may be `s` itself once
+                // registers are used again, and `def!` clears what is known
+                // of `d`: read the source first.
+                let (s_sg, s_rc) = (sg[*s as usize], rc[*s as usize]);
                 def!(rw, *d, w);
-                sg[*d as usize] = sg[*s as usize];
-                rc[*d as usize] = rc[*s as usize];
+                sg[*d as usize] = s_sg;
+                rc[*d as usize] = s_rc;
                 let (d, s) = (*d as u16, *s as u16);
                 out.push(if w > 64 {
                     TsInsn::WOr { d, a: s, b: s }
@@ -4937,8 +4941,10 @@ impl<'a> TsLoweringState<'a> {
                 if wa > 512 {
                     gate!("select >512b");
                 }
+                // Before `def!`: `d` may be one of the branches (see `Move`).
+                let both_sg = sg[*a as usize] && sg[*b as usize];
                 def!(rw, *d, wa);
-                sg[*d as usize] = sg[*a as usize] && sg[*b as usize];
+                sg[*d as usize] = both_sg;
                 let (d, c, a, b) = (*d as u16, *c as u16, *a as u16, *b as u16);
                 out.push(if wa > 64 {
                     TsInsn::WSel { d, c, a, b }
@@ -7281,8 +7287,9 @@ impl<'a> TsLoweringState<'a> {
                 if r.has_xz() {
                     gate!("power x/z result");
                 }
+                // `base` holds the sign: `d` may be `a` (see `Move`).
                 def!(rw, *d, wa);
-                sg[*d as usize] = sg[*a as usize];
+                sg[*d as usize] = base.is_signed;
                 let v = r.to_u64().unwrap_or(0) & ts_mask(wa);
                 rc[*d as usize] = Some(v);
                 out.push(TsInsn::Const { d: *d as u16, v });

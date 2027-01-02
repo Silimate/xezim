@@ -216,18 +216,19 @@ pub(crate) struct FnFacts {
 /// counter and falls back before an ID would overflow this representation.
 pub type RegId = u16;
 
-/// A block with more registers than this uses those of its finished statements
-/// again (`leaves_no_register`): a long block had the rest of its statements
-/// interpreted for want of registers, and each run touched all of its frame.
-/// Smaller blocks don't: a value that stays in a register of its own is what
-/// the peephole passes look for. `XEZIM_REG_REUSE_FROM` sets another limit.
-pub(super) fn reuse_registers_from() -> u32 {
-    static FROM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+/// From this many registers on, a block that ran out of them uses those of its
+/// finished statements again (`leaves_no_register`).
+pub(super) const REUSE_REGISTERS_FROM: u32 = 1 << 10;
+
+/// `XEZIM_REG_REUSE_FROM`: every block uses registers again from here on.
+/// Without it, only a block that ran out of them does (`compile_stmt`): the
+/// peephole passes, the two-state code and the arming of single array elements
+/// look for a value that stays in a register of its own.
+fn reuse_registers_always_from() -> Option<u32> {
+    static FROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *FROM.get_or_init(|| {
-        std::env::var("XEZIM_REG_REUSE_FROM")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1 << 10)
+        let from = std::env::var("XEZIM_REG_REUSE_FROM").ok();
+        from.and_then(|v| v.parse().ok())
     })
 }
 
@@ -832,11 +833,21 @@ fn with_dotted<R>(scope: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
     })
 }
 
+#[derive(Clone)]
 pub struct BytecodeCompiler<'a> {
     insns: Vec<Insn>,
     next_reg: u32,
     /// The registers in use before `next_reg` was last set back for reuse.
     peak_reg: u32,
+    /// The number of registers from which finished statements give theirs
+    /// back; `None` until the block has run out of registers.
+    reuse_from: Option<u32>,
+    /// Set by the first allocation that finds no register left.
+    ran_out: bool,
+    /// Inside `compile_stmt`, so that the next call is not the block's own.
+    in_block: bool,
+    /// The fallback sites of a block's first try, printed when it stands.
+    held_trace: Vec<String>,
     register_overflow: bool,
     /// §11.5.1, §11.6.1: set when `infer_lhs_width` met a part-select
     /// target whose bounds it could not fold. The assignment's context width
@@ -1625,6 +1636,10 @@ impl<'a> BytecodeCompiler<'a> {
             insns: Vec::with_capacity(64),
             next_reg: 0,
             peak_reg: 0,
+            reuse_from: reuse_registers_always_from(),
+            ran_out: false,
+            in_block: false,
+            held_trace: Vec::new(),
             register_overflow: false,
             lhs_width_unresolved: std::cell::Cell::new(false),
             members_as_int: std::cell::Cell::new(false),
@@ -2252,6 +2267,7 @@ impl<'a> BytecodeCompiler<'a> {
     fn alloc_reg(&mut self) -> RegId {
         let Ok(r) = RegId::try_from(self.next_reg) else {
             self.register_overflow = true;
+            self.ran_out = true;
             return 0;
         };
         self.next_reg += 1;

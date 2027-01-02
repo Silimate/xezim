@@ -464,10 +464,10 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 **Performance**
 
 * A long block is compiled to its end. A block has 65,536 temporaries, and the
-  statements after the one that took the last ran in the interpreter. From
-  1,024 on, a statement uses those of the finished ones again, which also keeps
-  the memory of a run of the block small. `XEZIM_REG_REUSE_FROM` sets another
-  limit.
+  statements after the one that took the last ran in the interpreter. Such a
+  block is now compiled once more, and from 1,024 on a statement uses those of
+  the finished ones again. `XEZIM_REG_REUSE_FROM` sets a limit from which every
+  block does so.
 * A store to a constant part-select of a local or a function's result
   (`out[92:1] = in[91:0];`) is compiled at any width (§11.5.1). One of more
   than 64 bits left the whole statement that calls the function to the

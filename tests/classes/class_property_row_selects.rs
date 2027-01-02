@@ -8,14 +8,15 @@
 //! packed rows, and indices that are x or out of range (§11.5.1), in classes
 //! of a package, `$unit`, the top and a module below it, with and without a
 //! base class.
+//! `class_property_row_operands.sv` has the same selects as operands, whose
+//! width and sign decide the result of the operator around them (§11.6.1,
+//! §11.8.1), signals of a virtual interface (§25.9), classes with parameters
+//! (§8.25), static properties, and elements of nested arrays and queues.
 
 use std::process::Command;
 
-fn run(env: &[(&str, &str)]) -> (String, String) {
-    let fixture = format!(
-        "{}/tests/classes/class_property_row_selects.sv",
-        env!("CARGO_MANIFEST_DIR")
-    );
+fn run(name: &str, env: &[(&str, &str)]) -> (String, String) {
+    let fixture = format!("{}/tests/classes/{name}.sv", env!("CARGO_MANIFEST_DIR"));
     let output = Command::new(env!("CARGO_BIN_EXE_xezim"))
         .env_remove("XEZIM_METHOD_CACHE")
         .envs(env.iter().copied())
@@ -29,11 +30,16 @@ fn run(env: &[(&str, &str)]) -> (String, String) {
 }
 
 fn passes(env: &[(&str, &str)]) {
-    let (stdout, _) = run(env);
-    assert!(
-        stdout.contains("DONE: 17408 checks, 0 errors"),
-        "{env:?}:\n{stdout}"
-    );
+    for (name, checks) in [
+        ("class_property_row_selects", 17408),
+        ("class_property_row_operands", 1184),
+    ] {
+        let (stdout, _) = run(name, env);
+        assert!(
+            stdout.contains(&format!("DONE: {checks} checks, 0 errors")),
+            "{name} {env:?}:\n{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -56,13 +62,15 @@ fn packed_property_selects_when_interpreted() {
     passes(&[("XEZIM_COMPILE_METHODS", "0")]);
 }
 
+const SITES: &[(&str, &str)] = &[("XEZIM_METHOD_TIER", "0"), ("XEZIM_FALLBACK_SITES", "1")];
+
 /// A reference model that fetches operands bit by bit spends its time here,
 /// so the reads through `this` stay compiled. Only a run of whole elements
 /// (`v[2:1]`, `v[r+:2]`) is left to the interpreter. Methods of a class below
 /// the top are not compiled.
 #[test]
 fn packed_property_selects_through_this_compile() {
-    let (_, stderr) = run(&[("XEZIM_METHOD_TIER", "0"), ("XEZIM_FALLBACK_SITES", "1")]);
+    let (_, stderr) = run("class_property_row_selects", SITES);
     assert!(
         stderr.contains("runs-compiled scope=unit_derived.read_this"),
         "{stderr}"
@@ -74,6 +82,22 @@ fn packed_property_selects_through_this_compile() {
                 || line.contains("runs-compiled")
                 || line.contains("range_sel_member_elements"),
             "{line}"
+        );
+    }
+}
+
+/// A select that needs no dimensions (one range that counts from 0, a signal
+/// of an interface, a property of a class with parameters) is not left to the
+/// interpreter because the dimensions of other properties are not known.
+#[test]
+fn selects_that_count_from_zero_compile() {
+    let (_, stderr) = run("class_property_row_operands", SITES);
+    for method in ["param.selects", "heir.rows_this", "heir.signed_this"] {
+        let scope = format!("scope={method}");
+        let lines: Vec<_> = stderr.lines().filter(|l| l.contains(&scope)).collect();
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| l.contains("runs-compiled")),
+            "{method}: {lines:#?}"
         );
     }
 }

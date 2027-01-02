@@ -450,9 +450,12 @@ const INTRA_RELEASE_MARKER: &str = "$__xz_intra_release";
 const INTRA_NBA_PID: usize = usize::MAX;
 const INTRA_NBA_PID_MIN: usize = usize::MAX - (1 << 30);
 /// Sentinel pid, next to those, of a turn `EventWaiters::renew` takes among
-/// the processes one event woke.
+/// the processes one event woke. It is no process: the turn only moves a
+/// counted waiter (`repeat (n) @(...)`) that used up an event to its new place.
 const RENEW_PID: usize = INTRA_NBA_PID_MIN - 1;
 
+/// A pid that stands for no process: one of those above, `RENEW_PID` included,
+/// so that nothing keeps per-process state for it.
 #[inline]
 pub(super) fn is_intra_nba_pid(pid: usize) -> bool {
     pid >= RENEW_PID

@@ -2389,6 +2389,7 @@ impl Simulator {
     #[inline]
     pub(super) fn sig_insert(&mut self, name: String, val: Value) -> Option<Value> {
         if self.has_static_class_arrays
+            && name.as_bytes().contains(&b':')
             && let Some(scope_end) = name.rfind("::")
             && let Some(index_start) = name[scope_end..].find('[')
         {
@@ -3056,7 +3057,9 @@ impl Simulator {
     /// When `clear_default` is `true` (e.g. `aa = '{...}` overwrite, §7.9.11),
     /// also clears `evaluated_default`, `module.assoc_defaults`, and `class_assoc_defaults`.
     /// When `clear_default` is `false` (`aa.delete()`), keeps `evaluated_default` per SV semantics.
-    pub(super) fn assoc_clear(&mut self, name: &str, clear_default: bool) {
+    /// Returns whether it woke the readers of the array. After a `false`, a caller that fills
+    /// the array again wakes them itself, once (§9.2.2.2.1).
+    pub(super) fn assoc_clear(&mut self, name: &str, clear_default: bool) -> bool {
         let prefix = Self::name_with_suffix(name, "[");
         if !self.queue_elem_ids.is_empty() {
             let affected: Vec<String> = self
@@ -3071,7 +3074,10 @@ impl Simulator {
         }
         // Wake implicit readers of num(), exists() and element values only
         // when the delete removes entries. Empty deletes must settle.
-        if self.assoc_table(name).is_some_and(|t| !t.entries.is_empty()) {
+        let had_entries = self
+            .assoc_table(name)
+            .is_some_and(|t| !t.entries.is_empty());
+        if had_entries {
             self.touch_queue(name);
         }
         let compound_prefixes: Vec<String> = if let Some(table) = self.assoc_table_mut(name) {
@@ -3108,7 +3114,7 @@ impl Simulator {
                     self.assoc_delete_compound_prefix(&p);
                 }
             }
-            return;
+            return had_entries;
         }
         for p in compound_prefixes {
             self.assoc_delete_compound_prefix(&p);
@@ -3124,6 +3130,7 @@ impl Simulator {
             .associative_arrays
             .retain(|k, _| !k.starts_with(&prefix));
         self.assoc_tables.retain(|k, _| !k.starts_with(&prefix));
+        had_entries
     }
 
     /// Number of populated top-level keys in associative array `name` (`O(1)` via `BTreeMap`).

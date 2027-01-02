@@ -2767,8 +2767,11 @@ impl Simulator {
                 // §23.6: keep an absolute top-level access absolute after
                 // resolving its declaration; a later scope hint must not
                 // redirect the storage lookup to a same-named child variable.
+                // §8.23: a class's static is not below the top module.
                 let storage = if !is_assoc
                     && !name.contains('.')
+                    && !name.contains("::")
+                    && !self.names_class_static(expr)
                     && (h.root.is_some() || h.path.len() > 1)
                     && self.name_resolve_hint.borrow().is_some()
                 {
@@ -3519,6 +3522,13 @@ impl Simulator {
             return None;
         }
         if access.invalid {
+            // §7.10.1: the caller appends the element just past the end of a
+            // class's static queue (`c::q[c::q.size()] = v`).
+            if let ExprKind::Index { expr: base, .. } = &expr.kind
+                && self.names_class_static(base)
+            {
+                return None;
+            }
             return Some(false);
         }
         if partial.as_ref().is_some_and(|p| p.is_empty()) {

@@ -81,6 +81,14 @@ impl Simulator {
             let static_member_dt = name.rsplit_once("::").and_then(|(head, member)| {
                 let mut cur = head.split_once('#').map(|(c, _)| c).unwrap_or(head);
                 let member = member.split('[').next().unwrap_or(member);
+                // §8.25: the type of a specialization's own store comes first.
+                if let Some(dt) = self
+                    .module
+                    .var_decl_types
+                    .get(&name[..head.len() + 2 + member.len()])
+                {
+                    return Some(dt);
+                }
                 for _ in 0..32 {
                     let cd = self.module.classes.get(cur)?;
                     if let Some(dt) = cd.property_types.get(member) {
@@ -4147,7 +4155,7 @@ impl Simulator {
         // A queue/dynamic-array ELEMENT (or element member) lives only in the
         // runtime map — mark the queue's `.size` comb proxy dirty so readers
         // re-fire (see Simulator::new).
-        if let Some(base) = name.find('[').map(|i| &name[..i]) {
+        if let Some(base) = Self::elem_store(name) {
             if !base.is_empty()
                 && (self.has_dynamic_array(base)
                     || self.has_assoc_entry(base))
@@ -4199,6 +4207,43 @@ impl Simulator {
         self.sig_insert(name.to_string(), val);
     }
 
+    /// The collection that the element `name` (`q[2]`, `C#8::m[k].f`) belongs
+    /// to: the text before its first select, or None without one. A range in
+    /// the arguments of a specialization (`C#bit [7:0]::m[2]`) is no select:
+    /// `::` or another argument follows it.
+    pub(super) fn elem_store(name: &str) -> Option<&str> {
+        let first = name.find('[')?;
+        let head = &name[..first];
+        if !head.contains('#') || head.starts_with(|c: char| c.is_ascii_digit() || c == '@') {
+            return Some(head);
+        }
+        // `open` is the start of the latest run of adjacent brackets. The run
+        // that ends the name, or that a member follows, holds the selects.
+        let (mut open, mut depth) = (first, 0usize);
+        for (i, c) in name.char_indices().skip_while(|&(i, _)| i < first) {
+            match c {
+                '[' => {
+                    if depth == 0 && !name[..i].ends_with(']') {
+                        open = i;
+                    }
+                    depth += 1;
+                }
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    let rest = &name[i + 1..];
+                    if depth == 0
+                        && (rest.is_empty() || rest.starts_with('.'))
+                        && name[..open].contains("::")
+                    {
+                        return Some(&name[..open]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(head)
+    }
+
     /// The array and the label that the first select of the cell name `name`
     /// gives (`1#sa[3].f`: `1#sa`, 3). The key of a specialization can hold a
     /// `[` itself (`P#logic [7:0]::S[1]`).
@@ -4241,7 +4286,7 @@ impl Simulator {
     /// collection's size proxy, which is what a variable-index reader of the
     /// collection depends on.
     pub(super) fn touch_elem_base(&mut self, name: &str) {
-        if let Some(base) = name.find('[').map(|i| &name[..i]) {
+        if let Some(base) = Self::elem_store(name) {
             if !base.is_empty()
                 && (self.has_dynamic_array(base)
                     || self.has_assoc_entry(base))
@@ -4483,10 +4528,20 @@ impl Simulator {
             .and_then(|(shape, depth)| shape.queue_max_size_at(depth))
     }
 
-    /// Check a sequence element write before touching its backing store. Queues
-    /// append only at their current size (IEEE 1800-2023 §7.10.1).
+    /// Check a sequence element write before touching its backing store: the
+    /// element `index` selects, or `None` when the write does nothing. Queues
+    /// append only at their current size (IEEE 1800-2023 §7.10.1); a dynamic
+    /// array changes size only through `new[]`, a whole assignment or a method
+    /// (§7.4.6, §7.5).
     pub(super) fn prepare_sequence_write(&mut self, name: &str, index: &Value) -> Option<i64> {
-        let i = index.to_index();
+        self.prepare_sequence_index(name, index.to_index())
+    }
+
+    /// [`Self::prepare_sequence_write`] of an index already evaluated, `None`
+    /// for one with x or z bits. Returns the index to write, after an append
+    /// has grown a queue, or None for a write to be ignored: outside a dynamic
+    /// array, past the end of a queue, or past its bound.
+    pub(super) fn prepare_sequence_index(&mut self, name: &str, i: Option<i64>) -> Option<i64> {
         let size = self.get_queue_size(name);
         if i.is_some_and(|i| i >= 0 && (i as u64) < size) {
             return i;
@@ -4504,10 +4559,10 @@ impl Simulator {
         }
         // §7.4.6, §7.5: element writes never allocate a dynamic array.
         // Only a queue may append at its current size (§7.10.1).
-        if self.has_dynamic_array(name) {
+        if self.is_dynamic_store(name) {
             return None;
         }
-        // Other sequence stores retain their existing assignment behavior.
+        // A store with no declared shape keeps its assignment behavior.
         if let Some(i) = i && i >= 0 {
             self.set_queue_size(name, i as u64 + 1);
         }
@@ -4533,6 +4588,11 @@ impl Simulator {
                 self.module.classes.get(owner.split('#').next().unwrap_or(owner))
                     .is_some_and(|cd| cd.queue_property_names.contains(member))
             })
+    }
+
+    /// Whether `name` is a dynamic array (`int d[]`), a row of one included.
+    fn is_dynamic_store(&self, name: &str) -> bool {
+        self.has_dynamic_array(name) || matches!(self.declared_dim(name), Some(Dim::Dyn))
     }
 
     pub(super) fn warn_invalid_queue_write(&self, name: &str, index: Option<i64>, size: u64) {
@@ -4651,12 +4711,40 @@ impl Simulator {
             }
         }
         self.sig_insert(key, Self::int_count(size));
+        if size != old_size {
+            self.touch_static_coll(obj_name);
+        }
+    }
+
+    /// §9.2.2.2.1, §8.9: run the blocks and assignments that read the static
+    /// collection of a class that `store` is or belongs to, after a change of
+    /// it. They depend on its proxy signal (see `static_coll_read_key`), which
+    /// exists only if there are any.
+    fn touch_static_coll(&mut self, store: &str) {
+        if self.module.classes.is_empty() || store.starts_with(|c: char| c.is_ascii_digit()) {
+            return;
+        }
+        // The key of a specialization can hold a range (`C#logic [3:0]::q`).
+        let member_at = store.rfind("::").map_or(0, |at| at + 2);
+        let member_end = store[member_at..]
+            .find('[')
+            .unwrap_or(store.len() - member_at);
+        let member = &store[member_at..member_at + member_end];
+        if !self.class_member_names().static_or_param.contains(member) {
+            return;
+        }
+        let proxy = format!("{STATIC_PROXY_PREFIX}{}", &store[..member_at + member_end]);
+        if let Some(&id) = self.signal_name_to_id.get(proxy.as_str()) {
+            self.mark_dirty_id(id);
+            self.dirty_any = true;
+        }
     }
 
     /// Mark a queue's `.size` proxy dirty WITHOUT changing the size — used by
     /// element-level mutations (`q[i] = v`, `q[i].member = v`) so comb readers
     /// of the queue re-evaluate.
     pub(super) fn touch_queue(&mut self, obj_name: &str) {
+        self.touch_static_coll(obj_name);
         let key = Self::name_with_suffix(obj_name, ".size");
         if let Some(&id) = self.signal_name_to_id.get(key.as_str()) {
             self.mark_proxy_dirty(id);

@@ -589,7 +589,7 @@ impl Simulator {
                         && (self.has_dynamic_array(&cont)
                             || self.has_array_entry(&cont)
                             || self.has_assoc_entry(&cont))
-                        && self.this_stack.last().copied().flatten().is_some())
+                        && self.in_class_method())
                     .then(|| self.instance_assoc_member(&cont))
                     .flatten();
                     if let Some(sc) = member_store {

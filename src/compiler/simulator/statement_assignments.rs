@@ -1370,25 +1370,9 @@ impl Simulator {
                 return None;
             }
             self.call_return_type(func)
-                .or_else(|| self.static_call_return_type(func))?
+                .or_else(|| self.scoped_call_return_type(func))?
         };
         Some(self.eval_ret_collection(arg, data_type))
-    }
-
-    /// §8.10: the declared return type of a static method called through
-    /// its class, `C::f()`, which `call_return_type` (resolving a receiver
-    /// object) does not answer.
-    fn static_call_return_type(&self, func: &Expression) -> Option<DataType> {
-        let ExprKind::Ident(h) = &func.kind else {
-            return None;
-        };
-        let [cls, m] = h.path.as_slice() else {
-            return None;
-        };
-        if !self.module.classes.contains_key(&cls.name.name) {
-            return None;
-        }
-        self.class_method_return_type(&cls.name.name, &m.name.name)
     }
 
     fn eval_ret_collection(&mut self, arg: &Expression, data_type: DataType) -> Option<String> {
@@ -1981,7 +1965,7 @@ impl Simulator {
         } else {
             return false;
         };
-        let Some((base, _)) = target.split_once('[') else {
+        let Some(base) = Self::elem_store(&target) else {
             return false;
         };
         let assoc_row = if self.is_associative_array(base) {
@@ -1992,7 +1976,11 @@ impl Simulator {
         } else {
             None
         };
-        let queue_index = if self.is_queue_store(base) {
+        // §8.9: also a dynamic array in a class's own store. The paths below
+        // would write `h.d[1]` to a module's variable `d`.
+        let is_sequence =
+            self.is_queue_store(base) || base.contains("::") && self.has_dynamic_array(base);
+        let queue_index = if is_sequence {
             let Some(index) = target[base.len()..].strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse::<i64>().ok())
             else {
@@ -2463,6 +2451,20 @@ impl Simulator {
             self.recv_call_memo.truncate(base);
             return;
         }
+        // §7.4.5, §11.4.11: a row of a collection takes the elements of a cast's
+        // array, or of the one that a conditional selects. The paths below know
+        // rows only as elements of a fixed array.
+        if self.has_coll_rows
+            && matches!(lvalue.kind, ExprKind::Index { .. })
+            && matches!(
+                Self::unparen(rvalue).kind,
+                ExprKind::SystemCall(_) | ExprKind::Conditional { .. }
+            )
+            && self.assign_unpacked_row(lvalue, rvalue)
+        {
+            self.settle_after_proc_write();
+            return;
+        }
         if let ExprKind::SystemCall(bx_system_call) = &rvalue.kind
             && bx_system_call.name == "$__xz_named_cast"
             && self.unpacked_bitstream_cast_assign(stmt, lvalue, &bx_system_call.args)
@@ -2761,6 +2763,13 @@ impl Simulator {
             self.exec_stmt_blocking_assign_body(stmt, &canon, rvalue);
             return;
         }
+        // §26.3: so is `pkg::c_t::d`, for a typedef `c_t`.
+        if self.has_static_class_arrays
+            && let Some(target) = self.pkg_typedef_static_ref(lvalue)
+        {
+            self.exec_stmt_blocking_assign_body(stmt, &target, rvalue);
+            return;
+        }
         // §23.6, §25.9: a virtual-interface variable named hierarchically
         // (`top.vif = a;`) is assigned as its bare name is.
         let hier_lvalue = match &lvalue.kind {
@@ -2896,7 +2905,7 @@ impl Simulator {
             && let Some((shape, depth)) = self.coll_shape_at(&row)
             && depth + 1 == shape.dims.len()
             && matches!(shape.dims[depth], Dim::Assoc(_))
-            && let Some((root, _)) = row.split_once('[')
+            && let Some(root) = Self::elem_store(&row)
             && let Some(ty) = self.class_member_coll_type(root).cloned()
             && let Some(value) = self.eval_in_packed_type(rvalue, &ty)
         {
@@ -2985,8 +2994,10 @@ impl Simulator {
         // nesting and element types kept), then store the captured values.
         // A replicated item with a side effect (`'{2{f()}}`) is captured the
         // same way, so it is evaluated once (§11.4.12.1), not per element.
+        // A class's static collection does that itself, at its element's type.
         if matches!(rvalue.kind, ExprKind::AssignmentPattern(_))
             && (Self::pattern_reads_target(lvalue, rvalue)
+                && !self.static_pattern_evaluates_first(lvalue)
                 || Self::pattern_replicates_effect(rvalue))
         {
             let (saved, release) = self.capture_intra_rhs(lvalue, rvalue, rvalue.span);
@@ -3375,14 +3386,24 @@ impl Simulator {
         // §10.9.1, §10.10, §7.6: a pattern or an unpacked array
         // concatenation written to a row of a multi-dimensional unpacked
         // array, or to an element of a collection of fixed-size arrays,
-        // spreads over the row's elements. Ahead of the packed-target store
-        // below, which took the row for one value.
+        // spreads over the row's elements, and so does an array member of a
+        // structure or an object, written to such an element. Ahead of the
+        // packed-target store below, which took the row for one value.
         if matches!(lvalue.kind, ExprKind::Index { .. })
-            && matches!(
+            && (matches!(
                 self.unpacked_pattern(rvalue).kind,
                 ExprKind::AssignmentPattern(_) | ExprKind::Concatenation(_)
-            )
+            ) || self.has_coll_rows && matches!(rvalue.kind, ExprKind::MemberAccess(_)))
             && self.assign_unpacked_row(lvalue, rvalue)
+        {
+            self.settle_after_proc_write();
+            return;
+        }
+        // §13.4.1: and an array that a call returns to such an element.
+        if self.has_coll_rows
+            && matches!(lvalue.kind, ExprKind::Index { .. })
+            && matches!(rvalue.kind, ExprKind::Call(_))
+            && self.assign_call_to_coll_row(lvalue, rvalue)
         {
             self.settle_after_proc_write();
             return;
@@ -3481,6 +3502,18 @@ impl Simulator {
                 return;
             }
             let target = match &lvalue.kind {
+                // §8.9, §8.25: `h.s` of a static member resolves to the bare
+                // leaf `s`; the object's class and specialization name its store.
+                ExprKind::Ident(lh)
+                    if lh.path.len() > 1
+                        && lh.path.last().is_some_and(|leaf| {
+                            leaf.selects.is_empty() && *self.resolve_hier_name(lh) == leaf.name.name
+                        }) =>
+                {
+                    self.expr_assoc_name(lvalue)
+                        .map(std::borrow::Cow::Owned)
+                        .or_else(|| Some(self.resolve_hier_name(lh)))
+                }
                 ExprKind::Ident(lh) => Some(self.resolve_hier_name(lh)),
                 // `dq[1] = new[n]` on an array-of-dynamic-arrays
                 // class property: the element collection's key.
@@ -4682,8 +4715,11 @@ impl Simulator {
         // scoped store.
         if let ExprKind::Index { expr: base, .. } = &lvalue.kind {
             if let Some(an) = self.expr_assoc_name(base) {
-                // §7.6: a row of a multi-dimensional property is an array.
-                if self.has_array_nd(&an) && self.copy_multi_dim_array(lvalue, rvalue) {
+                // §7.6: a row of a multi-dimensional property is an array, and
+                // so is an element of a collection of fixed-size rows.
+                if (self.has_array_nd(&an) || self.coll_fixed_row_dims(&an).is_some())
+                    && self.copy_multi_dim_array(lvalue, rvalue)
+                {
                     self.settle_after_proc_write();
                     return;
                 }
@@ -5807,17 +5843,21 @@ impl Simulator {
             // is shadowed for the module-scope lookup but is still an
             // unpacked array of the object (`<handle>#q`), or a static
             // collection of its class.
-            let name = (!self.ident_shadowed_by_non_collection(hier))
+            // `c_t::q` is the store its other references use (§8.25).
+            let scoped = (hier.path.len() == 2 && hier.path[1].scoped)
+                .then(|| self.expr_assoc_name(lvalue))
+                .flatten()
+                .filter(|name| self.has_array_entry(name));
+            let name = (scoped.is_none() && !self.ident_shadowed_by_non_collection(hier))
                 .then(|| {
                     let name = self.resolve_hier_name(hier);
                     self.instance_assoc_member(&name)
                         .unwrap_or_else(|| name.into_owned())
                 })
                 .filter(|name| self.has_array_entry(name));
-            let target = name.or_else(|| {
-                self.expr_assoc_name(lvalue).filter(|n| {
-                    self.class_queue_prop(n) || self.has_array_entry(n)
-                })
+            let target = scoped.or(name).or_else(|| {
+                self.expr_assoc_name(lvalue)
+                    .filter(|n| self.class_queue_prop(n) || self.has_array_entry(n))
             });
             if let Some(name) = target {
                 self.assign_unpacked_concat(&name, parts, check_remaining_rows, first_row);
@@ -5983,7 +6023,15 @@ impl Simulator {
         // its `return` statement): copy it into a collection lvalue.
         if matches!(&rvalue.kind, ExprKind::Call(_)) {
             if let Some(src) = self.take_pending_ret_collection() {
-                let dst: Option<std::borrow::Cow<str>> = {
+                // §8.23, §8.25: `c_t::q` or `h.q` is the class's store, not a
+                // variable `q`.
+                let member = matches!(&lvalue.kind, ExprKind::Ident(h) if h.path.len() > 1)
+                    .then(|| self.expr_assoc_name(lvalue))
+                    .flatten()
+                    .filter(|name| !self.is_associative_array(name));
+                let dst: Option<std::borrow::Cow<str>> = if let Some(name) = member {
+                    Some(std::borrow::Cow::Owned(name))
+                } else {
                     let byname = if let ExprKind::Ident(h) = &lvalue.kind {
                         // The LHS may itself be a renamed local dyn
                         // (`byte_array b;` inside an initial/method).

@@ -1102,8 +1102,11 @@ impl Simulator {
         false
     }
 
-    /// The plain identifiers the packed dimensions of `dt` read.
-    fn type_dim_idents(dt: &DataType, depth: u32, out: &mut Vec<String>) {
+    /// Adds to `out`, once each, the plain identifiers that the packed
+    /// dimensions of `dt` read, those of a struct's members and of an enum's
+    /// base included. `depth` counts the nesting; types nested more than 8
+    /// deep are not searched.
+    pub(super) fn type_dim_idents(dt: &DataType, depth: u32, out: &mut Vec<String>) {
         use crate::ast::types::PackedDimension;
         if depth > 8 {
             return;

@@ -231,7 +231,7 @@ impl Simulator {
         let store = if self.is_associative_array(base) {
             match self.instance_assoc_member(base) {
                 Some(st)
-                    if self.this_stack.last().copied().flatten().is_some()
+                    if self.in_class_method()
                         && self.is_associative_array(&st) =>
                 {
                     st
@@ -312,6 +312,11 @@ impl Simulator {
                     // builtin methods and `C#(int)::q[i].m` use, so an
                     // element write `q[k] = s` spreads its members there.
                     if let Some(k) = self.static_method_coll_key(&h.path[0].name.name) {
+                        return Some(k);
+                    }
+                    // And in an object's method, the elements of a collection
+                    // of structs, which are named flat there too.
+                    if let Some(k) = self.object_method_struct_coll_key(&h.path[0].name.name) {
                         return Some(k);
                     }
                 }
@@ -459,7 +464,7 @@ impl Simulator {
                 // element. A write with it is ignored and a read returns the
                 // default, so it names none here (`aa[0]` was named instead).
                 if self.is_associative_array(&base) {
-                    if self.this_stack.last().copied().flatten().is_some()
+                    if self.in_class_method()
                         && let Some(st) = self.instance_assoc_member(&base)
                         && self.is_associative_array(&st)
                     {

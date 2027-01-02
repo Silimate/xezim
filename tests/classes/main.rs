@@ -1003,6 +1003,8 @@ mod plain_class_constants;
 mod static_struct_collection_init;
 mod constraint_and_bin_sets;
 mod struct_member_nested_collections;
+mod dynamic_array_write_past_end;
+mod specialized_static_patterns;
 mod typedef_array_formals;
 mod local_struct_hides_collection;
 mod spec_width_by_value;

@@ -5277,11 +5277,15 @@ impl Simulator {
                 let (base, indices) = Self::split_row_selects(e);
                 // §8.9: a static fixed array of structs keeps its elements in
                 // the class-qualified store (`C::sarr[k].<m>`), which a bare
-                // `sarr[k]` in a method names too.
+                // `sarr[k]` in a method names too. The queue or dynamic array
+                // of a class without parameters can be stored under its bare
+                // name.
+                let class_static = self.names_class_static(&base);
                 let is_struct_collection = |sim: &Self, key: &str| {
                     Self::class_storage_owner(key).is_some()
                         || key.contains("::")
-                        || (sim.is_associative_array(key)
+                        || ((sim.is_associative_array(key)
+                            || class_static && sim.has_dynamic_array(key))
                             && sim.queue_elem_struct_cow(key).is_some())
                 };
                 let mut key = self
@@ -8053,7 +8057,9 @@ impl Simulator {
             }
         }
         let elem_path = self.class_struct_element_path(cur)?;
-        let coll_base = elem_path.split('[').next()?.to_string();
+        let coll_base = Self::elem_store(&elem_path)
+            .unwrap_or(&elem_path)
+            .to_string();
         let is_static_fixed = coll_base.contains("::") && self.has_array_entry(&coll_base);
         if !self.has_dynamic_array(&coll_base)
             && !self.is_associative_array(&coll_base)
@@ -8253,7 +8259,7 @@ impl Simulator {
 
     /// §6.11.1, §7.2 (#1802): element type of a class static collection stored
     /// under its bare name (not a module variable).
-    fn static_coll_elem_type(&self, name: &str) -> Option<&DataType> {
+    pub(super) fn static_coll_elem_type(&self, name: &str) -> Option<&DataType> {
         if self.module.classes.is_empty()
             || self.module.var_decl_types.contains_key(name)
             || self.signal_name_to_id.contains_key(name)
@@ -8280,10 +8286,8 @@ impl Simulator {
             return None;
         }
         let split = leaf.find("].")?;
-        let head = &leaf[..split];
         let tail = &leaf[split + 2..];
-        let bracket = head.find('[')?;
-        let coll = &head[..bracket];
+        let coll = Self::elem_store(&leaf[..=split])?;
         let elem_dt: &DataType = if let Some((hstr, prop)) = coll.split_once('#')
             && let Ok(h) = hstr.parse::<usize>()
         {

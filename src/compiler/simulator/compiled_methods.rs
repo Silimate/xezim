@@ -3010,6 +3010,13 @@ impl Simulator {
                         crate::ast::types::DataType::Implicit { dimensions, .. }
                             if dimensions.is_empty()
                     ));
+            // §13.4.1: the interpreter hands over an array of two or more
+            // dimensions; the result register would hold it as one value.
+            if self.typedef_fixed_nd_dims(&_f.return_type).is_some() {
+                trace_decline("array-result");
+                self.compiled_method_skip.insert((cid, mid, spec_id));
+                return None;
+            }
             // Determine the return "kind". Either a SCALAR-INTEGRAL result (the
             // original pilot surface), a CLASS-HANDLE result (a TypeReference
             // naming a class: the value is a heap index passed through untouched),

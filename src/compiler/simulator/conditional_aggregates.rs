@@ -357,6 +357,20 @@ impl Simulator {
         self.select_aggregate_rhs(Some(AggregateContext::Declared(data_type, dims)), rhs)
     }
 
+    /// §11.4.11: the name of a copy of the array `e`, an arm of a conditional
+    /// that is assigned to `dims` elements of the type `data_type`. None if the
+    /// storage of `e` is not found.
+    pub(super) fn copy_array_operand(
+        &mut self,
+        data_type: &DataType,
+        dims: &[crate::ast::types::UnpackedDimension],
+        e: &Expression,
+    ) -> Option<Expression> {
+        let context = Some(AggregateContext::Declared(data_type, dims));
+        let value = self.snapshot_aggregate_operand(e, context)?;
+        Some(self.name_conditional_aggregate(e.span, &value))
+    }
+
     fn select_aggregate_rhs(
         &mut self,
         context: Option<AggregateContext<'_>>,
@@ -422,19 +436,25 @@ impl Simulator {
             self.finished = true;
             return Some(self.make_intra_saved_expr(Value::new(1), rhs.span));
         };
-        let name = format!("__xz_cond_aggregate_{}_{}__", rhs.span.start, rhs.span.end);
-        self.store_conditional_aggregate(&name, &value);
-        Some(Self::hier_ident_expr(
+        Some(self.name_conditional_aggregate(rhs.span, &value))
+    }
+
+    /// Store `value`, the operand at `span`, and return the name it has.
+    fn name_conditional_aggregate(
+        &mut self,
+        span: crate::ast::Span,
+        value: &AggregateValue,
+    ) -> Expression {
+        let name = format!("__xz_cond_aggregate_{}_{}__", span.start, span.end);
+        self.store_conditional_aggregate(&name, value);
+        Self::hier_ident_expr(
             vec![crate::ast::expr::HierPathSegment {
-                name: crate::ast::Identifier {
-                    name,
-                    span: rhs.span,
-                },
+                name: crate::ast::Identifier { name, span },
                 selects: Vec::new(),
                 scoped: false,
             }],
-            rhs.span,
-        ))
+            span,
+        )
     }
 
     /// Freeze path selectors before querying storage or rebuilding member
@@ -1033,6 +1053,28 @@ impl Simulator {
                 .named_cast_key(type_expr)
                 .and_then(|k| self.module.typedef_types.get(&k).cloned()),
         }
+    }
+
+    /// §6.24.1: whether the first operand of a cast names an unpacked array
+    /// type.
+    pub(super) fn casts_to_unpacked_array(&self, type_expr: &Expression) -> bool {
+        match &type_expr.kind {
+            ExprKind::TypeLiteral(dt) => {
+                (self.named_type_unpacked_dims(dt)).is_some_and(|dims| !dims.is_empty())
+            }
+            _ => (self.named_cast_key(type_expr)).is_some_and(|key| {
+                self.typedef_unpacked_dims_of(&key)
+                    .is_some_and(|d| !d.is_empty())
+            }),
+        }
+    }
+
+    /// §6.3.1: whether the first operand of a cast names a type with 2-state
+    /// elements.
+    pub(super) fn casts_to_two_state(&self, type_expr: &Expression) -> bool {
+        self.cast_target_data_type(type_expr).is_some_and(|dt| {
+            super::elaborate::is_type_two_state_resolved(&dt, &self.module.typedef_types)
+        })
     }
 
     /// The element type and unpacked dimensions of the unpacked type `ty`

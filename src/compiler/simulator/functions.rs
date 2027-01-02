@@ -1639,6 +1639,16 @@ impl Simulator {
         .then_some(dims)
     }
 
+    /// [`Self::fn_ret_coll_dims`] for the return type of a class method, which
+    /// can also be a fixed array of two or more dimensions.
+    pub(super) fn method_ret_coll_dims(
+        &self,
+        dt: &DataType,
+    ) -> Option<Vec<crate::ast::types::UnpackedDimension>> {
+        self.fn_ret_coll_dims(dt)
+            .or_else(|| self.typedef_fixed_nd_dims(dt))
+    }
+
     /// §7.4.5, §6.18: the dimensions of a type that names a fixed unpacked
     /// array of two or more dimensions (`typedef int arr_t [2][3];`).
     pub(super) fn typedef_fixed_nd_dims(
@@ -1742,7 +1752,11 @@ impl Simulator {
                 ExprKind::This => self.class_context_stack.last().cloned().flatten(),
                 _ => self.get_expr_type_name(&recv),
             };
-            return class.and_then(|cn| self.class_method_ret_coll_dims(&cn, mname)?);
+            let Some(class) = class else {
+                let dt = self.scoped_call_return_type(func)?;
+                return self.method_ret_coll_dims(&dt);
+            };
+            return self.class_method_ret_coll_dims(&class, mname)?;
         }
         let ExprKind::Ident(h) = &func.kind else {
             return None;
@@ -1808,7 +1822,7 @@ impl Simulator {
             if let Some(m) = cd.methods.get(name) {
                 return Some(match &m.kind {
                     Kind::Function(f) | Kind::Extern(f) | Kind::PureVirtual(f) => {
-                        self.fn_ret_coll_dims(&f.return_type)
+                        self.method_ret_coll_dims(&f.return_type)
                     }
                     Kind::Task(_) => None,
                 });
@@ -1816,6 +1830,45 @@ impl Simulator {
             cur = self.module.classes.get(cd.extends.as_deref()?);
         }
         None
+    }
+
+    /// §8.10, §8.23, §26.3: the declared return type of the static method that
+    /// `func` calls through a class, a specialization, a typedef or a package
+    /// (`C::f`, `C#(5)::f`, `c_t::f`, `pkg::C::f`). A type parameter stands for
+    /// the type it is bound to (§8.25). None for any other call.
+    pub(super) fn scoped_call_return_type(&self, func: &Expression) -> Option<DataType> {
+        let chain = Self::class_scope_chain(func)?;
+        let (scope, method) = chain.rsplit_once("::")?;
+        let head = scope.split("::").next()?;
+        // §23.9: a variable of that name hides the class or package.
+        if self.signal_name_to_id.contains_key(head)
+            || self
+                .local_stack
+                .last()
+                .is_some_and(|m| m.contains_key(head))
+        {
+            return None;
+        }
+        let (class, sig) = match &func.kind {
+            ExprKind::MemberAccess(access)
+                if matches!(access.expr.kind, ExprKind::Specialization(_)) =>
+            {
+                let spec = Self::extract_call_spec(&access.expr);
+                let (class, sig) = self.resolve_call_spec_params(spec, &self.lexical_spec())?;
+                (class, Some(sig))
+            }
+            _ => match scope.split_once("::") {
+                None => self.resolve_class_scope_prefix(scope)?,
+                Some((pkg, name)) => match self.pkg_class_name(pkg, name) {
+                    Some(class) => (class, None),
+                    None => self.resolve_class_scope_prefix(&self.pkg_typedef_name(pkg, name)?)?,
+                },
+            },
+        };
+        let declared = self.class_method_return_type(&class, method)?;
+        let spec = sig.map(|sig| (class, sig));
+        self.bind_type_params_in(&declared, &|name| self.resolve_type_param_with(name, &spec))
+            .or(Some(declared))
     }
 
     /// The collection dimensions of what package `pkg`'s function `name`

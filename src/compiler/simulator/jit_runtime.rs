@@ -574,7 +574,7 @@ impl Simulator {
     pub(super) fn no_class_objects(&self) -> bool {
         // §8.9: a static unpacked struct of a parameterized class gets its
         // per-specialization holder object on first use, so it counts too.
-        // A static array has its cells with no object at all.
+        // A static array or queue has its cells with no object at all.
         self.heap.len() <= 1 && self.static_struct_names.is_empty() && !self.has_static_class_arrays
     }
 

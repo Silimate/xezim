@@ -5632,6 +5632,11 @@ impl Simulator {
             let (decl, _) = self.class_vif_decl(class, member)?;
             let cd = self.module.classes.get(decl)?;
             return (cd.array_prop_decl_dims.get(member))
+                .filter(|_| {
+                    !cd.static_collections
+                        .iter()
+                        .any(|(name, ..)| name == member)
+                })
                 .or_else(|| cd.array_nd_properties.get(member).map(|a| &a.0))
                 .or_else(|| cd.static_nd_arrays.get(member).map(|a| &a.0))
                 .map(|dims| (dims.clone(), false));

@@ -843,11 +843,14 @@ impl Simulator {
         if !self.has_any_arrays_2d_or_nd() {
             return None;
         }
-        let (Some((lb, ls, l_nd)), Some((rb, rs, r_nd))) =
+        let (Some((lb, mut ls, l_nd)), Some((rb, rs, r_nd))) =
             (self.nd_array_operand(left), self.nd_array_operand(right))
         else {
             return None;
         };
+        if self.pairs_by_index(&[left, right], [&lb, &rb]) {
+            ls = Self::pair_by_index(ls, &rs);
+        }
         if !(l_nd || r_nd) {
             return None;
         }

@@ -1679,6 +1679,115 @@ impl Simulator {
         false
     }
 
+    /// §8.25: the vector bound to the type parameter that `dt` names: a bare
+    /// `bit`, `logic` or `reg`, or one with ranges, which are returned with
+    /// the values of their constants (`logic [W-1:0]`, `logic [pkg::N-1:0]`,
+    /// which `bind_type_params_in` does not size). `None` for another type,
+    /// or when a range names a constant that the running specialization does
+    /// not declare.
+    fn bound_vector_type(&mut self, dt: &DataType) -> Option<DataType> {
+        let DataType::TypeReference {
+            name, dimensions, ..
+        } = dt
+        else {
+            return None;
+        };
+        if !dimensions.is_empty() || name.has_scope() {
+            return None;
+        }
+        let binding = self.resolve_type_param_binding(&name.name.name)?;
+        let mut bound = self.resolve_type_binding_dt(&binding)?;
+        let mut names = Vec::new();
+        Self::type_dim_idents(&bound, 0, &mut names);
+        let env = self.class_type_env(&bound);
+        let known = |n: &String| {
+            env.as_ref().is_some_and(|m| m.contains_key(n)) || self.module.packages.contains(n)
+        };
+        if !names.iter().all(known) {
+            return None;
+        }
+        let DataType::IntegerVector { dimensions, .. } = &mut bound else {
+            return None;
+        };
+        for dim in dimensions {
+            if let crate::ast::types::PackedDimension::Range { left, right, span } = dim {
+                for end in [left, right] {
+                    let value = self.eval_expr(end).to_i64()?;
+                    **end = super::event_bits::int_literal(value, *span);
+                }
+            }
+        }
+        Some(bound)
+    }
+
+    /// §8.25: the element type to record for the store `key` of the static
+    /// collection `member`, whose elements are `width` bits wide in the running
+    /// specialization: type parameters are bound, and ranges hold the values
+    /// of their constants. None if that type is not known, or if its width is
+    /// not the store's because a range or a member still names a parameter.
+    fn spec_store_elem_type(&mut self, key: &str, member: &str, width: u32) -> Option<DataType> {
+        use crate::ast::types::{IntegerAtomType, IntegerVectorType, PackedDimension, Signing};
+        if self.static_elem_type_unknown(key, member) {
+            return None;
+        }
+        let (dt, _) = self.spec_static_elem(key)?;
+        let params = self.class_type_env(&dt);
+        let dt = Self::fold_packed_dims_with_params(&dt, &self.spec_param_env(&params));
+        let sized = Self::integral_dt(self.resolve_dt_ref(&dt));
+        if sized
+            && super::elaborate::resolve_type_width(
+                &dt,
+                Some(&self.module.parameters),
+                Some(&self.module.typedefs),
+            ) != width
+        {
+            return None;
+        }
+        // §6.22.1: `byte unsigned` and `bit [7:0]` are one type, and the name of
+        // the specialization does not tell which one was written. An argument
+        // of exactly that form counts as the integer type, which `%p` prints in
+        // decimal. `bit [0:7]` and `logic [7:0]` are other types and stay.
+        let kind = match width {
+            8 => IntegerAtomType::Byte,
+            16 => IntegerAtomType::ShortInt,
+            32 => IntegerAtomType::Int,
+            64 => IntegerAtomType::LongInt,
+            _ => return Some(dt),
+        };
+        if let DataType::IntegerVector {
+            kind: IntegerVectorType::Bit,
+            signing: None | Some(Signing::Unsigned),
+            dimensions,
+            span,
+        } = &dt
+            && let [PackedDimension::Range { left, right, .. }] = dimensions.as_slice()
+            && self.eval_expr(left).to_i64() == Some(i64::from(width) - 1)
+            && self.eval_expr(right).to_i64() == Some(0)
+            && self.declared_as_type_param(key, member)
+        {
+            return Some(DataType::IntegerAtom {
+                kind,
+                signing: Some(Signing::Unsigned),
+                span: *span,
+            });
+        }
+        Some(dt)
+    }
+
+    /// Whether the static `member` stored at `key` of a specialization is
+    /// declared with a bare type parameter of its class (`static T s[$];`).
+    fn declared_as_type_param(&self, key: &str, member: &str) -> bool {
+        self.static_array_store_spec(key)
+            .and_then(|(class, _)| self.module.classes.get(&class))
+            .is_some_and(|cd| {
+                matches!(self.class_prop_decl_type(cd, member),
+                    Some(DataType::TypeReference { name, dimensions, .. })
+                        if dimensions.is_empty()
+                            && !name.has_scope()
+                            && cd.type_param_names.iter().any(|t| *t == name.name.name))
+            })
+    }
+
     pub(super) fn run_one_spec_statics(&mut self, base: &str, sig: &str) {
         // Collect all static-call initializers from the class hierarchy.
         // §8.25: the chain of THIS specialization — its own class entry when
@@ -1765,30 +1874,44 @@ impl Simulator {
             }
             self.class_context_stack.push(Some(cname.clone()));
             self.this_stack.push(None);
-            let Some((key_type, is_queue, default_iw, elem_type, queue_bound)) =
-                self.module.classes.get(&cname).map(|cd| {
-                    (
-                        cd.static_assoc_key_types.get(&prop).cloned(),
-                        cd.queue_property_names.contains(&prop),
-                        cd.static_assoc_index_props.get(&prop).copied(),
-                        self.class_prop_elem_type(cd, &prop).cloned(),
-                        cd.queue_property_bounds.get(&prop).cloned(),
-                    )
-                })
+            let Some((
+                key_type,
+                is_queue,
+                default_iw,
+                elem_type,
+                queue_bound,
+                shape,
+                declared_dims,
+            )) = self.module.classes.get(&cname).map(|cd| {
+                (
+                    cd.static_assoc_key_types.get(&prop).cloned(),
+                    cd.queue_property_names.contains(&prop),
+                    cd.static_assoc_index_props.get(&prop).copied(),
+                    self.class_prop_elem_type(cd, &prop).cloned(),
+                    cd.queue_property_bounds.get(&prop).cloned(),
+                    cd.prop_coll_shapes.get(&prop).cloned(),
+                    cd.array_prop_decl_dims.get(&prop).cloned(),
+                )
+            })
             else {
                 self.this_stack.pop();
                 self.class_context_stack.pop();
                 continue;
             };
+            // §8.25: the element type of this specialization: a type parameter
+            // is replaced by its argument, with ranges that are constants.
             let elem_type = elem_type.map(|dt| {
-                self.bind_type_params_in(&dt, &|n| self.resolve_type_param_binding(n))
+                self.bound_vector_type(&dt)
+                    .or_else(|| {
+                        self.bind_type_params_in(&dt, &|n| self.resolve_type_param_binding(n))
+                    })
                     .unwrap_or(dt)
             });
             let width = elem_type
                 .as_ref()
                 .map(|dt| {
                     let resolved = self.resolve_dt(dt);
-                    let spec_params = self.class_spec_value_params();
+                    let spec_params = self.class_type_env(&resolved);
                     let env = self.spec_param_env(&spec_params);
                     super::elaborate::resolve_type_width_env(
                         &resolved,
@@ -1798,6 +1921,7 @@ impl Simulator {
                 })
                 .filter(|&w| w > 0)
                 .unwrap_or_else(|| default_w.max(1));
+            self.note_string_static(&spec_key);
             if is_queue {
                 class_metadata!(self.module.queue_vars, insert(spec_key.clone()));
                 if let Some(bound) = queue_bound {
@@ -1850,6 +1974,20 @@ impl Simulator {
                     .or_insert((0, 63, width));
                 self.widths.insert(spec_key.clone(), width);
                 self.set_queue_size(&spec_key, 0);
+            }
+            // §7.8, §8.25: what is recorded for the shared store of a class
+            // without parameters: the type of an element, with the values of
+            // the parameters in its ranges, and the layout of its rows.
+            if let Some(dt) = self.spec_store_elem_type(&spec_key, &prop, width) {
+                class_metadata!(self.module.var_decl_types, insert(spec_key.clone(), dt));
+            }
+            self.note_static_row_direction(&spec_key, declared_dims.as_deref());
+            if let Some(shape) = shape {
+                if is_assoc {
+                    class_metadata!(self.module.coll_shapes, insert(spec_key.clone(), shape));
+                } else {
+                    self.register_static_rows(&spec_key, shape, declared_dims, width);
+                }
             }
             if let Some(init) = init {
                 let (pattern, assoc_items) = match &self.unpacked_pattern(&init).kind {
@@ -4025,6 +4163,15 @@ impl Simulator {
                 };
                 if let Some(v) = enclosing {
                     frags[i] = v;
+                } else if !omitted_slot.get(i).copied().unwrap_or(false)
+                    && self.type_arg_is_design_type(cd, &frags[i])
+                {
+                    // §23.9: a written argument names the design's type, not
+                    // the parameter of the same name. A built-in type is
+                    // written out, so that no later lookup can mix them up.
+                    if let Some(spelled) = self.design_builtin_type_frag(&frags[i]) {
+                        frags[i] = spelled;
+                    }
                 } else if let Some(d) = self.param_default_fragment(cd, i, &frags[..i]) {
                     frags[i] = d;
                 }
@@ -4054,6 +4201,68 @@ impl Simulator {
             }
         }
         frags.join(",")
+    }
+
+    /// §8.25, §23.9: whether the type argument `name`, spelled like the type
+    /// parameter of `cd` that it is for, is a type of the design (`C #(T)`
+    /// with `typedef struct {..} T;` for `class C #(type T = int)`). True
+    /// outside a class, and in one without a type or a parameter of that name.
+    /// In a class with such a parameter, true if its specialization binds the
+    /// parameter to that type.
+    fn type_arg_is_design_type(
+        &self,
+        cd: &crate::compiler::elaborate::ElaboratedClass,
+        name: &str,
+    ) -> bool {
+        if !cd.type_param_names.iter().any(|t| t == name)
+            || !(self.module.typedef_types.contains_key(name)
+                || self.module.classes.contains_key(name))
+        {
+            return false;
+        }
+        let Some(Some(ctx)) = self.class_context_stack.last() else {
+            return true;
+        };
+        if self.class_local_typedef_decl(ctx, name).is_some() {
+            return false;
+        }
+        let Some((base, sig)) = self.lexical_value_spec() else {
+            return true;
+        };
+        let place = (self.module.classes.get(&base))
+            .and_then(|class| class.param_order.iter().position(|p| p == name));
+        match place {
+            Some(i) => Self::spec_arg_at(&sig, i).is_some_and(|arg| arg.trim() == name),
+            None => true,
+        }
+    }
+
+    /// §6.18, §6.22.1: the built-in type that the design's typedef `name`
+    /// stands for, written out (`logic[11:0]`), whatever a class calls its
+    /// type parameters. None for a typedef of any other type and for no
+    /// typedef.
+    fn design_builtin_type_frag(&self, name: &str) -> Option<String> {
+        let mut dt = self.module.typedef_types.get(name)?;
+        for _ in 0..8 {
+            match dt {
+                DataType::TypeReference {
+                    name: target,
+                    dimensions,
+                    type_args,
+                    ..
+                } if dimensions.is_empty() && type_args.is_empty() && !target.has_scope() => {
+                    dt = self.module.typedef_types.get(&target.name.name)?;
+                }
+                DataType::IntegerAtom { .. }
+                | DataType::IntegerVector { .. }
+                | DataType::Real { .. }
+                | DataType::Simple { .. } => {
+                    return crate::elaborate::data_type_to_spec_fragment(dt);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The active method's lexical specialization, including an inherited
@@ -4120,9 +4329,10 @@ impl Simulator {
         std::borrow::Cow::Owned(self.spec_static_coll_key_in_class(name, &ctx))
     }
 
-    /// The per-specialization store of the static collection `name` when
-    /// running a static method of a parameterized class (see
-    /// `spec_static_coll_key`); `None` everywhere else.
+    /// The store of the static collection `name` in a static method, if a
+    /// specialization qualifies it (see `spec_static_coll_key`) or, for a
+    /// collection of structs, a class (`N::q`, §8.9); `None` for one kept under
+    /// its bare name and everywhere else.
     #[inline]
     pub(super) fn static_method_coll_key(&self, name: &str) -> Option<String> {
         if !matches!(self.class_context_stack.last(), Some(Some(_)))
@@ -4153,6 +4363,25 @@ impl Simulator {
         };
         self.collection_is_static_in(&class, name)
             .then_some((class, key))
+    }
+
+    /// The store of the static collection of structs `name` in an object's
+    /// method, if a class or a specialization qualifies it (§8.9, §8.25);
+    /// `None` for one kept under its bare name and everywhere else.
+    pub(super) fn object_method_struct_coll_key(&self, name: &str) -> Option<String> {
+        if !matches!(self.class_context_stack.last(), Some(Some(_)))
+            || self.this_stack.last().copied().flatten().unwrap_or(0) == 0
+            || !self.design_has_unpacked_structs()
+            || !self.class_member_names().static_or_param.contains(name)
+        {
+            return None;
+        }
+        // §23.9: a struct the method declares hides the collection.
+        let (_, key) = self.bare_static_coll(name)?;
+        (key.contains("::")
+            && self.queue_elem_struct_cow(&key).is_some()
+            && !self.frame_struct_hides(name))
+        .then_some(key)
     }
 
     /// The declared type of the elements in the rows of the static collection
@@ -4191,8 +4420,11 @@ impl Simulator {
             return None;
         }
         let k = self.spec_static_coll_key_in_class(name, ctx);
+        // The rows of `static int d[][]` are found under the bare name.
         // §23.9: a struct the method declares hides the collection.
-        (k.contains('#') && !self.frame_struct_hides(name)).then_some(k)
+        ((k.contains('#') || k.contains("::") && self.queue_elem_struct_cow(&k).is_some())
+            && !self.frame_struct_hides(name))
+        .then_some(k)
     }
 
     /// Resolve a bare static-collection member `name` to its storage key,

@@ -324,6 +324,19 @@ impl Simulator {
         } else {
             lhs
         };
+        // §11.4.1: a statement's target comes with its selects evaluated. That
+        // of an `output` actual or of `$sscanf` does not (`f(q[g()][i])`), and
+        // the arms below read a select several times: evaluate each once here.
+        let selects_once;
+        let lhs: &Expression = if matches!(lhs.kind, ExprKind::Index { .. })
+            && !Self::cond_expr_is_effect_free(lhs, false)
+            && let Some(once) = self.rewrite_lvalue_index_side_effects(lhs)
+        {
+            selects_once = once;
+            &selects_once
+        } else {
+            lhs
+        };
 
         if let ExprKind::Index { expr: base, index } = &lhs.kind
             && let ExprKind::MemberAccess(member) = &base.kind
@@ -379,8 +392,17 @@ impl Simulator {
                     }
                 }
                 if let ExprKind::Ident(h) = &base.kind {
+                    // §8.13, §8.25: a static that a class inherits from a
+                    // specialization (`PL::q`) has the store of that one, not
+                    // the one its bare name spells.
+                    let store = (self.names_class_static(base))
+                        .then(|| self.expr_assoc_name(base))
+                        .flatten();
                     let qn = self.resolve_hier_name(h);
-                    let key = self.dyn_name_lookup(&qn).unwrap_or(&qn);
+                    let key = match &store {
+                        Some(store) => store.as_str(),
+                        None => self.dyn_name_lookup(&qn).unwrap_or(&qn),
+                    };
                     if self.has_queue_var(key) {
                         let name = key.to_owned();
                         let Some(label) = self.prepare_sequence_write(&name, &iv) else {

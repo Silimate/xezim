@@ -384,16 +384,21 @@ thread_local! {}
 // is downstream's.
 // IEEE 1364-2005 §6.2.1: Verilog declaration assignments come from --verilog-2005-initializers.
 // a257: a method with a formal of a typedef'd unpacked array type is not compiled (§6.18, §13.5).
+// a25a: nor is one whose result is a typedef'd array of two or more dimensions (§13.4.1).
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // a25d: a variable is not folded to the value of a parameter that it hides (§23.9).
 // a25e: calls with a struct formal compile, and one reads 0 past a 2-state member (§13.5, §11.5.1).
 // a265: a subroutine stores an element of a packed array by its declared ranges (§7.4.1).
 // a266: a25e and a265 together.
+// a26d: a25a (a269) and a266 together.
 // a270: a subroutine's store to a member access has the target signal's width (§7.2, §11.6.1, §23.6).
 // a275: a function lowered from VHDL compiles unless it works on an array sized at run time.
+// a27b: a26d, a270 and a275 together.
 // a27d: a constant part-select store to a local compiles at any width (§11.5.1).
+// a280: a27b and a27d together.
 // a283: a function of the top module reads the module's integral parameters as constants (§6.20).
-const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a283;
+// a289: a280 and a283 together.
+const METHOD_CACHE_COMPILER_SALT: u64 = 0x6370_6666_a289;
 
 /// Resolved waits of loops that go through a virtual interface property, keyed
 /// like `Simulator::forever_sens_cache`. Each holds the binding and the
@@ -995,16 +1000,22 @@ macro_rules! write_sig {
 // Downstream scheduling, coverage and collection behavior merged with the above; a lower-case
 // letter marks downstream's formats.
 // §11.4.12, §11.5.1: a constant select of a concatenation reads only the operands it names.
+// §8.25, §9.2.2.2.1, §26.3: a read of a class's static through a specialization, or through a
+// typedef of a package, is in the block's sensitivity.
 // §6.24.1, §11.6.1: a cast to an integral type has that type's width and sign.
 // §23.9: an index that is a member of a variable is a dependency, and a variable is not folded to a
 // parameter that it hides (s32).
 // §10.3.2, §11.5.1: assigns to members of packed array elements compile, and a 2-state member of a
 // formal reads 0 out of range (s33).
+// s3a: this branch's changes (s36) and s33 together.
 // §7.2, §11.6.1, §23.6: an inlined subroutine's store to a member access has the target's width (s3d).
 // XZCMBs42: a function lowered from VHDL compiles unless it works on an array sized at run time.
+// s48: s3a, s3d and s42 together.
 // §11.5.1: a constant part-select store to a local compiles at any width (s4a).
+// s4d: s48 and s4a together.
 // §6.20: a function of the top module reads the module's integral parameters as constants (s50).
-const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs50";
+// s55: s4d and s50 together.
+const PREPARED_COMB_MAGIC: &[u8; 8] = b"XZCMBs55";
 
 // Register the actual names written to each table, including dynamically
 // created associative rows and metadata with no corresponding signal value.
@@ -2174,8 +2185,8 @@ pub struct Simulator {
     /// Names of the static unpacked-struct properties any class declares
     /// (gates the `static_struct_holders` lookups).
     static_struct_names: HashSet<String>,
-    /// §8.9: a class declares a static fixed-size array, which is storage
-    /// that needs no object (see `no_class_objects`).
+    /// §8.9: a class declares a static array of any kind or a static queue,
+    /// which is storage that needs no object (see `no_class_objects`).
     has_static_class_arrays: bool,
     /// Interned per-variable packed-struct layouts (O(1) field lookup +
     /// precomputed 2-state bitmask for mixed structs), shared across

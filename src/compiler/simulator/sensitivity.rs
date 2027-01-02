@@ -946,6 +946,25 @@ impl Simulator {
         None
     }
 
+    /// §8.23, §8.25: the name `C#(args).m` that a read or a write of the static
+    /// variable `C#(args)::m`, or of a member of it, is recorded under
+    /// (`specialized_static_read` takes it apart). None for any other `e`.
+    fn specialized_static_name(e: &Expression, module: &ElaboratedModule) -> Option<String> {
+        let mut members = Vec::new();
+        let mut scope = e;
+        while let ExprKind::MemberAccess(access) = &scope.kind {
+            members.push(access.member.name.as_str());
+            scope = &access.expr;
+        }
+        if !matches!(scope.kind, ExprKind::Specialization(_)) {
+            return None;
+        }
+        let (class, args) = Self::extract_call_spec(scope)?;
+        Self::declaring_static_prop_class(module, &class, members.last()?)?;
+        members.reverse();
+        Some(format!("{class}#({args}).{}", members.join(".")))
+    }
+
     /// Walk `start_class`'s `extends` / `enclosing` chain to find a function
     /// method `method_name`.
     fn resolve_class_method<'a>(
@@ -2720,6 +2739,11 @@ impl Simulator {
                     }
                 }
                 if !flattened {
+                    if let Some(name) = Self::specialized_static_name(expr, module) {
+                        note_whole_read(&name);
+                        reads.insert(name);
+                        return;
+                    }
                     // `arr[i].field` (and deeper member chains): the leaves are
                     // per-element FIELD signals (`arr[0].field`), and a write
                     // dirties exactly those — register them, for every element
@@ -2886,6 +2910,8 @@ impl Simulator {
                                 name.push_str(&member.name);
                                 writes.insert(name);
                             }
+                        } else {
+                            writes.extend(Self::specialized_static_name(base, module));
                         }
                     }
                     // FIX: nested Index/RangeSelect (from inlining sliced port
@@ -2902,6 +2928,8 @@ impl Simulator {
                         name.push_str(&member.name);
                         writes.insert(name);
                     }
+                } else {
+                    writes.extend(Self::specialized_static_name(lhs, module));
                 }
             }
             ExprKind::RangeSelect(bx_range_select6) => {let (base, left, right, kind) = (&bx_range_select6.expr, &bx_range_select6.left, &bx_range_select6.right, &bx_range_select6.kind);

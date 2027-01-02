@@ -162,7 +162,21 @@ impl Simulator {
                     match iv.to_u64().filter(|_| !iv.has_xz()) {
                         Some(i) if i < sz => {}
                         Some(i) if i == sz && dim == Dim::Queue => {
-                            self.set_queue_size(&row, sz + 1)
+                            self.set_queue_size(&row, sz + 1);
+                            // The row is longer now: an index that reads its
+                            // size (`q[0][q[0].size()] = v`) is not evaluated
+                            // again, the arms below take this element.
+                            if !matches!(index.kind, ExprKind::Number(_)) {
+                                let at = Box::new(Self::int_lit_expr(i as i64, index.span));
+                                let target = Expression::new(
+                                    ExprKind::Index {
+                                        expr: expr.clone(),
+                                        index: at.clone(),
+                                    },
+                                    lhs.span,
+                                );
+                                return self.assign_value_index(&target, val, expr, &at);
+                            }
                         }
                         _ => {
                             if dim == Dim::Queue {
@@ -779,7 +793,7 @@ impl Simulator {
             // member lift that the read side and `expr_assoc_name` use).
             let member_shadows = |sim: &Self, b: &str| -> bool {
                 !b.contains('.')
-                    && matches!(sim.this_stack.last(), Some(Some(_)))
+                    && sim.in_class_method()
                     && sim.instance_assoc_member(b).is_some()
             };
             if let Some(base) = base.filter(|b| !base_is_packed_member(self, b)) {
@@ -847,22 +861,38 @@ impl Simulator {
                         }
                     }
                     let elem = Self::name_with_index(&base, i);
+                    let stored_here = self.signal_name_to_id.contains_key(elem.as_str())
+                        || self.sig_contains_key(&elem)
+                        || (may_create && base.contains('.'));
+                    // §7.4.6, §7.5, §7.10.1: no element past the end of a
+                    // struct member that is a dynamic array or a queue. An
+                    // element that a later arm appends is left to it: once the
+                    // queue is longer, `q[q.size()]` names another one.
+                    let appended_later = !stored_here
+                        && self.is_queue_store(&base)
+                        && u64::try_from(i).is_ok_and(|i| i == self.get_queue_size(&base));
+                    if self.has_dynamic_array(&base)
+                        && !appended_later
+                        && self.prepare_sequence_index(&base, Some(i)).is_none()
+                    {
+                        return false;
+                    }
                     // A module-level struct has its element signals
                     // pre-registered. A PROCEDURAL-LOCAL one does not —
                     // nothing is registered for it at all — so create the
                     // element on first write. Restricted to a member path
                     // (`base` contains a dot), so a plain local vector's
                     // bit-write is never diverted here.
-                    if self.signal_name_to_id.contains_key(elem.as_str())
-                        || self.sig_contains_key(&elem)
-                        || (may_create && base.contains('.'))
-                    {
+                    if stored_here {
                         // A block-local fixed array's element is fitted to
                         // its declared type (see `fit_block_local_array_elem`).
                         // §7.4.5, §8.9 (#1811): a static struct array's array
                         // member leaf keeps its seeded width, signedness,
                         // realness, and 2-state x->0 conversion.
-                        let fitted = if elem.contains("::") {
+                        // §6.16: a string element takes a text of any length.
+                        let fitted = if elem.contains("::") && self.is_string_collection(&base) {
+                            val.clone()
+                        } else if elem.contains("::") {
                             self.fit_struct_leaf_store(&elem, val)
                         } else {
                             let f = self.fit_block_local_array_elem(&base, &elem, val.clone());
@@ -877,6 +907,15 @@ impl Simulator {
                     // (`q[0].arr[i]` in a method) keeps its leaves under the
                     // instance (`<h>#q[0].arr[i]`).
                     if let Some(elem) = self.class_coll_elem_leaf(&base, i) {
+                        // §7.4.6, §7.5: the element can belong to a dynamic
+                        // array inside a struct element of a class property
+                        // (`c.s[1].d[i]`): a write past its end is ignored.
+                        if let Some((member, _)) = elem.rsplit_once('[')
+                            && self.has_dynamic_array(member)
+                            && self.prepare_sequence_index(member, Some(i)).is_none()
+                        {
+                            return false;
+                        }
                         let fitted = self.fit_struct_leaf_store(&elem, val);
                         let fitted = self.fit_coll_elem_leaf(&elem, fitted);
                         let prev = self.get_signal_value_by_name(&elem);
@@ -1045,6 +1084,16 @@ impl Simulator {
             fitted = self.fit_queue_push_elem(&an, fitted);
             if !fitted.is_real && !fitted.is_signed && self.signed_class_coll(&an) {
                 fitted = self.fit_signed_class_coll_elem(&an, fitted);
+            }
+            // §8.9: a static kept under its bare name shares its cells with a
+            // module's variable of that name, whose elements can be signals.
+            if !an.contains('#') && self.signal_name_to_id.contains_key(elem_name.as_str()) {
+                let changed = self.get_signal_value_by_name(&elem_name).as_ref() != Some(&fitted);
+                if changed {
+                    self.set_signal_value_by_name(&elem_name, fitted);
+                    self.touch_queue(&an);
+                }
+                return changed;
             }
             let changed = self.sig_get(&elem_name) != Some(&fitted);
             self.sig_insert(elem_name, fitted);
@@ -1510,7 +1559,7 @@ impl Simulator {
                         // the collection's `.size` proxy, so mark it or
                         // `always_comb` blocks reading `q[i]` never
                         // re-fire on an element write.
-                        if let Some(b) = elem_name.find('[').map(|i| &elem_name[..i]) {
+                        if let Some(b) = Self::elem_store(&elem_name) {
                             if self.has_dynamic_array(b)
                                 || self.has_assoc_entry(b)
                             {
@@ -1845,6 +1894,13 @@ impl Simulator {
                 return changed;
             }
             let idx_val = self.eval_expr(index);
+            // §7.4.6, §7.5, §7.10.1: a `ref` formal names its actual's store
+            // here, which has no element past its end to write.
+            if self.has_dynamic_array(&name)
+                && self.prepare_sequence_write(&name, &idx_val).is_none()
+            {
+                return false;
+            }
             let idx_str = idx_val.to_u64().unwrap_or(0).to_string();
             // Check if this is an array element assignment
             if self.has_array_entry(&*name) {

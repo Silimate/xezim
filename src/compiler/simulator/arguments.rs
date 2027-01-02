@@ -575,8 +575,13 @@ impl Simulator {
                 .static_fixed_key_in(head, member)
                 .or_else(|| self.class_scoped_static_coll(head, member));
         }
-        let (base, sig) = self.scope_prefix_spec(head)?;
-        let spec = (base, sig);
+        let Some(spec) = self.scope_prefix_spec(head) else {
+            // §6.18: a queue, dynamic or associative array through a typedef
+            // without parameters (`typedef c c_t;`).
+            self.typedef_class(head)
+                .filter(|class| scoped && self.member_is_static_coll(class, member))?;
+            return self.class_alias_static_key(head, member, true);
+        };
         if let Some(k) = self.static_fixed_key_in_spec(&spec.0, member, Some(&spec)) {
             self.ensure_spec_statics(&spec.0, &spec.1);
             return Some(k);
@@ -4034,32 +4039,32 @@ impl Simulator {
             ExprKind::Index { expr, index } => {
                 let name: String = match &expr.kind {
                     ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
-                        let n = self.resolve_hier_name(h).into_owned();
+                        // §8.9: a class's static before a variable.
+                        let n = match self.static_rows_store(expr) {
+                            Some(store) => store,
+                            None => self.resolve_hier_name(h).into_owned(),
+                        };
                         if let Some(store) = self.class_nd_store(expr, &n) {
                             store
                         } else if self.has_array_2d_or_nd(&n) {
                             n
-                        } else if self.is_associative_array(&n)
-                            && let Some((dims, desc)) = self.coll_fixed_row_dims(&n)
-                        {
-                            // §7.8, §7.6: an element of an associative array
-                            // of fixed-size arrays (`aa["k"]` of `int
-                            // aa[string][2]`) is a row, in declared order.
-                            let kv = self.eval_expr(index);
-                            if kv.has_xz() {
-                                return None;
-                            }
-                            let key = self.assoc_key_str(&n, &kv);
-                            return Some((
-                                format!("{n}[{key}]"),
-                                Self::fixed_row_suffixes(&dims, &desc),
-                                true,
-                            ));
                         } else {
-                            return None;
+                            return self.assoc_fixed_row_operand(&n, index);
                         }
                     }
-                    ExprKind::MemberAccess(_bx_member_access10) => { self.class_nd_store(expr, "")? },
+                    ExprKind::MemberAccess(_bx_member_access10) => {
+                        if let Some(store) = self.class_nd_store(expr, "") {
+                            store
+                        } else {
+                            // §8.23: a row of a class's static (`c_t::m[k]`).
+                            // One of an associative array is found by its key.
+                            let store = self.static_rows_store(expr)?;
+                            if self.is_associative_array(&store) {
+                                return self.assoc_fixed_row_operand(&store, index);
+                            }
+                            store
+                        }
+                    }
                     _ => return None,
                 };
                 let rest: Vec<(i64, i64)> =
@@ -4095,6 +4100,28 @@ impl Simulator {
         }
     }
 
+    /// §7.8, §7.6: the element `index` of the associative array `store` of
+    /// fixed-size arrays (`aa["k"]` of `int aa[string][2]`) as the operand
+    /// that `nd_array_operand` returns: a row, in declared order. None for
+    /// any other store and for an unknown key.
+    fn assoc_fixed_row_operand(
+        &mut self,
+        store: &str,
+        index: &Expression,
+    ) -> Option<(String, Vec<String>, bool)> {
+        if !self.is_associative_array(store) {
+            return None;
+        }
+        let (dims, descending) = self.coll_fixed_row_dims(store)?;
+        let key = self.eval_expr(index);
+        if key.has_xz() {
+            return None;
+        }
+        let key = self.assoc_key_str(store, &key);
+        let suffixes = Self::fixed_row_suffixes(&dims, &descending);
+        Some((format!("{store}[{key}]"), suffixes, true))
+    }
+
     /// §7.4.2/§8: the per-object store (`<handle>#m`) of a fixed
     /// multi-dimensional class member named by `e` (`c.m`, `this.m`, or a
     /// bare `m` in a method, whose resolved name is `bare`).
@@ -4109,6 +4136,98 @@ impl Simulator {
         })?;
         (self.has_array_2d_or_nd(&store) && !self.has_dynamic_array(&store))
             .then_some(store)
+    }
+
+    /// §8.9, §8.25: the store of a static collection of fixed-size rows
+    /// (`static int m[int][3]`) that `e` names, in a method (`m`), through an
+    /// object (`o.m`) or through a class (`E::m`, `C#(5)::m`), if a class or a
+    /// specialization qualifies it. None for anything else, also for a static
+    /// kept under its bare name, unless `e` is `E::m` in a subroutine.
+    pub(super) fn static_rows_store(&mut self, e: &Expression) -> Option<String> {
+        // §8.23: `E::m` is one identifier in a module's process and a member of
+        // a scope in a subroutine, where a bare name can be a local variable.
+        let (member, scoped) = match &e.kind {
+            ExprKind::Ident(h) => (&h.path.last()?.name.name, false),
+            ExprKind::MemberAccess(access)
+                if matches!(access.expr.kind, ExprKind::Specialization(_)) =>
+            {
+                (&access.member.name, false)
+            }
+            ExprKind::MemberAccess(access) if Self::is_scope_member(e) => {
+                (&access.member.name, true)
+            }
+            _ => return None,
+        };
+        if self.module.classes.is_empty()
+            || !self.class_member_names().static_or_param.contains(member)
+        {
+            return None;
+        }
+        let store = self.expr_assoc_name(e)?;
+        ((scoped || store.contains("::")) && self.coll_fixed_row_dims(&store).is_some())
+            .then_some(store)
+    }
+
+    /// Whether `e` is `E::m` or `pkg::E::m` (§8.23) as a subroutine has it.
+    pub(super) fn is_scope_member(e: &Expression) -> bool {
+        matches!(&e.kind, ExprKind::MemberAccess(access) if access.scoped
+            && matches!(access.expr.kind, ExprKind::Ident(_) | ExprKind::MemberAccess(_)))
+    }
+
+    /// Whether `e` is one element `E::m[i]` of such a static.
+    fn is_scope_member_row(e: &Expression) -> bool {
+        matches!(&e.kind, ExprKind::Index { expr, .. } if Self::is_scope_member(expr))
+    }
+
+    /// Whether `row`, the store of an element, is a row of a class's static
+    /// collection that is declared descending (`static int m[int][2:0]`) but
+    /// counts as ascending (see `coll_fixed_row_dims`).
+    fn counts_as_ascending(&self, row: &str) -> bool {
+        let Some((store, _)) = row.rsplit_once('[') else {
+            return false;
+        };
+        if self.module.descending_arrays.is_empty()
+            || (self.has_array_2d_or_nd(store) && !self.has_dynamic_array(store))
+        {
+            return false;
+        }
+        // `note_static_row_direction` marks the bare store of a name that only
+        // one class has. A class of a package names the store itself.
+        (self.module.descending_arrays).contains(&Self::name_with_suffix(store, "[]"))
+            || self
+                .static_array_store_class(store)
+                .is_some_and(|(cd, member)| {
+                    cd.static_collections
+                        .iter()
+                        .any(|(name, ..)| name == member)
+                        && (cd.array_prop_decl_dims.get(member))
+                            .is_some_and(|row| row.iter().any(|&(left, right)| left > right))
+                })
+    }
+
+    /// Whether a copy or a comparison of two arrays pairs the elements of the same
+    /// index (`pair_by_index`) and not those of the same position (§7.6). That
+    /// is so in a subroutine, where a static is written `E::m[i]`, if one of the
+    /// two `counts_as_ascending`: by position its elements would be reversed.
+    /// `operands` are the arrays as written, where known, and `stores` names both.
+    pub(super) fn pairs_by_index(&self, operands: &[&Expression], stores: [&str; 2]) -> bool {
+        operands.iter().any(|e| Self::is_scope_member_row(e))
+            && stores.iter().any(|store| self.counts_as_ascending(store))
+    }
+
+    /// The elements `suffixes` of a row in the order of `others`, the elements
+    /// of the row it is copied to or from, by suffix or by whole name: those of
+    /// the same index are paired. Unchanged if the indices differ.
+    pub(super) fn pair_by_index(suffixes: Vec<String>, others: &[String]) -> Vec<String> {
+        let paired: Vec<String> = others
+            .iter()
+            .filter_map(|other| suffixes.iter().find(|s| other.ends_with(s.as_str())))
+            .cloned()
+            .collect();
+        let complete = paired.len() == suffixes.len()
+            && others.len() == suffixes.len()
+            && suffixes.iter().all(|s| paired.contains(s));
+        if complete { paired } else { suffixes }
     }
 
     /// Whether a single index selects a fixed unpacked row (§7.6)
@@ -4150,12 +4269,15 @@ impl Simulator {
         {
             return false;
         }
-        let Some((lbase, lsfx, l_nd)) = self.nd_array_operand(lvalue) else {
+        let Some((lbase, mut lsfx, l_nd)) = self.nd_array_operand(lvalue) else {
             return false;
         };
         let Some((rbase, rsfx, r_nd)) = self.nd_array_operand(rvalue) else {
             return false;
         };
+        if self.pairs_by_index(&[lvalue, rvalue], [&lbase, &rbase]) {
+            lsfx = Self::pair_by_index(lsfx, &rsfx);
+        }
         let class_array = !self.no_class_objects()
             && (Self::class_storage_owner(&lbase).is_some()
                 || Self::class_storage_owner(&rbase).is_some()
@@ -4182,6 +4304,18 @@ impl Simulator {
             });
         if lbase == rbase && lsfx == rsfx {
             return true;
+        }
+        // §7.10.1, §7.4.6: a row of a queue or dynamic array. The one just
+        // past the end of a queue is appended, and any other is not written.
+        if let Some((rows, index)) = lbase.strip_suffix(']').and_then(|row| row.rsplit_once('['))
+            && self.has_dynamic_array(rows)
+            && let Ok(index) = index.parse::<i64>()
+        {
+            let rows = rows.to_string();
+            if self.prepare_sequence_index(&rows, Some(index)).is_none() {
+                return true;
+            }
+            self.touch_queue(&rows);
         }
         // §7.8.6: an element of a row an associative array does not hold
         // reads the element type's default.

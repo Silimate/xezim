@@ -151,6 +151,78 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   was compiled, at its 33rd call at the latest, it wrote one bit of the array
   instead, and an index outside the range wrote one too. Tasks and code in
   `always` and `initial` blocks were right.
+* A write to an element past the end of a dynamic array does nothing when the
+  array is a class property (`p.d = new[1]; p.d[1] = 3`), a member of a struct
+  or a `ref` formal (§7.4.6, §7.5). It made the array longer, and a negative
+  index through a `ref` formal asked for 2^32 elements. `p.s = new[n]` and
+  `C#(T)::s = '{...}` now give a static array of a parameterized class its
+  size (§8.9, §8.25). (Silimate/xezim#665)
+* An assignment pattern for a static queue, array or associative array of a
+  parameterized class stores its items in the element type of the
+  specialization (§8.25, §10.9). `h.s = '{...}` of a `C#(128)`, a typedef of
+  it or a class derived from it kept 8 bits when 8 was the default, and a
+  string or a real bound to `T` was stored as the default `byte`. The items
+  are evaluated before the first one is stored, so `s = '{s[1], s[0]}` swaps,
+  also in a method of a class without parameters, where it stored zeros if
+  another class had a static of the same name. (Silimate/xezim#665)
+* An element of a static queue, array or associative array named through a
+  typedef (`c_t::m[3]`, with `typedef C#(30) c_t;`) is that of the
+  specialization (§6.18, §8.25). A read, a write, `+=` or `foreach` used an
+  array of the bare name `m`, which could be a variable of the module, while
+  `c_t::m.size()` and `C#(30)::m[3]` used the class's. `c_t::m = {1, 2}`, a
+  function's result and `c_t::m.first(k)` go there too, and `D::m[3]` of a
+  class without parameters no longer names the
+  module's `m`. A string element of a static collection takes a longer string
+  (§6.16), a pattern item is evaluated in the element's type, and `default:`
+  works for an associative array of packed structs (§7.9.11).
+  (Silimate/xezim#665)
+* A static queue, dynamic or associative array is one array under every name
+  of its class (§8.9, §8.25). Writes were lost or went to a module's variable
+  of the same name for a row or a struct (`c_t::d[1] = row`; an append at
+  `c_t::q[c_t::q.size()]` left the size alone, §7.10.1), through a class that
+  extends a specialization (`class PL extends C#(6)`, `PL::d[1] = 4`, §8.13),
+  for a type argument spelled like the parameter (`C#(T)` of
+  `class C #(type T = byte)`, §23.9), as the first use of a default
+  specialization, and through a package's typedef (`pkg::c_t::d = new[2]`,
+  §26.3). `always_comb` and `assign` that read such an array under any of
+  these names run again after a write to it (§9.2.2.2.1, §10.3.2).
+  (Silimate/xezim#665)
+* The first assignment of a pattern or of a whole array to an empty
+  associative array wakes the `always_comb` and `assign` that read it
+  (§7.9.11, §9.2.2.2.1). They kept the old value until a later write.
+  (Silimate/xezim#665)
+* A fixed-size array stored in a queue, a dynamic or an associative array
+  can come from a cast, a conditional, a call or a member of an object, also as
+  an item of a pattern (`m = '{4: f(r), 5: row_t'(r)}`, §6.24.1, §7.6,
+  §11.4.11). Such an element stayed zero or was left out of an associative
+  array. The arms of the conditional can be casts of a value of as many bits
+  (`m[0] = c ? row_t'(16'h1234) : r`, §6.24.3), and if the condition is x, each
+  element that both arms agree on is kept. A conditional inside the cast
+  (`row_t'(c ? h : 16'h0)`) has the width and sign of both its arms (§11.6.1).
+  The elements get the type of the row, so an x bit is 0 in a 2-state one
+  (§6.3.1). (Silimate/xezim#665)
+* In a subroutine, a row of a class's static queue, dynamic or associative
+  array copied to or compared with an array declared in the opposite direction
+  is paired from the left (`int x [2:0]; x = C::q[0]` for `static int
+  q[$][0:2]`, §7.6, §11.4.5). The copy lost an element, and `==` was false.
+  Rows of such a collection that are declared descending (`static int
+  q[$][2:0]`) are still paired by index, because the simulator does not keep
+  their direction. (Silimate/xezim#665)
+* A row of strings that a function returns keeps the length of each string
+  (§6.16) when it is stored in a module's queue or dynamic array. A whole copy
+  of a class's queue or dynamic array keeps rows of more than one dimension
+  (`int q[$][2][2]`, §7.6), and a pattern for a row of a static reaches its
+  elements (§10.9). (Silimate/xezim#665)
+* An append whose index reads the queue's size (`q[q.size()] = v`, also in a
+  row or through a `ref` formal) stores its value in the new element. The
+  index was evaluated again after the queue had grown, so the value went one
+  element further or was lost (§7.10.1). (Silimate/xezim#665)
+* The indexes of an `output` actual or a `$sscanf` target are evaluated once.
+  `f(q[g()][2])` called `g` three times (§11.4.1). (Silimate/xezim#665)
+* A class method that returns a fixed-size array can assign it to its own name
+  (`foreach (x[i]) twice[i] = 2 * x[i];`), element by element or whole
+  (§13.4.1). The caller got zeros, or kept its old values. An array of two or
+  more dimensions is returned too, also by `return x;`. (Silimate/xezim#665)
 * A static local of a task or function that has a 2-state type and an
   initializer (`static bit [31:0] r = 0;`) drops x and z when it is written,
   as other 2-state variables do (§6.3.1, §6.11.2). It kept them, so

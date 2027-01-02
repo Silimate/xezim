@@ -21,6 +21,64 @@ impl Simulator {
         structural
     }
 
+    /// §7.4.5, §8.9: gives the static queue or dynamic array stored at `name`
+    /// the row layout of a module's collection, if its elements are rows of a
+    /// fixed size (`static int q[$][3]`) `width` bits an element. Any other
+    /// `shape` is left alone.
+    pub(super) fn register_static_rows(
+        &mut self,
+        name: &str,
+        shape: CollShape,
+        declared_dims: Option<Vec<(i64, i64)>>,
+        width: u32,
+    ) {
+        let Some((_, tail)) = shape.dims.split_first() else {
+            return;
+        };
+        let rows: Option<Vec<_>> = tail
+            .iter()
+            .map(|d| match d {
+                Dim::Fixed(bounds) => *bounds,
+                _ => None,
+            })
+            .collect();
+        let Some(mut dims) = rows.filter(|d| !d.is_empty()) else {
+            return;
+        };
+        class_metadata!(self.module.coll_shapes, insert(name.to_string(), shape));
+        if let Some(declared) = declared_dims.filter(|d| d.len() == dims.len() + 1) {
+            class_metadata!(
+                self.module.unpacked_decl_dims,
+                insert(name.to_string(), declared)
+            );
+        }
+        if dims.len() == 1 {
+            class_metadata!(
+                self.module.arrays_2d,
+                insert(name.to_string(), ((0, 63), dims[0], width))
+            );
+        } else {
+            dims.insert(0, (0, 63));
+            class_metadata!(
+                self.module.arrays_nd,
+                insert(name.to_string(), (dims, width))
+            );
+        }
+    }
+
+    /// §7.4.5, §8.9: note that the rows of the static collection `store` have a
+    /// descending dimension (`static int q[$][2:0]`), going by the bounds of a
+    /// row in `array_prop_decl_dims`. They count as ascending all the same (see
+    /// `coll_fixed_row_dims`), so only `pairs_by_index` asks for this.
+    pub(super) fn note_static_row_direction(&mut self, store: &str, row: Option<&[(i64, i64)]>) {
+        if row.is_some_and(|row| row.iter().any(|&(left, right)| left > right)) {
+            class_metadata!(
+                self.module.descending_arrays,
+                insert(Self::name_with_suffix(store, "[]"))
+            );
+        }
+    }
+
     fn prearm_initial_structural_event_waits(&mut self, structural_outputs: &[bool]) {
         let eligible = |stmt: &Statement| {
             Self::plain_structural_event_head(stmt).is_some() && !Self::stmt_has_static_decl(stmt)
@@ -164,7 +222,7 @@ impl Simulator {
         self.init_two_state_struct_members();
         self.init_static_struct_holders();
         self.has_static_class_arrays =
-            (self.module.classes.values()).any(|cd| !cd.static_fixed_arrays.is_empty());
+            (self.module.classes.values()).any(|cd| Self::holds_static_arrays(cd));
         self.static_vif_array_names = self.static_vif_array_name_set();
         self.may_bind_static_vif =
             !self.vif_capable_static_set().is_empty() || !self.static_vif_array_names.is_empty();
@@ -771,7 +829,11 @@ impl Simulator {
                     cd.queue_property_names.contains(name),
                     cd.prop_coll_shapes.get(name).cloned(),
                     cd.array_prop_decl_dims.get(name).cloned(),
+                    // A module variable's type marks a name as its own, so a
+                    // bare store of a queue or dynamic array takes one only
+                    // if its elements are arrays.
                     (*is_assoc
+                        || keyed
                         || cd
                             .prop_coll_shapes
                             .get(name)
@@ -857,6 +919,15 @@ impl Simulator {
                     class_metadata!(self.module.queue_max_sizes, insert(name.clone(), capacity));
                 }
             }
+            if !outer_variable || name.contains("::") {
+                self.note_static_row_direction(&name, declared_dims.as_deref());
+            }
+            // Not to a module's queue of the same name.
+            if let Some(dt) = elem_type
+                && (is_assoc || name.contains("::") || !outer_variable)
+            {
+                self.module.var_decl_types.entry(name.clone()).or_insert(dt);
+            }
             if is_assoc {
                 class_metadata!(self.module.associative_arrays, entry(name.clone()))
                     .or_insert(is_str);
@@ -864,9 +935,6 @@ impl Simulator {
                 // element type, regardless of the value last written.
                 class_metadata!(self.module.assoc_elem_widths, entry(name.clone()))
                     .or_insert(width);
-                if let Some(dt) = elem_type {
-                    self.module.var_decl_types.entry(name.clone()).or_insert(dt);
-                }
                 if let Some(shape) = shape {
                     class_metadata!(self.module.coll_shapes, entry(name.clone())).or_insert(shape);
                 }
@@ -881,40 +949,11 @@ impl Simulator {
                 {
                     class_metadata!(self.module.coll_shapes, entry(name.clone()))
                         .or_insert_with(|| shape.clone());
-                    if let Some(dt) = elem_type {
-                        self.module.var_decl_types.entry(name.clone()).or_insert(dt);
-                    }
                 }
-                if let Some(shape) = shape
-                    && let Some((_, tail)) = shape.dims.split_first()
-                    && let Some(mut dims) = tail
-                        .iter()
-                        .map(|d| match d {
-                            Dim::Fixed(bounds) => *bounds,
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>()
-                    && !dims.is_empty()
-                {
-                    // §7.4.5, §8.9: static collections of fixed-size rows use
-                    // the same row layout as module collections.
-                    class_metadata!(self.module.coll_shapes, insert(name.clone(), shape));
-                    if let Some(declared) = declared_dims.filter(|d| d.len() == dims.len() + 1) {
-                        class_metadata!(
-                            self.module.unpacked_decl_dims,
-                            insert(name.clone(), declared)
-                        );
-                    }
-                    if dims.len() == 1 {
-                        class_metadata!(
-                            self.module.arrays_2d,
-                            insert(name.clone(), ((0, 63), dims[0], width))
-                        );
-                    } else {
-                        dims.insert(0, (0, 63));
-                        class_metadata!(self.module.arrays_nd, insert(name.clone(), (dims, width)));
-                    }
+                if let Some(shape) = shape {
+                    self.register_static_rows(&name, shape, declared_dims, width);
                 }
+                self.note_string_static(&name);
                 self.set_queue_size(&name, 0);
             }
         }
@@ -1310,7 +1349,8 @@ impl Simulator {
             .filter_map(|dt| self.spec_from_typedef_dt(dt))
             .collect();
         // §8.25: so does a typedef that gives no parameters (`typedef P #() PD;`)
-        // of a class whose static arrays the default specialization holds.
+        // of a class whose static arrays and queues the default
+        // specialization holds.
         referenced_specs.extend(referenced.iter().filter_map(|dt| {
             let DataType::TypeReference {
                 name, type_args, ..
@@ -1319,7 +1359,7 @@ impl Simulator {
                 return None;
             };
             let class = self.module.classes.get(&name.name.name)?;
-            if !type_args.is_empty() || class.static_fixed_arrays.is_empty() {
+            if !type_args.is_empty() || !Self::holds_static_arrays(class) {
                 return None;
             }
             Some((
@@ -1328,7 +1368,7 @@ impl Simulator {
             ))
         }));
         // §8.9, §8.13: so does `class E extends P #(12)`, whose objects never
-        // construct a `P #(12)` that would size its static arrays. An argument
+        // construct a `P #(12)` that would set up its static arrays. An argument
         // that may name a parameter of a module with several instances waits
         // for `new`, which knows the instance (§23.9).
         let per_instance = self.any_multi_modclass();

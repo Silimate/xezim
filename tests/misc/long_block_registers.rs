@@ -55,13 +55,25 @@ const MODES: [&[(&str, &str)]; 4] = [
     &[("XEZIM_TWO_STATE", "0")],
 ];
 
-const STATEMENTS: u32 = 5000;
+const STATEMENTS: u32 = 6000;
 
-/// One block of `STATEMENTS` statements of eight kinds.
+/// The statements between the first and the last 96. They only use up
+/// registers, and compile much faster than the inlined calls around them.
+const FILLER: std::ops::Range<u32> = 96..STATEMENTS - 96;
+
+/// One block of `STATEMENTS` statements: eight kinds at both ends, and
+/// assignments to an array between them.
 fn design() -> String {
     let mut body = String::new();
     for i in 0..STATEMENTS {
         let text = match i % 8 {
+            _ if FILLER.contains(&i) => format!(
+                "m[{}] = (m[{}] ^ (a + {i})) - (m[{}] & {});",
+                i % 8,
+                (i * 7 + 3) % 8,
+                (i * 5 + 1) % 8,
+                i * 13 + 7
+            ),
             0 => format!("a = (a ^ (b + {i})) * 32'd{} + (b >> 3);", 2 * i + 1),
             1 => format!("b = mix(a, b + {i});"),
             2 => format!("m[a[2:0]] = (a + b) ^ (b << {});", i % 31),
@@ -116,6 +128,10 @@ fn expected() -> Vec<String> {
     for _ in 0..3 {
         for i in 0..STATEMENTS {
             match i % 8 {
+                _ if FILLER.contains(&i) => {
+                    let (x, y) = (m[(i * 7 + 3) as usize % 8], m[(i * 5 + 1) as usize % 8]);
+                    m[i as usize % 8] = (x ^ a.wrapping_add(i)).wrapping_sub(y & (i * 13 + 7));
+                }
                 0 => {
                     a = (a ^ b.wrapping_add(i))
                         .wrapping_mul(2 * i + 1)

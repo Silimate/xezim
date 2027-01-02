@@ -199,9 +199,10 @@ endmodule
 /// argument the interpreter's order is not that of compiled code for a
 /// concatenation with several calls or reads, a cast on the right of an
 /// operator and an array element beside a call. Such a statement is left to
-/// the interpreter and prints what it did. One call beside literals compiles,
-/// and runs once also in the base of a part-select (§11.5.1), where the
-/// interpreter repeated it.
+/// the interpreter and prints what it did, and so is a call of `st`, whose
+/// body calls a method (`w.len()`). One call beside literals compiles, and runs
+/// once also in the base of a part-select (§11.5.1), where the interpreter
+/// repeated it.
 ///
 /// Verilator prints the same lines, except where the order is open and it goes
 /// from left to right: trace 12 for "two parts", 45 for "cast on the right",
@@ -257,7 +258,7 @@ endmodule
             "{env:?}"
         );
         let left = sites.matches("reason=Expr_Call_impure").count();
-        assert_eq!(left, 5, "{env:?}: interpreted calls:\n{sites}");
+        assert_eq!(left, 7, "{env:?}: interpreted calls:\n{sites}");
     }
 }
 
@@ -316,13 +317,13 @@ endmodule
 /// from a compiled block and for one from an `initial` block, which is
 /// interpreted. The standard leaves the order open, so what counts is that the
 /// block, which stores to an array element, doesn't change it, nor the value
-/// of an element that a call writes. A function with one call, or with calls
-/// that run in one order everywhere, is inlined.
+/// of an element that a call writes. A function with one call beside operands
+/// that the call cannot change is inlined.
 #[test]
 fn a_function_logs_the_same_order_from_every_caller() {
     let src = r#"
 module top;
-  int n, i; int log; logic k = 0; logic [15:0] r [0:18]; logic [7:0] m [0:3];
+  int n, i; int log; logic k = 0; logic [15:0] r [0:20]; logic [7:0] m [0:3];
   function automatic int t(int z); n++; log = log * 10 + z; return z; endfunction
   function automatic int up(int z); n++; log = log * 10 + z; m[1] = 9; return z; endfunction
   function automatic logic [15:0] two(); return {8'(t(1)), 8'(t(2))}; endfunction
@@ -343,6 +344,9 @@ module top;
   function automatic logic [15:0] base(logic [15:0] a); return a[4'(t(4)) +: 8]; endfunction
   function automatic logic [15:0] cast(logic [7:0] a); return 16'(t(3)) + a; endfunction
   function automatic logic [15:0] element(); return up(1) + m[1]; endfunction
+  function automatic int pure_copy(int a); return a; endfunction
+  function automatic logic [15:0] replicated(); return up(1) * {2{m[1][3:0]}}; endfunction
+  function automatic logic [15:0] both(); return pure_copy(m[1]) | pure_copy(up(1)); endfunction
   function automatic logic [15:0] chain(logic [7:0] a); logic [15:0] y; y = one(a); return {8'(one_local(1)), y[7:0]}; endfunction
   task show(string c, string s, logic [15:0] v); $display("CHECK %s %s %h log=%0d", c, s, v, log); n = 0; log = 0; i = 9; m[1] = 3; endtask
   `define ALL(C) n = 0; log = 0; i = 9; \
@@ -356,7 +360,8 @@ module top;
     r[12] = plain(); show(C, "operator", r[12]); r[13] = one(5); show(C, "one", r[13]); \
     r[14] = one_local(5); show(C, "one, local", r[14]); r[15] = base(16'h1234); show(C, "base", r[15]); \
     r[16] = cast(5); show(C, "one cast", r[16]); r[17] = chain(5); show(C, "chain", r[17]); \
-    r[18] = element(); show(C, "element", r[18]);
+    r[18] = element(); show(C, "element", r[18]); r[19] = replicated(); show(C, "replicated read", r[19]); \
+    r[20] = both(); show(C, "pure calls", r[20]);
   always @(posedge k) begin `ALL("B") end
   always @(posedge k) begin m[1] = 3; `ONE("B") end
   initial begin #1 k = 1; #2 `ALL("I") `ONE("I") $finish; end
@@ -397,11 +402,13 @@ endmodule
                     "one cast 0008 log=3",
                     "chain 0305 log=33",
                     "element 0004 log=1",
+                    "replicated read 0033 log=1",
+                    "pure calls 0009 log=1",
                 ],
                 "{env:?}"
             );
         }
         let left = sites.matches("reason=Expr_Call_impure").count();
-        assert_eq!(left, 13, "{env:?}: interpreted calls:\n{sites}");
+        assert_eq!(left, 16, "{env:?}: interpreted calls:\n{sites}");
     }
 }

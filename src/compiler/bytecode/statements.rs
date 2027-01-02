@@ -84,6 +84,7 @@ impl<'a> BytecodeCompiler<'a> {
         let ok = self.compile_stmt_or_fallback(stmt);
         self.in_block = false;
         if !self.ran_out {
+            // This try counts, so print what it left to the interpreter.
             for line in std::mem::take(&mut self.held_trace) {
                 eprintln!("{line}");
             }
@@ -99,6 +100,7 @@ impl<'a> BytecodeCompiler<'a> {
         self.in_block && self.ran_out
     }
 
+    /// Compile `stmt`, or leave it to the interpreter where it may fall back.
     fn compile_stmt_or_fallback(&mut self, stmt: &Statement) -> bool {
         if self.first_try_ran_out() {
             return false;

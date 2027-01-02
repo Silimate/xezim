@@ -166,6 +166,7 @@ mod class_param_siblings;
 mod class_program_test;
 mod class_property_edge_operands_993;
 mod class_property_packed_selects;
+mod class_property_row_selects;
 mod class_property_param_width;
 mod class_scoped_enum;
 mod class_type_param_properties;

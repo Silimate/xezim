@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// §6.24.1, §11.7: a cast that evaluates its operand, its last argument, once.
+fn is_cast(name: &str) -> bool {
+    matches!(
+        name,
+        "$__xz_type_cast" | "$__xz_size_cast" | "$signed" | "$unsigned"
+    )
+}
+
 impl<'a> BytecodeCompiler<'a> {
     pub(super) fn stmt_has_break_or_continue(stmt: &Statement) -> bool {
         match &stmt.kind {
@@ -2126,7 +2134,7 @@ impl<'a> BytecodeCompiler<'a> {
         // struct or typedef local or formal (`A t = new(v);`) needs the
         // interpreter's typed frame, which the pure-call inliner does not
         // rebuild for a body with effects.
-        if impure_inline && !Self::impure_inline_types_ok(&fd) {
+        if impure_inline && !Self::impure_inline_types_ok(&fd, self.impure_string_ok) {
             self.bail("Expr_Call_impure_types");
             return None;
         }
@@ -3398,9 +3406,9 @@ impl<'a> BytecodeCompiler<'a> {
 
     fn compile_pure_body(&mut self, items: &[Statement]) -> bool {
         // The body's own statements decide where its calls may inline.
-        let saved_impure = std::mem::replace(&mut self.impure_inline_ok, false);
+        let saved_impure = self.admit_effects(false, false);
         let ok = self.compile_pure_body_items(items);
-        self.impure_inline_ok = saved_impure;
+        (self.impure_inline_ok, self.impure_string_ok) = saved_impure;
         ok
     }
 
@@ -3474,7 +3482,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// The result, formals and every local of `fd` are plain integral
     /// vectors or atoms, `bit`/`logic` scalars, or reals (see the
     /// effectful-inline admission in `compile_pure_call`).
-    fn impure_inline_types_ok(fd: &FunctionDeclaration) -> bool {
+    fn impure_inline_types_ok(fd: &FunctionDeclaration, strings: bool) -> bool {
         use crate::ast::types::DataType as DT;
         fn plain(dt: &DT) -> bool {
             matches!(
@@ -3515,7 +3523,8 @@ impl<'a> BytecodeCompiler<'a> {
         }
         // §13.5.1: a `string` input is a copy, which a register holds.
         let string_input = |p: &crate::ast::decl::FunctionPort| {
-            p.direction == PortDirection::Input
+            strings
+                && p.direction == PortDirection::Input
                 && matches!(
                     p.data_type,
                     DT::Simple {
@@ -3557,23 +3566,142 @@ impl<'a> BytecodeCompiler<'a> {
             ExprKind::Index { expr, index } => {
                 Self::calls_evaluated_once(expr) && Self::calls_evaluated_once(index)
             }
+            _ => !Self::expr_has_effect(e),
+        }
+    }
+
+    /// Let calls with effects inline in what compiles next, if `plain` (the
+    /// forms of `calls_evaluated_once`) or `operand` (`operand_calls_in_order`)
+    /// holds for it; returns what held before.
+    pub(super) fn admit_effects(&mut self, plain: bool, operand: bool) -> (bool, bool) {
+        (
+            std::mem::replace(&mut self.impure_inline_ok, plain || operand),
+            std::mem::replace(&mut self.impure_string_ok, operand),
+        )
+    }
+
+    /// §11.3.5, §13.4: every call in `e` is evaluated exactly once, and in the
+    /// order of the interpreter. Beside the forms of `calls_evaluated_once`:
+    /// the parts of a concatenation, the operand of a cast and the base of an
+    /// indexed part-select. An argument of a call must not show an order, which
+    /// the standard leaves open and the interpreter takes differently there: no
+    /// callee in it has an effect, or one call stands beside literals.
+    pub(super) fn operand_calls_in_order(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call(c) => c.args.iter().all(|a| {
+                self.operand_calls_in_order(a)
+                    && (!self.callee_has_effect(a) || Self::is_lone_call(a))
+            }),
+            ExprKind::Paren(x) => self.operand_calls_in_order(x),
+            ExprKind::Unary { operand, .. } => self.operand_calls_in_order(operand),
+            ExprKind::Binary { left, right, .. } => {
+                self.operand_calls_in_order(left) && self.operand_calls_in_order(right)
+            }
+            ExprKind::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.operand_calls_in_order(condition)
+                    && !Self::expr_has_effect(then_expr)
+                    && !Self::expr_has_effect(else_expr)
+            }
+            ExprKind::Index { expr, index } => {
+                self.operand_calls_in_order(expr) && self.operand_calls_in_order(index)
+            }
             // §11.5.1: the width of an indexed part-select is a constant.
             ExprKind::RangeSelect(sel) if sel.kind != RangeKind::Constant => {
-                Self::calls_evaluated_once(&sel.expr)
-                    && Self::calls_evaluated_once(&sel.left)
+                self.operand_calls_in_order(&sel.expr)
+                    && self.operand_calls_in_order(&sel.left)
                     && !Self::expr_has_effect(&sel.right)
             }
-            ExprKind::Concatenation(parts) => parts.iter().all(Self::calls_evaluated_once),
-            // §6.24.1: a cast evaluates its operand once.
-            ExprKind::SystemCall(call)
-                if matches!(
-                    call.name.as_str(),
-                    "$__xz_type_cast" | "$__xz_size_cast" | "$signed" | "$unsigned"
-                ) =>
-            {
-                call.args.iter().all(Self::calls_evaluated_once)
+            ExprKind::Concatenation(parts) => parts.iter().all(|p| self.operand_calls_in_order(p)),
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.iter().all(|a| self.operand_calls_in_order(a))
             }
             _ => !Self::expr_has_effect(e),
+        }
+    }
+
+    /// One call, alone or beside literals only.
+    fn is_lone_call(e: &Expression) -> bool {
+        fn literal(e: &Expression) -> bool {
+            match &e.kind {
+                ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
+                ExprKind::Paren(x) => literal(x),
+                ExprKind::Unary { operand, .. } => literal(operand),
+                ExprKind::SystemCall(c) if is_cast(&c.name) => c.args.last().is_some_and(literal),
+                _ => false,
+            }
+        }
+        match &e.kind {
+            ExprKind::Call(_) => true,
+            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => Self::is_lone_call(x),
+            ExprKind::Binary { left, right, .. } => {
+                (Self::is_lone_call(left) && literal(right))
+                    || (literal(left) && Self::is_lone_call(right))
+            }
+            // The selected vector is read after its index.
+            ExprKind::RangeSelect(sel) => {
+                matches!(sel.expr.kind, ExprKind::Ident(_)) && Self::is_lone_call(&sel.left)
+            }
+            ExprKind::Concatenation(parts) => {
+                parts.iter().filter(|p| !literal(p)).count() == 1
+                    && parts.iter().any(Self::is_lone_call)
+            }
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.last().is_some_and(Self::is_lone_call)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether evaluating `e` can change anything, with the body of each
+    /// function it calls looked at. Anything not understood can.
+    fn callee_has_effect(&self, e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call(c) => {
+                let name = match &c.func.kind {
+                    ExprKind::Ident(h) if h.path.iter().all(|s| s.selects.is_empty()) => {
+                        match h.path.as_slice() {
+                            [f] => self.scoped_callee_name(f.name.name.clone()),
+                            [p, f] if h.root.is_none() => {
+                                self.package_callee_name(&p.name.name, &f.name.name)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let pure = name.is_some_and(|name| {
+                    self.functions.and_then(|f| f.get(&name)).is_some_and(|fd| {
+                        self.deferred_functions.and_then(|d| d.get(&name)).is_none()
+                            && self.fn_is_pure_in_ext(fd, &name, self.callee_ext_reads_ok(&name))
+                    })
+                });
+                !pure || c.args.iter().any(|a| self.callee_has_effect(a))
+            }
+            ExprKind::Paren(x) => self.callee_has_effect(x),
+            ExprKind::Unary { op, operand } => {
+                matches!(
+                    op,
+                    UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr
+                ) || self.callee_has_effect(operand)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.callee_has_effect(left) || self.callee_has_effect(right)
+            }
+            ExprKind::Index { expr, index } => {
+                self.callee_has_effect(expr) || self.callee_has_effect(index)
+            }
+            ExprKind::RangeSelect(sel) => {
+                self.callee_has_effect(&sel.expr) || self.callee_has_effect(&sel.left)
+            }
+            ExprKind::Concatenation(parts) => parts.iter().any(|p| self.callee_has_effect(p)),
+            ExprKind::SystemCall(c) if is_cast(&c.name) => {
+                c.args.iter().any(|a| self.callee_has_effect(a))
+            }
+            _ => Self::expr_has_effect(e),
         }
     }
 

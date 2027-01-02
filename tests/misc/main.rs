@@ -487,3 +487,4 @@ mod return_variable_default;
 mod return_variable_scope;
 mod scoped_timing_regressions;
 mod effects_in_operands_inline;
+mod free_function_parameters;

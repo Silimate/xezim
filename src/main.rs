@@ -2521,6 +2521,8 @@ fn run_main() -> i32 {
     // silimate: the fork settles a property `or` early and arms every top's event-headed always blocks first by default
     xezim::compiler::simulator::set_sva_or_settle_early(true);
     xezim::compiler::simulator::set_time0_arm_all_roots_first(true);
+    // silimate: the fork wakes the waiters of an event in the order they began to wait by default
+    xezim::compiler::simulator::set_wake_fifo(true);
     // silimate: the fork reruns self-latching always blocks for late inputs unless the variable is 0
     xezim::compiler::simulator::set_always_rerun_late_inputs(
         env::var("XEZIM_ALWAYS_RERUN_LATE_INPUTS").map_or(true, |v| v != "0"),
@@ -3965,6 +3967,17 @@ fn run_main() -> i32 {
                 "Warning: --{}toggle-integers has no effect without toggle coverage",
                 if on { "" } else { "no-" }
             );
+        }
+    }
+    // §4.7: the order of the processes that wait for one event. Without the
+    // variable, the command line's default set at the start stays.
+    match env::var("XEZIM_WAKE_ORDER").as_deref() {
+        Err(_) | Ok("") => {}
+        Ok("fifo") => xezim::compiler::simulator::set_wake_fifo(true),
+        Ok("lifo") => xezim::compiler::simulator::set_wake_fifo(false),
+        Ok(v) => {
+            eprintln!("Error: XEZIM_WAKE_ORDER={}: want fifo or lifo", v);
+            std::process::exit(1);
         }
     }
     // `--code-coverage-constant` wins over XEZIM_CODE_COVERAGE_CONSTANT.

@@ -262,7 +262,14 @@ impl Simulator {
         pid: usize,
         stmts: &ProcCont,
     ) {
-        if is_intra_nba_pid(pid) && stmts.frame().is_empty() && stmts.next.is_none() {
+        // `RENEW_PID` is a turn, not a process: a waiter that counts its events
+        // takes its new place (`EventWaiters::renew`, below). It has no pending
+        // write, so this branch would drop it.
+        if is_intra_nba_pid(pid)
+            && pid != RENEW_PID
+            && stmts.frame().is_empty()
+            && stmts.next.is_none()
+        {
             if let Some(intra) = stmts.pending_intra.as_deref() {
                 let saved_hint = self.name_resolve_hint.borrow_mut().take();
                 if intra.remaining_events > 1 && intra.rearm_event.is_some() {
@@ -279,12 +286,21 @@ impl Simulator {
         }
         // §24.3 / §4.4: a program process woken outside the Reactive region
         // resumes there, after this slot's NBA updates and clocking events.
+        // So does the turn of one, whose process `woken_pid` names.
         if !self.program_pids.is_empty()
             && !self.in_reactive_drain
-            && self.program_pids.contains(&pid)
+            && self
+                .program_pids
+                .contains(&self.event_waiters.woken_pid(pid, stmts))
         {
             self.reactive_conts.push((pid, stmts.clone()));
             self.late_resume_epoch += 1;
+            return;
+        }
+        // §9.4.2.2: the turn of a waiter that counts its events. It goes behind
+        // the processes that ran before this turn; no process runs here.
+        if pid == RENEW_PID {
+            self.event_waiters.renew(stmts.renewed_seq());
             return;
         }
         // §21.2.1.7: swap in THIS process's lexical `%m` chain for the run and

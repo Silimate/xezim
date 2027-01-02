@@ -3712,12 +3712,11 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
-    /// §11.3.5: whether the calls with effects in each expression of `body`
-    /// run in the same order in the interpreter, which takes the parts of a
-    /// concatenation from right to left and some right operands first
-    /// (`reads_before_call`), as in compiled code. That holds for the other
-    /// forms of `calls_evaluated_once` and where there is no more than one
-    /// call, beside operands that it cannot change. What isn't understood
+    /// §11.3.5: whether no expression of `body` shows in which order its
+    /// operands are evaluated: it has no call with effects, or one beside
+    /// operands that the call cannot change. The interpreter takes some
+    /// operands from right to left, or reads them before a call on their left,
+    /// where compiled code goes from left to right. What isn't understood
     /// doesn't pass.
     fn body_hides_call_order(&self, body: &[Statement]) -> bool {
         let own: Vec<&str> = body
@@ -3738,7 +3737,6 @@ impl<'a> BytecodeCompiler<'a> {
         use crate::ast::stmt::ForInit;
         let value = |e: &Expression| {
             !self.callee_has_effect(e)
-                || (Self::calls_evaluated_once(e) && !self.reads_before_call(e, own))
                 || (self.operand_calls_in_order(e, own) && self.is_lone_call(e, own))
         };
         let store = |lvalue: &Expression, rvalue: &Expression| {
@@ -3746,6 +3744,11 @@ impl<'a> BytecodeCompiler<'a> {
         };
         let expr = |e: &Expression| match &e.kind {
             ExprKind::AssignExpr { lvalue, rvalue } => store(lvalue, rvalue),
+            // §11.4.2: `n++` as a whole statement has no operand beside it.
+            ExprKind::Unary {
+                op: UnaryOp::PreIncr | UnaryOp::PreDecr | UnaryOp::PostIncr | UnaryOp::PostDecr,
+                operand,
+            } => !Self::expr_has_effect(operand),
             _ => value(e),
         };
         let stmt = |s: &Statement| self.stmt_hides_call_order(s, own);
@@ -3799,41 +3802,6 @@ impl<'a> BytecodeCompiler<'a> {
                 body,
             } => value(condition) && stmt(body),
             StatementKind::SeqBlock { stmts, .. } => stmts.iter().all(stmt),
-            _ => false,
-        }
-    }
-
-    /// §11.3.5: whether a call with effects in `e` is the left operand of an
-    /// operator and the right one is an element, a part, a member or a cast,
-    /// which the interpreter takes before the call.
-    fn reads_before_call(&self, e: &Expression, own: &[&str]) -> bool {
-        let first = |mut r: &Expression| {
-            while let ExprKind::Paren(x) = &r.kind {
-                r = x;
-            }
-            // A plain variable is read after the call in both; so is what is
-            // computed from operands, whose reads come in their own order.
-            let plain = match &r.kind {
-                ExprKind::Ident(h) => {
-                    h.root.is_none() && matches!(h.path.as_slice(), [v] if v.selects.is_empty())
-                }
-                ExprKind::Index { .. }
-                | ExprKind::RangeSelect(_)
-                | ExprKind::MemberAccess { .. }
-                | ExprKind::SystemCall(_) => false,
-                _ => true,
-            };
-            !plain && !self.is_steady(r, own)
-        };
-        let rec = |x: &Expression| self.reads_before_call(x, own);
-        match &e.kind {
-            ExprKind::Binary { left, right, .. } => {
-                (self.callee_has_effect(left) && first(right)) || rec(left) || rec(right)
-            }
-            ExprKind::Paren(x) | ExprKind::Unary { operand: x, .. } => rec(x),
-            ExprKind::Conditional { condition, .. } => rec(condition),
-            ExprKind::Index { expr, index } => rec(expr) || rec(index),
-            ExprKind::Call(c) => c.args.iter().any(rec),
             _ => false,
         }
     }

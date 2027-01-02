@@ -49,8 +49,8 @@ impl Simulator {
             return;
         };
         // silimate: §8.4: a result that was dropped or only compared is still
-        // pending here and must not bind the next handle. `val` may be cut: a
-        // property of this type is one bit wide.
+        // pending here and must not bind the next handle. `val` has the width
+        // of its target.
         let token = Value::from_u64(Self::iface_handle_token(&nm), val.width);
         if val.to_u64() == token.to_u64() {
             // §25.9/§8.9: a static virtual-interface property binds too.

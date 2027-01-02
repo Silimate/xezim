@@ -26,7 +26,7 @@ endclass
 module top;
   ifc i1(1);
   ifc i2(2);
-  holder h;
+  holder h, unset;
   node x;
   virtual ifc w;
   box #(virtual ifc) b;
@@ -58,6 +58,9 @@ module top;
     w = i1;
     w = holder::shared;
     $display("T|scoped %0d", w.id);
+    unset = new;
+    holder::shared = unset.get();
+    $display("T|null %0d", holder::shared == unset.v);
     b = new;
     b.val = h.get();
     w = i1;

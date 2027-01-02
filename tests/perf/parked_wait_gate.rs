@@ -3,8 +3,8 @@
 //! the collection has been written, not at every scheduling pass, and still
 //! resumes at the same point of the time step. Each design runs with the gate,
 //! without it (`XEZIM_COND_GATE=0`), and with a check of every evaluation that
-//! the gate saves (`2`). The expected lines agree with a second simulator, but
-//! for an order inside one time step that §4.7 leaves open.
+//! the gate saves (`2`). The expected lines follow §9.4.3 and §14.13; where §4.7
+//! leaves an order inside one time step open, they keep the one without the gate.
 use std::process::Command;
 
 struct Outcome {
@@ -1006,8 +1006,7 @@ T|1222 end"#;
 
 /// §25.9: a wait through a virtual interface ends when the handle is pointed at
 /// an instance whose sample makes it true, whatever holds the handle and also
-/// when the instance it named before has the handle's own name. (The second
-/// simulator doesn't build the comparison with `null`.)
+/// when the instance it named before has the handle's own name.
 #[test]
 fn a_moved_virtual_interface_ends_its_wait() {
     let (gated, polled) = resumes_as_if_polled(MOVED, MOVED_LINES);

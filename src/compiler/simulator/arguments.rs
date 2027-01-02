@@ -4,6 +4,15 @@ use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
 
+/// Where the dynamic members of a struct actual come from: storage below
+/// `caller_base`, or a call's return staging. With `stage_members` they are
+/// installed once every actual is evaluated (`install_struct_formal_colls`).
+struct StructArgSource {
+    caller_base: Option<String>,
+    ret_staged: Option<String>,
+    stage_members: bool,
+}
+
 impl Simulator {
     /// `exec_let_call` in an expression with a context width: a let instance
     /// is its parenthesized body, so it takes part in the width of the
@@ -391,7 +400,13 @@ impl Simulator {
             if let Some(dt) = self.class_local_typedef(cname, tn) {
                 return Self::ret_conv_of(super::elaborate::resolve_typedef_chain(dt, tt), tt);
             }
-            if self.class_member_names().params.contains(tn) {
+            if self.class_member_names().params.contains(tn)
+                || self
+                    .module
+                    .classes
+                    .get(cname)
+                    .is_some_and(|cd| cd.type_param_names.iter().any(|t| t == tn))
+            {
                 return match self.type_param_concrete_in(rt, cname) {
                     Some(c) => self.concrete_ret_conv(&c),
                     None => RetConv::Keep,
@@ -1089,17 +1104,26 @@ impl Simulator {
         // §13.5: the parser has resolved inherited types. A remaining
         // implicit formal is integral, including scalar `input v`.
         port.dimensions.is_empty()
+            // Packed arrays need per-frame element widths and range labels.
+            && !matches!(&port.data_type,
+                DataType::IntegerVector { dimensions, .. }
+                | DataType::Implicit { dimensions, .. } if dimensions.len() > 1)
             && matches!(
                 port.data_type,
                 DataType::IntegerAtom { .. }
-                    | DataType::IntegerVector { .. }
-                    | DataType::Implicit { .. }
                     | DataType::Real { .. }
                     | DataType::Simple {
                         kind: crate::ast::types::SimpleType::String,
                         ..
                     }
             )
+            || (port.dimensions.is_empty()
+                && matches!(
+                    &port.data_type,
+                    DataType::IntegerVector { dimensions, .. }
+                        | DataType::Implicit { dimensions, .. }
+                        if dimensions.len() <= 1
+                ))
     }
 
     /// The SHAPE a call actual may be context-sized for: a plain scalar
@@ -1437,9 +1461,9 @@ impl Simulator {
         dims
     }
 
-    /// §7.2, §7.4: the shape of each fixed one-dimensional unpacked array
-    /// member of the procedural-block unpacked structure `base`, whose leaves
-    /// live by name, as a module-scope variable's members get theirs at
+    /// §7.2, §7.4: the shape of each fixed unpacked array member of the
+    /// procedural-block unpacked structure `base`, whose leaves live by
+    /// name, as a module-scope variable's members get theirs at
     /// elaboration: a whole-array write (`s.m = '{default: 2.5}`) finds its
     /// elements through it.
     pub(super) fn register_local_struct_member_arrays(
@@ -1461,11 +1485,14 @@ impl Simulator {
                         let inner = inner.clone();
                         self.register_local_struct_member_arrays(&key, &inner, depth + 1);
                     }
-                    (None, [_]) => {
+                    (None, [_, ..]) => {
                         let Some(lists) = self.member_dim_indices(&dims) else {
                             continue;
                         };
-                        let (Some(&lo), Some(&hi)) = (lists[0].iter().min(), lists[0].iter().max())
+                        // Each dimension's bounds as declared.
+                        let bounds: Option<Vec<(i64, i64)>> =
+                            lists.iter().map(|l| Some((*l.first()?, *l.last()?))).collect();
+                        let Some(bounds) = bounds.filter(|_| !self.has_array_entry(&key) && !self.has_array_2d_or_nd(&key))
                         else {
                             continue;
                         };
@@ -1475,9 +1502,28 @@ impl Simulator {
                             Some(&self.module.typedefs),
                         )
                         .max(1);
-                        if !self.has_array_entry(&key) {
-                            self.meta_note(&key);
-                            class_metadata!(self.module.arrays, insert(key, (lo, hi, w)));
+                        self.meta_note(&key);
+                        if bounds.iter().any(|&(l, r)| l > r) {
+                            class_metadata!(
+                                self.module.unpacked_decl_dims,
+                                insert(key.clone(), bounds.clone())
+                            );
+                        }
+                        if bounds[0].0 > bounds[0].1 {
+                            class_metadata!(self.module.descending_arrays, insert(key.clone()));
+                        }
+                        let ranges: Vec<(i64, i64)> =
+                            bounds.iter().map(|&(l, r)| (l.min(r), l.max(r))).collect();
+                        match ranges[..] {
+                            [(lo, hi)] => {
+                                class_metadata!(self.module.arrays, insert(key, (lo, hi, w)));
+                            }
+                            [first, second] => {
+                                class_metadata!(self.module.arrays_2d, insert(key, (first, second, w)));
+                            }
+                            _ => {
+                                class_metadata!(self.module.arrays_nd, insert(key, (ranges, w)));
+                            }
                         }
                     }
                     _ => {}
@@ -1521,6 +1567,14 @@ impl Simulator {
             )
         };
         for m in &su.members {
+            if matches!(su.kind, crate::ast::types::StructUnionKind::Union)
+                && !std::ptr::eq(&su.members[0], m)
+            {
+                // §7.2.2/§11.4.14.1: an UNTAGGED union streams/packs as its
+                // FIRST member only; the other members are alternate views
+                // of the same storage and add no width.
+                continue;
+            }
             let mw = super::elaborate::resolve_type_width(
                 &m.data_type,
                 Some(&self.module.parameters),
@@ -1528,6 +1582,37 @@ impl Simulator {
             );
             let is_real = self.dt_is_real(&m.data_type);
             let nested = self.unpacked_struct_of(&m.data_type);
+            // §11.4.14.1 / §7.2.2: an UNTAGGED union member streams/packs as
+            // its FIRST member only (the other members are alternate views of
+            // the same storage and add no width). `unpacked_struct_of` skips
+            // unions (`spreads_member_wise` excludes them), so the member
+            // would otherwise become one opaque leaf of the widest member's
+            // width; instead emit its first member as a leaf.
+            let union_first: Option<(String, u32, bool)> =
+                match self.resolve_dt_ref(&m.data_type) {
+                    crate::ast::types::DataType::Struct(u)
+                        if matches!(
+                            u.kind,
+                            crate::ast::types::StructUnionKind::Union
+                        ) =>
+                    {
+                        u.members.first().and_then(|fm| {
+                            let fmw = super::elaborate::resolve_type_width(
+                                &fm.data_type,
+                                Some(&self.module.parameters),
+                                Some(&self.module.typedefs),
+                            );
+                            fm.declarators.first().map(|fmd| {
+                                (
+                                    fmd.name.name.clone(),
+                                    fmw,
+                                    self.dt_is_real(&fm.data_type),
+                                )
+                            })
+                        })
+                    }
+                    _ => None,
+                };
             for md in &m.declarators {
                 // §7.5/§7.10: a dynamic / queue / associative member is a
                 // collection of its own (`struct_coll_members`), not a leaf.
@@ -1575,15 +1660,28 @@ impl Simulator {
                             }
                         }
                     }
-                    None => match &nested {
-                        Some(inner) => self.unpacked_struct_leaves(
-                            &mkey,
-                            &mexpr,
-                            &inner.clone(),
-                            depth + 1,
-                            out,
-                        ),
-                        None => out.push((mkey, mexpr, mw, is_real)),
+                    None => {
+                        if let Some((fnm, fw, fr)) = &union_first {
+                            // §11.4.14.1: an untagged union member streams as
+                            // its FIRST member only.
+                            out.push((
+                                format!("{mkey}.{fnm}"),
+                                mk_member(&mexpr, fnm),
+                                *fw,
+                                *fr,
+                            ));
+                        } else {
+                            match &nested {
+                                Some(inner) => self.unpacked_struct_leaves(
+                                    &mkey,
+                                    &mexpr,
+                                    &inner.clone(),
+                                    depth + 1,
+                                    out,
+                                ),
+                                None => out.push((mkey, mexpr, mw, is_real)),
+                            }
+                        }
                     },
                 }
             }
@@ -1939,9 +2037,47 @@ impl Simulator {
             return None;
         }
         // Only this call's `return` may leave dynamic members staged.
-        if xezim_core::vhdl::enabled() { self.pending_ret_struct = None; }
+        self.pending_ret_struct = None;
         let v = self.eval_expr(e);
-        Some(self.split_packed_struct(base, su, &v).into_iter().collect())
+        let mut leaves = self.split_packed_struct(base, su, &v);
+        // §6.11.3, §13.4.1: the packed value has no sign per member.
+        for (key, leaf) in &mut leaves {
+            if !leaf.is_real
+                && self
+                    .struct_leaf_type(su, &key[base.len()..])
+                    .is_some_and(|dt| self.type_is_signed_concrete(dt))
+            {
+                leaf.is_signed = true;
+            }
+        }
+        Some(leaves.into_iter().collect())
+    }
+
+    /// The type of the member that leaf `tail` (`.a`, `.inner.x`,
+    /// `.arr[2].y`, as `struct_leaf_layout` spells a key after its base)
+    /// names in `su`.
+    fn struct_leaf_type<'a>(
+        &'a self,
+        mut su: &'a crate::ast::types::StructUnionType,
+        tail: &str,
+    ) -> Option<&'a DataType> {
+        let mut segs = tail.strip_prefix('.')?.split('.').peekable();
+        loop {
+            let seg = segs.next()?;
+            let name = seg.split('[').next().unwrap_or(seg);
+            let dt = &su
+                .members
+                .iter()
+                .find(|m| m.declarators.iter().any(|d| d.name.name == name))?
+                .data_type;
+            if segs.peek().is_none() {
+                return Some(dt);
+            }
+            match self.resolve_dt_ref(dt) {
+                DataType::Struct(inner) => su = inner,
+                _ => return None,
+            }
+        }
     }
 
     /// The lvalue naming leaf `tail` (`.a`, `.inner.x`, `.arr[2].y`, as
@@ -1999,6 +2135,10 @@ impl Simulator {
         locals: &mut HashMap<String, Value>,
     ) -> Option<Vec<(String, Expression)>> {
         let su = self.unpacked_struct_of(dt)?;
+        // §6.18, §7.4: a typedef of an array of structs is no struct.
+        if !self.member_dims(dt, &[]).is_empty() {
+            return None;
+        }
         // §11.4.11, §13.5: a conditional actual is the arm its predicate
         // selects (or, when ambiguous, both arms merged), evaluated once;
         // reading `(c ? a : b).m` per member read 0.
@@ -2022,8 +2162,7 @@ impl Simulator {
         // unpacked struct, or that carries an unpacked dimension, has no
         // storage of its own — only the leaves beneath it do. Binding only the
         // top level left `p.inner.x` and `p.arr[i]` unbound in the callee.
-        let mut leaves = Vec::new();
-        self.unpacked_struct_leaves(port_name, arg, &su, 0, &mut leaves);
+        let leaves = self.struct_formal_leaves_cached(port_name, arg, &su);
         self.any_struct_formal_markers = true;
         self.note_struct_root(port_name);
         locals.insert(format!("{}.", port_name), Value::zero(1));
@@ -2042,8 +2181,9 @@ impl Simulator {
         // §10.9.2: a pattern actual of a struct with dynamic members is
         // assigned to a staging struct, which then binds like a struct
         // variable actual: leaf values cannot carry a dynamic member.
-        let stage_members = xezim_core::vhdl::enabled();
-        let dyn_members = stage_members && !self.struct_coll_members(&su).is_empty();
+        let dyn_members =
+            self.struct_colls_possible() && !self.struct_coll_members(&su).is_empty();
+        let stage_members = xezim_core::vhdl::enabled() || dyn_members;
         let mut pattern_tmp = if dyn_members && matches!(dir, PortDirection::Input) {
             self.stage_struct_pattern_arg(port_name, &su, arg)
         } else {
@@ -2084,69 +2224,14 @@ impl Simulator {
         // actual is evaluated (`install_struct_formal_colls`): installing
         // here would clobber a caller variable a later actual still reads.
         if self.struct_colls_possible() {
-            let caller_base = pattern_tmp.clone().or_else(|| self.flat_member_name(arg));
+            let caller_base = pattern_tmp.clone().or_else(|| self.struct_arg_storage(arg));
             let ret_staged = if stage_members && caller_base.is_none() && call_vals.is_some() {
                 self.pending_ret_struct.take()
             } else {
                 None
             };
-            let stage_root = format!(
-                "__xz_arg_struct__{}.{}",
-                self.queue_frame_saves.len(),
-                port_name
-            );
-            for (sfx, kind, dt, sk) in self.struct_coll_members(&su) {
-                let local = format!("{}.{}", port_name, sfx);
-                let caller = caller_base
-                    .as_ref()
-                    .map(|b| format!("{}.{}", b, sfx))
-                    .filter(|c| self.ensure_struct_member_coll(c));
-                let same = caller.as_deref() == Some(local.as_str());
-                if same || !stage_members {
-                    if !(same && copies_out) {
-                        self.snapshot_queue_local(&local);
-                    }
-                    self.register_struct_member_coll_as(&local, kind, &dt, sk);
-                    if !same || !copies_in {
-                        self.clear_coll(&local, kind);
-                    }
-                    if same { continue; }
-                    if let Some(caller) = caller {
-                        if copies_in { self.copy_coll(&local, &caller, kind); }
-                        if copies_out && kind != StructCollKind::Assoc {
-                            self.pending_struct_coll_wb.push((local, caller));
-                        }
-                    }
-                    continue;
-                }
-                let source = caller.clone().or_else(|| {
-                    ret_staged
-                        .as_ref()
-                        .map(|r| format!("{}.{}", r, sfx))
-                        .filter(|r| {
-                            self.module.dynamic_arrays.contains(r)
-                                || self.module.associative_arrays.contains_key(r)
-                        })
-                });
-                let staged = match source {
-                    Some(src) if copies_in => {
-                        let tmp = format!("{}.{}", stage_root, sfx);
-                        self.register_struct_member_coll_as(&tmp, kind, &dt, sk);
-                        self.clear_coll(&tmp, kind);
-                        self.copy_coll_typed(&tmp, &src, kind, &dt);
-                        Some(tmp)
-                    }
-                    _ => None,
-                };
-                self.pending_struct_coll_in
-                    .push((local.clone(), kind, dt, sk, staged));
-                if let Some(caller) = caller
-                    && copies_out
-                    && kind != StructCollKind::Assoc
-                {
-                    self.pending_struct_coll_wb.push((local, caller));
-                }
-            }
+            let source = StructArgSource { caller_base, ret_staged, stage_members };
+            self.bind_struct_formal_colls(port_name, &su, copies_in, copies_out, source);
         }
         // §6.8, §6.11.3, §13.5 (#1821): a pure `output` unpacked-struct formal
         // starts each leaf at its member type's default (0 for 2-state, x for
@@ -2160,7 +2245,8 @@ impl Simulator {
         };
         let mut leaf_pos = 0usize;
         let mut backs = Vec::new();
-        for (key, caller_expr, w, is_real) in leaves {
+        for (key, caller_expr, w, is_real) in leaves.iter() {
+            let (key, w, is_real) = (key.clone(), *w, *is_real);
             if copies_in {
                 let v = if let Some(pv) = &pattern_vals {
                     pv[leaf_pos].clone()
@@ -2183,10 +2269,102 @@ impl Simulator {
                 locals.insert(key.clone(), seed);
             }
             if copies_out {
-                backs.push((key, caller_expr));
+                backs.push((key, caller_expr.clone()));
             }
         }
         Some(backs)
+    }
+
+    /// The storage root of the struct actual `arg`: its members, dynamic ones
+    /// included, are named below it. An object's struct (`o.s`, `s` in a
+    /// method, `o.arr[1]`) is kept in the object.
+    fn struct_arg_storage(&mut self, arg: &Expression) -> Option<String> {
+        if !self.no_class_objects()
+            && self.chain_may_name_struct_prop(arg)
+            && Self::cond_expr_is_effect_free(arg, false)
+            && self.frame_struct_local(arg).is_none()
+        {
+            if let Some((root, _)) = self.class_struct_part_storage(arg) {
+                return Some(root);
+            }
+            if Self::receiver_prop_name(arg).is_some_and(|p| self.struct_prop_name_possible(p))
+                && let Some((h, prop)) = self.class_prop_receiver(arg)
+                && self.class_prop_struct(h, &prop).is_some()
+            {
+                return Some(format!("{h}#{prop}"));
+            }
+        }
+        self.flat_member_name(arg)
+    }
+
+    /// §13.5, §7.2.1: give the struct formal `port_name` its own queue, dynamic
+    /// and associative members, filled from `source` when it copies in, and
+    /// record the ones to copy back (`pending_struct_coll_wb`).
+    fn bind_struct_formal_colls(
+        &mut self,
+        port_name: &str,
+        su: &crate::ast::types::StructUnionType,
+        copies_in: bool,
+        copies_out: bool,
+        source: StructArgSource,
+    ) {
+        let StructArgSource { caller_base, ret_staged, stage_members } = source;
+        let stage_root = format!(
+            "__xz_arg_struct__{}.{}",
+            self.queue_frame_saves.len(),
+            port_name
+        );
+        for (sfx, kind, dt, sk) in self.struct_coll_members(su) {
+            let local = format!("{}.{}", port_name, sfx);
+            let caller = caller_base
+                .as_ref()
+                .map(|b| format!("{}.{}", b, sfx))
+                .filter(|c| self.ensure_struct_member_coll(c));
+            let same = caller.as_deref() == Some(local.as_str());
+            if same || !stage_members {
+                if !(same && copies_out) {
+                    self.snapshot_queue_local(&local);
+                }
+                self.register_struct_member_coll_as(&local, kind, &dt, sk);
+                if !same || !copies_in {
+                    self.clear_coll(&local, kind);
+                }
+                if same { continue; }
+                if let Some(caller) = caller {
+                    if copies_in { self.copy_coll(&local, &caller, kind); }
+                    if copies_out {
+                        self.pending_struct_coll_wb.push((local, caller));
+                    }
+                }
+                continue;
+            }
+            let source = caller.clone().or_else(|| {
+                ret_staged
+                    .as_ref()
+                    .map(|r| format!("{}.{}", r, sfx))
+                    .filter(|r| {
+                        self.module.dynamic_arrays.contains(r)
+                            || self.module.associative_arrays.contains_key(r)
+                    })
+            });
+            let staged = match source {
+                Some(src) if copies_in => {
+                    let tmp = format!("{}.{}", stage_root, sfx);
+                    self.register_struct_member_coll_as(&tmp, kind, &dt, sk);
+                    self.clear_coll(&tmp, kind);
+                    self.copy_coll_typed(&tmp, &src, kind, &dt);
+                    Some(tmp)
+                }
+                _ => None,
+            };
+            self.pending_struct_coll_in
+                .push((local.clone(), kind, dt, sk, staged));
+            if let Some(caller) = caller
+                && copies_out
+            {
+                self.pending_struct_coll_wb.push((local, caller));
+            }
+        }
     }
 
     /// §10.9.2/§13.5.1: assign the assignment-pattern actual `arg` of the
@@ -2213,8 +2391,20 @@ impl Simulator {
             self.queue_frame_saves.len(),
             port_name
         );
+        self.reset_staged_struct(&tmp, su);
+        self.assign_pattern_into_struct(&tmp, su, items);
+        Some(tmp)
+    }
+
+    /// Give the staging struct `tmp` of type `su` its declared defaults and
+    /// empty dynamic members.
+    pub(super) fn reset_staged_struct(
+        &mut self,
+        tmp: &str,
+        su: &crate::ast::types::StructUnionType,
+    ) {
         let mut leaves = Vec::new();
-        self.unpacked_struct_leaf_defaults(&tmp, su, 0, &mut leaves);
+        self.unpacked_struct_leaf_defaults(tmp, su, 0, &mut leaves);
         for (k, dv, _) in leaves {
             if dv.is_signed {
                 self.signed_signals.insert(k.clone());
@@ -2228,8 +2418,6 @@ impl Simulator {
             self.register_struct_member_coll_as(&d, kind, &dt, sk);
             self.clear_coll(&d, kind);
         }
-        self.assign_pattern_into_struct(&tmp, su, items);
-        Some(tmp)
     }
 
     /// §13.5: install the dynamic members of the struct formals bound since
@@ -2244,6 +2432,8 @@ impl Simulator {
         let pending: Vec<_> = self.pending_struct_coll_in.drain(base..).collect();
         for (local, kind, dt, sk, staged) in pending {
             self.snapshot_queue_local(&local);
+            // A shape left there is another subroutine's formal's.
+            class_metadata!(self.module.coll_shapes, remove(&local));
             self.register_struct_member_coll_as(&local, kind, &dt, sk);
             self.clear_coll(&local, kind);
             if let Some(tmp) = staged {
@@ -2502,6 +2692,7 @@ impl Simulator {
         &mut self,
         port_name: &str,
         dt: &DataType,
+        dir: PortDirection,
         arg: &Expression,
         locals: &mut HashMap<String, Value>,
         handle: Option<usize>,
@@ -2525,6 +2716,25 @@ impl Simulator {
             None => arg,
         };
         let mut entries = Vec::new();
+        // §7.2.1, §10.9.2: a pattern actual with dynamic members is assigned
+        // to a staging struct and bound from there, as in
+        // `bind_unpacked_struct_formal`.
+        let dyn_members =
+            self.struct_colls_possible() && !self.struct_coll_members(&su).is_empty();
+        let pattern_tmp = (dyn_members && dir == PortDirection::Input)
+            .then(|| self.stage_struct_pattern_arg(port_name, &su, arg))
+            .flatten();
+        let staged_vals = pattern_tmp.as_ref().map(|tmp| {
+            self.unpacked_struct_leaf_keys(port_name, &su)
+                .into_iter()
+                .map(|(key, w, _)| {
+                    let v = self
+                        .get_signal_value_by_name(&format!("{tmp}{}", &key[port_name.len()..]))
+                        .unwrap_or_else(|| Value::new(w));
+                    (key, v)
+                })
+                .collect::<HashMap<String, Value>>()
+        });
         // A positional STRUCT pattern literal argument (`'{a, b}`) can't be
         // read member-by-member (`.a` on a pattern returns x), so bind its
         // evaluated parts positionally when the shape matches the flat members.
@@ -2551,23 +2761,38 @@ impl Simulator {
         if nested_leaves {
             let mut leaves = Vec::new();
             self.unpacked_struct_leaves(port_name, arg, &su, 0, &mut leaves);
+            if dyn_members {
+                let colls: HashSet<String> = self
+                    .struct_coll_suffixes(&su)
+                    .into_iter()
+                    .map(|sfx| format!("{port_name}.{sfx}"))
+                    .collect();
+                leaves.retain(|leaf| !colls.contains(&leaf.0));
+            }
             // The `<port>.` marker routes indexed / nested member references
             // to the frame (see `frame_leaf_key_of`).
             self.any_struct_formal_markers = true;
             self.note_struct_root(port_name);
             locals.insert(format!("{}.", port_name), Value::zero(1));
             let widths: Vec<_> = leaves.iter().map(|l| l.2).collect();
-            let pattern_vals = self
-                .eval_flat_struct_pattern(&su, arg, leaves.len(), &widths)
-                .or_else(|| {
-                    let keys: Vec<_> = leaves.iter().map(|l| (l.0.clone(), l.2, l.3)).collect();
-                    self.struct_pattern_leaf_values(port_name, &su, arg, &keys)
-                });
+            let pattern_vals = if staged_vals.is_some() {
+                None
+            } else {
+                self.eval_flat_struct_pattern(&su, arg, leaves.len(), &widths)
+                    .or_else(|| {
+                        let keys: Vec<_> =
+                            leaves.iter().map(|l| (l.0.clone(), l.2, l.3)).collect();
+                        self.struct_pattern_leaf_values(port_name, &su, arg, &keys)
+                    })
+            };
             let call_vals = if pattern_vals.is_none() {
-                self.call_struct_leaf_values(port_name, &su, arg)
+                staged_vals.or_else(|| self.call_struct_leaf_values(port_name, &su, arg))
             } else {
                 None
             };
+            if dyn_members {
+                self.bind_method_struct_colls(port_name, &su, dir, arg, pattern_tmp, call_vals.is_some());
+            }
             for (pos, (key, caller_expr, w, _)) in leaves.into_iter().enumerate() {
                 let v = match (&pattern_vals, &call_vals) {
                     (Some(pv), _) => pv[pos].clone(),
@@ -2601,8 +2826,10 @@ impl Simulator {
                 m.declarators.iter().map(move |_| width)
             })
             .collect();
-        let pattern_vals = self
-            .eval_flat_struct_pattern(&su, arg, flat_names.len(), &widths)
+        let pattern_vals = if staged_vals.is_some() {
+            None
+        } else {
+            self.eval_flat_struct_pattern(&su, arg, flat_names.len(), &widths)
             .or_else(|| {
                 let mut keys = Vec::new();
                 for m in &su.members {
@@ -2617,12 +2844,16 @@ impl Simulator {
                     }
                 }
                 self.struct_pattern_leaf_values(port_name, &su, arg, &keys)
-            });
+            })
+        };
         let call_vals = if pattern_vals.is_none() {
-            self.call_struct_leaf_values(port_name, &su, arg)
+            staged_vals.or_else(|| self.call_struct_leaf_values(port_name, &su, arg))
         } else {
             None
         };
+        if dyn_members {
+            self.bind_method_struct_colls(port_name, &su, dir, arg, pattern_tmp, call_vals.is_some());
+        }
         // §23.9: the `<port>.` marker tells name resolution that the frame
         // owns this struct, so the formal hides a same-named struct property
         // of the object (`class_prop_receiver`). Without it `s.n` in a method
@@ -2634,6 +2865,14 @@ impl Simulator {
         for m in &su.members {
             for md in &m.declarators {
                 let fname = &md.name.name;
+                // A dynamic member is a collection of the formal's own, not
+                // a value in the frame.
+                if dyn_members
+                    && Self::coll_kind_of(&self.member_dims(&m.data_type, &md.dimensions)).is_some()
+                {
+                    member_pos += 1;
+                    continue;
+                }
                 let local_key = format!("{}.{}", port_name, fname);
                 let v = if let Some(pv) = &pattern_vals {
                     pv[member_pos].clone()
@@ -2668,6 +2907,29 @@ impl Simulator {
         Some(entries)
     }
 
+    /// `bind_struct_formal_colls` for a class-method formal.
+    fn bind_method_struct_colls(
+        &mut self,
+        port_name: &str,
+        su: &crate::ast::types::StructUnionType,
+        dir: PortDirection,
+        arg: &Expression,
+        pattern_tmp: Option<String>,
+        from_call: bool,
+    ) {
+        let is_call = from_call && pattern_tmp.is_none();
+        let ret_staged = if is_call { self.pending_ret_struct.take() } else { None };
+        let caller_base = match pattern_tmp {
+            Some(tmp) => Some(tmp),
+            None if is_call => None,
+            None => self.struct_arg_storage(arg),
+        };
+        let copies_in = dir != PortDirection::Output;
+        let copies_out = dir != PortDirection::Input;
+        let source = StructArgSource { caller_base, ret_staged, stage_members: true };
+        self.bind_struct_formal_colls(port_name, su, copies_in, copies_out, source);
+    }
+
     /// §7.2, §13.5.2: the unpacked struct a class-method formal of type `dt`
     /// binds member-wise (`bind_unpacked_struct_arg`), with a type-parameter
     /// formal resolved to its concrete bound type, or None when the formal
@@ -2685,6 +2947,15 @@ impl Simulator {
             DataType::Struct(su) if Self::spreads_member_wise(su) => {}
             DataType::TypeReference { .. } => {}
             _ => return None,
+        }
+        // §6.18, §7.4: a typedef of an array of structs is no struct.
+        if !self.member_dims(dt, &[]).is_empty()
+            || matches!((dt, handle), (DataType::TypeReference { name, .. }, Some(h))
+                if self
+                    .class_chain_typedef_dims(h, &name.name.name)
+                    .is_some_and(|d| !d.is_empty()))
+        {
+            return None;
         }
         let dt_resolved = Self::resolve_type_ref(dt, &self.module.typedef_types);
         let dt_resolved = match dt_resolved {
@@ -2705,6 +2976,14 @@ impl Simulator {
                     .and_then(|i| i.type_bindings().get(tn).cloned())
                     .or_else(|| self.resolve_type_param_with(tn, &self.current_spec))
                     .unwrap_or_else(|| tn.clone());
+                if self
+                    .module
+                    .typedef_unpacked_dims
+                    .get(concrete.as_str())
+                    .is_some_and(|d| !d.is_empty())
+                {
+                    return None;
+                }
                 self.module
                     .typedef_types
                     .get(concrete.as_str())
@@ -3326,6 +3605,28 @@ impl Simulator {
             self.map_formal_dyn(&port.name.name, &caller);
             return Some((caller, String::new(), lo, hi));
         }
+        // §13.5.1: a fixed outer dimension with variable-size rows
+        // copies each row by declaration position, not as a scalar slot.
+        if matches!(dims.as_slice(), [_, UD::Queue { .. } | UD::Unsized(_)])
+            && matches!(port.direction, PortDirection::Input)
+            && let Some((first, last, reverse)) = self.fixed_array_top_bounds(&caller)
+            && last.abs_diff(first) == hi.abs_diff(lo)
+        {
+            let width = self.array_bounds_opt(&caller)?.2;
+            let param = self.array_formal_key(port);
+            self.register_formal_shape(&param, &dims);
+            self.note_formal_direction(&param, descending);
+            class_metadata!(self.module.arrays, insert(param.clone(), (lo, hi, width)));
+            for i in lo..=hi {
+                let pos = if descending { hi - i } else { i - lo };
+                let idx = if reverse { last - pos } else { first + pos };
+                let src = Self::name_with_index(&caller, idx);
+                let dst = Self::name_with_index(&param, i);
+                self.register_dyn_row_like(&dst, &src);
+                self.copy_whole_queue(&dst, &src);
+            }
+            return Some((param, String::new(), lo, hi));
+        }
         // §13.5.2 multi-dimensional formal (`int a[R][C]`, `a[X][Y][Z]`): copy
         // every element of the caller's array in under the formal's name and
         // register the same shape, so element, `foreach`, `%p`, `$size` and
@@ -3333,12 +3634,19 @@ impl Simulator {
         // copy back through `writeback_array_args`. Only the first dimension
         // was handled before: a 2-D formal read x and never wrote back.
         if dims.len() >= 2 {
-            if !self.has_array_2d_or_nd(&*caller) {
+            // §13.4.1: a call hands over the elements of such an array in one
+            // row, in order (`f(g())`).
+            let returned = !self.has_array_2d_or_nd(&*caller);
+            if returned && !matches!(Self::unparen(arg).kind, ExprKind::Call(_)) {
                 return None;
             }
-            let param = self.array_formal_key(port);
-            let callers = self.nd_formal_suffixes(&caller)?;
+            let callers = if returned {
+                (0..self.get_queue_size(&caller)).map(|i| format!("[{i}]")).collect()
+            } else {
+                self.nd_formal_suffixes(&caller)?
+            };
             let declared = self.declared_fixed_dims(&dims)?;
+            let param = self.array_formal_key(port);
             let numeric: Vec<_> = declared
                 .iter()
                 .map(|&(l, r)| (l.min(r), l.max(r)))
@@ -3347,7 +3655,8 @@ impl Simulator {
             let w = self
                 .array_2d_opt(&*caller)
                 .map(|s| s.2)
-                .or_else(|| self.array_nd_opt(&*caller).map(|s| s.1))?;
+                .or_else(|| self.array_nd_opt(&*caller).map(|s| s.1))
+                .or_else(|| self.array_bounds_opt(&*caller).map(|s| s.2))?;
             if numeric.len() == 2 {
                 class_metadata!(
                     self.module.arrays_2d,
@@ -4153,8 +4462,44 @@ impl Simulator {
         let Some((lbase, lsfx, l_nd)) = self.nd_array_operand(lvalue) else {
             return false;
         };
-        let Some((rbase, rsfx, r_nd)) = self.nd_array_operand(rvalue) else {
-            return false;
+        let (rbase, rsfx, r_nd) = match self.nd_array_operand(rvalue) {
+            Some(op) => op,
+            None => {
+                // §7.6: a dynamic array or queue assigned to a fixed-size
+                // subarray (`A[1] = B`, the LRM's own example) copies
+                // left-to-right; a size mismatch is a run-time error and
+                // no operation is performed. The dynamic source has no
+                // declared shape for `nd_array_operand`, so build its
+                // suffixes from its current size.
+                let ExprKind::Ident(h) = &rvalue.kind else {
+                    return false;
+                };
+                if !h.path.iter().all(|seg| seg.selects.is_empty())
+                    || self.ident_shadowed_by_non_collection(h)
+                {
+                    return false;
+                }
+                let name = self.resolve_hier_name(h).into_owned();
+                if !self.has_dynamic_array(&name) {
+                    return false;
+                }
+                let size = self.get_queue_size(&name);
+                if size as usize != lsfx.len() {
+                    self.emit_severity_text(
+                        "Error",
+                        &format!(
+                            "Dynamic array size mismatch assigning '{}' (size {}) to fixed array '{}' (size {})",
+                            name,
+                            size,
+                            lbase,
+                            lsfx.len()
+                        ),
+                    );
+                    return true;
+                }
+                let rsfx: Vec<String> = (0..size).map(|i| format!("[{}]", i)).collect();
+                (name, rsfx, false)
+            }
         };
         let class_array = !self.no_class_objects()
             && (Self::class_storage_owner(&lbase).is_some()

@@ -181,14 +181,6 @@ impl Simulator {
                         return Some(Some(v.clone()));
                     }
                 }
-                if let Some(b) = self.iface_alias_for(raw) {
-                    if !self.data_name_shadows_iface(raw) {
-                        return Some(Some(b));
-                    }
-                }
-                if self.is_interface_instance(raw) && !self.data_name_shadows_iface(raw) {
-                    return Some(Some(raw.clone()));
-                }
                 // A STATIC vif member read BARE inside a method. Its cell is
                 // the class-scope one, which the per-object table above cannot
                 // see, so the bound static missed; the "declared vif property
@@ -217,7 +209,8 @@ impl Simulator {
                         self.current_spec.as_ref(),
                     ));
                 }
-                // A DECLARED vif property of `this` with no binding: unbound.
+                // A DECLARED vif property of `this` with no binding: unbound
+                // (§25.9: must not fall back to a same-named module interface).
                 if let Some(th) = self
                     .this_stack
                     .last()
@@ -242,6 +235,14 @@ impl Simulator {
                         }
                         cur = cd.extends.as_deref();
                     }
+                }
+                if let Some(b) = self.iface_alias_for(raw) {
+                    if !self.data_name_shadows_iface(raw) {
+                        return Some(Some(b));
+                    }
+                }
+                if self.is_interface_instance(raw) && !self.data_name_shadows_iface(raw) {
+                    return Some(Some(raw.clone()));
                 }
                 None
             }
@@ -574,6 +575,10 @@ impl Simulator {
     /// nested receiver (`e.d.vif`); anything else yields None and the
     /// caller falls back to its non-vif path.
     pub(super) fn chain_handle(&self, expr: &Expression) -> Option<usize> {
+        self.member_chain_handle(expr).or_else(|| self.instance_handle(expr))
+    }
+
+    fn member_chain_handle(&self, expr: &Expression) -> Option<usize> {
         match &expr.kind {
             // §8.11: `this.cfg.vif` roots the chain at the live object; with
             // no handle the operand was unclassifiable and a bound vif
@@ -600,7 +605,7 @@ impl Simulator {
                 Some(oh)
             }
             ExprKind::MemberAccess(bx_member_access8) => {let (expr, member) = (&bx_member_access8.expr, &bx_member_access8.member);
-                let base = self.chain_handle(expr)?;
+                let base = self.member_chain_handle(expr)?;
                 self.heap
                     .get(base)?
                     .as_ref()?
@@ -1759,6 +1764,19 @@ impl Simulator {
                 }
             }
         }
+        // §8.25, §25.10: a specialized static collection carries the
+        // interface token in its element just like a queue of interfaces.
+        if let ExprKind::Index { expr, .. } = &lvalue.kind
+            && let ExprKind::MemberAccess(m) = &expr.kind
+            && m.scoped
+            && let Some((class, _)) = Self::extract_call_spec(&m.expr)
+            && self.member_is_static_coll(&class, &m.member.name)
+            && let Some(bound) = self.resolve_vif_rhs_name_strict(rvalue)
+        {
+            self.vif_tokens_stored = true;
+            self.assign_value(lvalue, &Value::from_u64(Self::iface_handle_token(&bound), 32));
+            return true;
+        }
         // §25.10: ELEMENT-wise binding of a module/block-scope vif ARRAY —
         // `varr[0] = b0;`. Only the whole-array form was recorded, so the
         // per-element alias `indexed_iface_alias_for` looks up never existed:
@@ -1864,7 +1882,7 @@ impl Simulator {
                 let mut owner = h.clone();
                 owner.path.truncate(n - 1);
                 let owner_expr = Expression::new(ExprKind::Ident(Box::new(*owner)), lvalue.span);
-                let handle = self.eval_handle_expr(&owner_expr).unwrap_or(0);
+                let handle = self.eval_handle_expr(&owner_expr).or_else(|| self.record_handle(&owner_expr)).unwrap_or(0);
                 (handle, h.path[n - 1].name.name.clone())
             }
             ExprKind::MemberAccess(bx_member_access17) => {let (expr, member) = (&bx_member_access17.expr, &bx_member_access17.member);
@@ -2087,12 +2105,31 @@ impl Simulator {
             Some(name) => name,
             None => {
                 let value = self.eval_expr(rvalue);
-                if let Some(name) = value.to_u64().and_then(|v| self.iface_by_token(v)) {
-                    name.to_string()
-                } else {
+                let name = value
+                    .to_u64()
+                    .and_then(|v| self.iface_by_token(v))
+                    .map(str::to_string);
+                self.pending_vif_return = None;
+                // silimate: §8.9: a static property is read through its own
+                // table, and `bind_static_vif` has no name for a call, with
+                // or without parentheses (§13.4.1).
+                if self.resolve_vif_rhs_name_strict(rvalue).is_none()
+                    && let Some(key) = self.static_vif_key(lvalue)
+                {
+                    if let Some(name) = &name {
+                        self.static_vif_names.insert(prop.clone());
+                        self.static_vif_bindings.insert(key, name.clone());
+                    } else if !Self::is_conditional(rvalue) {
+                        // (`eval_expr` has no token for a property that a
+                        // conditional selects, so 0 is not null there.)
+                        self.static_vif_bindings.remove(&key);
+                    }
+                }
+                let Some(name) = name else {
                     self.virtual_iface_bindings.remove(&slot);
                     return true;
-                }
+                };
+                name
             }
         };
         // Record the binding. Subsequent `obj.<prop>.<member>` accesses
@@ -2332,9 +2369,12 @@ impl Simulator {
                     })
             }
             // `a.b.d` / `g[0].a.d` — a nested interface instance.
+            // `u.cfg.v` — a virtual interface of an object that an instance
+            // holds.
             ExprKind::Ident(_) => self
                 .iface_instance_by_path(rvalue)
-                .or_else(|| self.nested_iface_instance(rvalue)),
+                .or_else(|| self.nested_iface_instance(rvalue))
+                .or_else(|| self.vif_recv_target(rvalue).map(|(bound, _)| bound)),
             // `INT[i]` — an element of an interface-instance array
             // (`interrupt_if INT[N]()`). Bind to the element's name so
             // `vif.member` resolves to `INT[<i>].member` (interrupt examples set
@@ -3089,6 +3129,25 @@ impl Simulator {
         let raw = segs.join(".");
         if self.clocking_meta.contains_key(&raw) {
             return Some(raw);
+        }
+        // §14.12: inlining a task inside a generate block can put
+        // the block path on the marker. Stop at the enclosing instance.
+        if let Some((scope, marker)) = raw.rsplit_once('.')
+            && matches!(marker, "__xz_default_clocking" | "__xz_default_clocking0")
+        {
+            for outer in self.scopes_to_instance(scope).skip(1) {
+                let key = format!("{outer}.{marker}");
+                if self.clocking_meta.contains_key(&key) {
+                    return Some(key);
+                }
+            }
+            // A generate block directly under the top has no instance
+            // prefix. Only its own module's default is eligible.
+            if !self.scopes_to_instance(scope).any(|s| self.instance_by_path(s).is_some())
+                && self.clocking_meta.contains_key(marker)
+            {
+                return Some(marker.to_owned());
+            }
         }
         // §14.3: a clocking block declared in a module or interface INSTANCE
         // is registered under its instance path (`m.cb`). A bare `@(cb)` in
@@ -3940,7 +3999,7 @@ impl Simulator {
         &'a self,
         segs: &'a [crate::ast::expr::HierPathSegment],
     ) -> Option<(&'a str, usize)> {
-        let (first, rest) = segs.split_first()?;
+        let (first, mut rest) = segs.split_first()?;
         let head = first.name.name.as_str();
         let mut h = match first.selects.as_slice() {
             [] if head == "this" => self.this_stack.last().copied().flatten()?,
@@ -3959,7 +4018,12 @@ impl Simulator {
                 {
                     return Some((rest[0].name.name.as_str(), 0));
                 }
-                _ => return None,
+                // §23.6: `u.cfg` — a handle that an instance holds.
+                _ => {
+                    let owner = Self::hier_ident_expr(segs.to_vec(), first.name.span);
+                    rest = &[];
+                    self.instance_handle(&owner).or_else(|| self.record_handle(&owner))?
+                }
             },
             // An element of a handle collection (`ag[0].cfg`).
             [sel] => {
@@ -3989,6 +4053,21 @@ impl Simulator {
         Some((self.heap.get(h)?.as_ref()?.class_name.as_str(), h))
     }
 
+    // §7.2, §25.9: a handle in an unpacked record occupies a flattened
+    // cell, including when the record is a queue element.
+    fn record_handle(&self, owner: &Expression) -> Option<usize> {
+        let mut path = Vec::new();
+        let mut cell = String::new();
+        self.vif_member_path(owner, &mut path, &mut cell)?;
+        if path.len() < 2 {
+            return None;
+        }
+        let v = self.get_local_or_signal(&cell)?;
+        let h = v.to_u64()? as usize;
+        self.heap.get(h)?.as_ref()?;
+        Some(h)
+    }
+
     /// The owner of `owner.prop`: `this`, a class scope, or any handle chain
     /// `eval_handle_expr` resolves side-effect-free (a local or formal
     /// handle, `a.cfg`, `arr[i].cfg`).
@@ -4000,7 +4079,7 @@ impl Simulator {
             ExprKind::This => self.this_stack.last().copied().flatten()?,
             ExprKind::Ident(h) if h.root.is_none() => return self.vif_owner_of_path(&h.path),
             ExprKind::Paren(inner) => return self.vif_owner_of_expr(inner),
-            _ => self.eval_handle_expr(owner)?,
+            _ => self.eval_handle_expr(owner).or_else(|| self.record_handle(owner))?,
         };
         if h == 0 {
             return None;
@@ -6288,8 +6367,17 @@ impl Simulator {
         {
             *id
         } else {
-            let name = format!("{bound}.{}", read.leaf);
-            let id = *self.signal_name_to_id.get(name.as_str())?;
+            let id = match &read.access {
+                VifAccess::Clocking(sig) => {
+                    let cb = format!("{bound}.{}", read.leaf);
+                    let mirror = Self::clocking_mirror_name(&self.module, &cb, sig);
+                    *self.signal_name_to_id.get(mirror.as_str())?
+                }
+                _ => {
+                    let name = format!("{bound}.{}", read.leaf);
+                    *self.signal_name_to_id.get(name.as_str())?
+                }
+            };
             read.cached.get_or_init(|| (bound.to_string(), id));
             id
         };
@@ -6319,10 +6407,29 @@ impl Simulator {
             return Some(Value::zero(1));
         }
         let value = &self.signal_table[id];
-        Some(if let VifAccess::Packed(off, w) = read.access {
-            value.range_select((off + w - 1) as usize, off as usize)
-        } else {
-            value.clone()
+        Some(match read.access {
+            VifAccess::Packed(off, w) => {
+                value.range_select((off + w - 1) as usize, off as usize)
+            }
+            VifAccess::PackedElem(reg, ew, (left, right)) => {
+                let Some(idx) = self.vm_regs[reg as usize].to_index() else {
+                    return Some(Value::new(ew));
+                };
+                if idx < left.min(right) || idx > left.max(right) {
+                    return Some(Value::new(ew));
+                }
+                let slot = if left >= right {
+                    idx - right
+                } else {
+                    right - idx
+                };
+                let off = (slot as usize).checked_mul(ew as usize)?;
+                if off + ew as usize > value.width as usize {
+                    return Some(Value::new(ew));
+                }
+                value.range_select(off + ew as usize - 1, off)
+            }
+            _ => value.clone(),
         })
     }
 }

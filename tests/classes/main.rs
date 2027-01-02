@@ -2,9 +2,14 @@
 
 #[path = "../fixtures/check_output.rs"]
 mod check_output;
+mod method_named_like_class;
+mod randomize_super_member;
+mod virtual_call_from_base_constructor;
 
 mod chained_call_static_type;
 mod class_new_receiver_rejected;
+mod null_handle_events;
+mod class_event_guards;
 mod struct_member_handle_method;
 mod array_equality_class;
 mod batch20_struct_fixes;
@@ -66,6 +71,7 @@ mod class_type_param_default_width;
 mod class_unpacked_struct_array_store;
 mod collection_of_handles_new;
 mod constraint_foreach_signed_indices;
+mod constraint_guard_error;
 mod constructor_body_ports;
 mod ctor_bare_member_dynarray_size;
 mod explicit_param_static_coll_read;
@@ -78,6 +84,7 @@ mod implements_typedef_scope;
 mod inherited_local_member;
 mod integral_prop_named_like_struct;
 mod interface_class_inherited_names;
+mod invalid_index_class_array;
 mod memory_tasks_fixed_property;
 mod nested_same_named_ref_assoc_formal;
 mod nested_static_call_named_args;
@@ -99,7 +106,9 @@ mod randomize_unsigned_reads_and_products;
 mod static_fixed_array_storage;
 mod static_param_class_collection_reuse;
 mod static_nested_collections;
+mod static_collection_name_clash;
 mod package_param_spec_args;
+mod package_typedef_type_argument;
 mod struct_member_bitselect_frame_local;
 mod struct_member_class_handle_new;
 mod subroutine_formal_frame_type;
@@ -113,6 +122,7 @@ mod type_param_base_typedef_arg;
 mod type_param_default_implicit_extends;
 mod type_param_formal_stale_local;
 mod type_param_property_member_write;
+mod type_parameter_events;
 mod typename_p_subroutine_locals;
 mod typename_type_param_resolves_concrete;
 mod vif_output_actual_property;
@@ -151,6 +161,7 @@ mod typedef_static_call_actual;
 mod compiled_method_string_coll_member_assign;
 mod compiled_method_queue_literal_arg;
 mod compiled_method_coll_formal_actual;
+mod compiled_call_unpacked_struct_actual;
 mod static_collection_through_handle;
 
 mod compiled_method_void;
@@ -166,6 +177,7 @@ mod class_param_siblings;
 mod class_program_test;
 mod class_property_edge_operands_993;
 mod class_property_packed_selects;
+mod class_property_row_selects;
 mod class_property_param_width;
 mod class_scoped_enum;
 mod class_type_param_properties;
@@ -223,6 +235,7 @@ mod covergroup_options;
 mod covergroup_class_options;
 mod covergroup_placement;
 mod covergroup_queries;
+mod covergroup_merge_instances;
 mod covergroup_real_bin_intervals;
 mod covergroup_real_bins;
 mod covergroup_sample_args;
@@ -236,6 +249,7 @@ mod foreach_packed_member_param_range;
 mod foreach_packed_member_single_dim;
 mod generate_and_class_parameters;
 mod inherited_static_shared;
+mod extended_specialization_statics;
 mod inspect_class;
 mod instance_class_comb_and_constraint_scope;
 mod instance_struct_member_and_class_param;
@@ -496,6 +510,8 @@ mod soft_constraint_compatibility;
 mod soft_constraint_matrix;
 mod sqr_zero_time_loop;
 mod static_assoc_struct_pool;
+mod computed_base_argument;
+mod nested_computed_argument;
 mod static_collection_qualified_access;
 mod class_scoped_static_queue_copy;
 mod static_instance_assoc_object;
@@ -513,6 +529,7 @@ mod uvm_ral_coverage;
 mod uvm_tlm_coverage;
 mod uvm_groups;
 mod vif_member_read_nested_receiver;
+mod specialization_arguments;
 mod vif_null_compare_this_receiver;
 mod vif_clocking_bare_event;
 mod vif_inherited_type_param;
@@ -551,6 +568,7 @@ mod struct_class_prop_patterns;
 mod class_in_module_instance;
 mod static_task_bare_call;
 mod static_class_event;
+mod interface_member_results;
 mod static_new_initializer_once;
 mod static_actual_caller_spec;
 mod member_shadows_package_var;
@@ -562,6 +580,7 @@ mod dynamic_outer_assoc;
 mod constraint_inside_cast_union;
 
 mod string_frame_teardown;
+mod interfaces_of_objects_in_instances;
 
 mod property_seed_order;
 
@@ -604,6 +623,7 @@ mod local_shadows_class_array_const_534;
 mod class_lparam_chain_76;
 
 mod extern_unsigned_method_scope_541;
+mod multi_dimensional_results;
 
 mod class_handle_operand_width_564;
 
@@ -633,6 +653,7 @@ mod nested_class_out_of_block_617;
 mod nba_member_root_613;
 mod relax_static_out_of_block_621;
 mod class_event_array_element;
+mod class_event_lists;
 mod local_event_wait;
 mod static_spec_actual_lexical;
 mod virtual_named_class_param;
@@ -651,6 +672,8 @@ mod default_argument_width;
 mod inline_collection_caller_handle;
 
 mod enum_collection_domains;
+
+mod std_randomize_enum_domain;
 
 mod state_array_size_bound;
 
@@ -683,6 +706,7 @@ mod static_routine_handle_array_s3;
 mod randc_joint_solve_s4;
 
 mod class_string_queue_concatenation;
+mod undeclared_types_in_every_declaration;
 
 mod class_queue_empty_pattern_through_handle;
 
@@ -814,6 +838,12 @@ mod randomize_signed_modulo_elements;
 mod inherited_packed_typedef_width;
 
 mod waiting_vif_formal_name_reuse_1478;
+mod wp3_rng_vif;
+mod wp4_type_op_static_ctor;
+mod wp5_bits_spec_extends;
+mod wp6_null_cast_reference_alignment;
+mod wp7_method_scope_scrub_formal;
+mod wp8_prop_sizing_stream_array;
 
 mod blocking_task_super_nested_module;
 
@@ -850,6 +880,14 @@ mod this_legality;
 mod static_member_access;
 mod typed_new_legality;
 mod ch8_legality_checks;
+mod ch8_c9_legality;
+mod ch8_method_specifiers;
+#[path = "ch8_C3_scoping.rs"]
+mod ch8_c3_scoping;
+#[path = "ch8_C6_specialization.rs"]
+mod ch8_c6_specialization;
+#[path = "ch8_C7_interface_classes.rs"]
+mod ch8_c7_interface_classes;
 mod lrm_ch8_inheritance_ctor_cast;
 mod super_new_in_begin_block;
 mod lrm_ch8_encap_virtual_scope;
@@ -864,6 +902,9 @@ mod param_class_scope_17b_1713;
 mod param_class_required_17a_1713;
 mod param_class_extends_type_17d_1713;
 mod param_class_distinct_spec_17c_1713;
+mod specialization_handle_values;
+mod typedef_argument_handles;
+mod nested_specialization_handles;
 mod spec_width_paths;
 mod class_scope_arg_design_params;
 mod class_scope_typedef_alias;
@@ -914,6 +955,7 @@ mod static_multidim_struct_member;
 mod static_multidim_param_sized;
 mod static_nd_through_specialization;
 mod vif_key_folded_defaults;
+mod value_argument_width;
 mod extends_spec_scoped_type_arg;
 mod local_class_bits_scope;
 mod sibling_foreach_fixes;
@@ -921,6 +963,7 @@ mod sibling_class_value_params;
 mod sibling_struct_nba_fixes;
 mod sibling_string_and_repeat_fixes;
 mod weak_reference;
+mod m1_gc_weak_clearing;
 mod static_array_elem_type_fit;
 mod class_param_struct_collections;
 mod class_typedef_nested_struct_layout;
@@ -934,13 +977,14 @@ mod implicit_return_null;
 
 mod class_type_param_return_null;
 mod property_named_like_class_receiver;
-mod method_named_like_class;
+mod class_named_method_calls;
 
 mod rand_sub_object_dist_weight_scope;
 
 mod type_param_struct_formal_forward;
 mod type_param_struct_formal_compiled;
 mod struct_formal_member_reads;
+mod struct_formal_handle_members;
 mod struct_formal_string_member_store;
 
 mod covergroup_item_options;
@@ -1003,6 +1047,28 @@ mod plain_class_constants;
 mod static_struct_collection_init;
 mod constraint_and_bin_sets;
 mod struct_member_nested_collections;
+mod struct_property_copy;
+mod struct_nonblocking_collections;
+mod static_collection_struct_nonblocking;
+mod struct_argument_collections;
+mod struct_argument_waiting_tasks;
+mod struct_member_struct_arrays;
+mod struct_comparison;
+mod struct_pattern_items;
+mod struct_nested_member_write;
+mod struct_pattern_args;
+mod struct_row_writes;
 mod typedef_array_formals;
 mod local_struct_hides_collection;
+
+mod declaration_and_selects;
 mod spec_width_by_value;
+mod module_class_compiled_and_shadowing;
+mod vpi_class_defn;
+mod compiled_vif_clocking_input;
+mod compiled_handle_vif_packed_elem;
+mod vif_return_dropped_or_compared;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;
+mod foreach_constraint_oob_index;

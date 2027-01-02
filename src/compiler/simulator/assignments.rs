@@ -37,6 +37,16 @@ impl Simulator {
         {
             return changed;
         }
+        // §7.3.2/§11.9: a dot-write into a member of a NAMED tagged union
+        // (`t.Byte = 8'h3C`) validates the active tag against the member at
+        // run time — a legal write replaces that member's payload in place,
+        // a mismatch is a run-time error (not a compile-time one).
+        if self.design_has_tagged_unions()
+            && let Some(changed) = self.try_tagged_union_member_write(lhs, val)
+        {
+            self.settle_after_proc_write();
+            return changed;
+        }
         if matches!(&lhs.kind, ExprKind::MemberAccess(__z)
                 if !matches!(&__z.expr.kind, ExprKind::Ident(h) if h.path.len() == 1))
             || matches!(&lhs.kind, ExprKind::Ident(h) if h.path.len() >= 3)
@@ -366,6 +376,33 @@ impl Simulator {
     #[cold]
     #[inline(never)]
     pub(super) fn assign_value_xz(&mut self, lhs: &Expression, val: &Value) -> bool {
+        // §8.9, §26.3: the scope prefix is not a variable.
+        if let ExprKind::Ident(h) = &lhs.kind
+            && let [scope, var, rest @ ..] = h.path.as_slice()
+            && var.scoped
+        {
+            let owner = scope.name.name.as_str();
+            let name = var.name.name.as_str();
+            let two_state = if self.module.packages.contains(owner) {
+                self.module.var_decl_types.get(&format!("{owner}::{name}")).is_some_and(|dt|
+                    !self.dt_is_real(dt) &&
+                    super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types))
+            } else {
+                self.class_property_decl_type(owner, name).is_some_and(|(dt, _)|
+                    !self.dt_is_real(&dt) &&
+                    super::elaborate::is_type_two_state_resolved(&dt, &self.module.typedef_types))
+            };
+            if two_state && rest.iter().all(|s| !s.scoped) {
+                return self.assign_value_inner(lhs, &val.to_two_state());
+            }
+        }
+        // §6.11.2: use the selected field's declaration.
+        if let Some((dt, dims)) = self.operand_path_decl(lhs)
+            && dims.is_empty() && !self.dt_is_real(&dt)
+            && super::elaborate::is_type_two_state_resolved(&dt, &self.module.typedef_types)
+        {
+            return self.assign_value_inner(lhs, &val.to_two_state());
+        }
         // §7.2.1: a 2-state member of a 4-state packed struct.
         if !self.mixed_packed_vars.is_empty()
             && let Some(v) = self.mixed_packed_member_write(lhs, val)
@@ -463,6 +500,12 @@ impl Simulator {
             .last()
             .is_some_and(|f| f.contains_key(name));
         if in_frame {
+            if let Some(t) = self.local_typedef_type_of(name)
+                && let Some(dt) = self.module.typedef_types.get(&t)
+            {
+                return !self.dt_is_real(dt)
+                    && super::elaborate::is_type_two_state_resolved(dt, &self.module.typedef_types);
+            }
             if self.fb_frame_depths.last().copied() == Some(self.local_stack.len() - 1) {
                 // A fallback's carried local: its declared kind travelled
                 // with it (`fb_frame_push`).

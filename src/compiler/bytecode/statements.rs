@@ -117,7 +117,16 @@ impl<'a> BytecodeCompiler<'a> {
         // resolves first, and a fallback in the body carries the ones it
         // names; a local that fails to bind fails the inline. The caller's
         // process locals are not visible in it either.
+        // §26.3: a package subroutine's body cannot name a design signal, so
+        // its local hides none and needs no shadow frame.
+        let pkg_free_fn = self.free_function_mode
+            && self
+                .method_class
+                .as_deref()
+                .and_then(|c| c.strip_prefix("__free_fn__"))
+                .is_some_and(|p| !p.is_empty());
         if self.inlining_stack.is_empty()
+            && !pkg_free_fn
             && !self.register_constructor(stmt)
             && !(self.method_mode
                 && matches!(
@@ -400,6 +409,80 @@ impl<'a> BytecodeCompiler<'a> {
         Some(out)
     }
 
+    /// §7.2, §13.5: a pure struct-returning call assigned whole to an
+    /// unpacked-struct variable of a module instance, which has member leaf
+    /// signals (`u0.s.a`) but no container signal. Each of the call's
+    /// outputs is written to the leaf of the same member, as
+    /// `compile_unpacked_struct_copy` does where the container exists. None
+    /// when `lvalue` names no such leaves, so the statement compiles as
+    /// before.
+    fn compile_containerless_struct_call_copy(
+        &mut self,
+        lvalue: &Expression,
+        rvalue: &Expression,
+        nonblocking: bool,
+        simple_nba: bool,
+    ) -> Option<bool> {
+        if nonblocking && !simple_nba {
+            return None;
+        }
+        let ExprKind::Call(call) = &rvalue.kind else {
+            return None;
+        };
+        let ExprKind::Ident(h) = &lvalue.kind else {
+            return None;
+        };
+        if h.root.is_some()
+            || h.path.iter().any(|s| !s.selects.is_empty())
+            || self.names_local(&h.path[0].name.name)
+        {
+            return None;
+        }
+        let raw = Self::hier_raw_name(h);
+        let mut bases = vec![raw.clone()];
+        if let Some(scope) = self.scope_hint.as_deref() {
+            bases.push(format!("{scope}.{raw}"));
+        }
+        // The variable is an unpacked struct when `<base>` is no signal and
+        // every member the call returns has its `<base>.<m>` leaf (below).
+        bases.retain(|b| self.signal_name_to_id.get(b).is_none());
+        if bases.is_empty() {
+            return None;
+        }
+        let start = self.insns.len();
+        let start_reg = self.next_reg;
+        let saved_reason = self.bail_reason;
+        let Some(outputs) = self.compile_struct_call_multi(&call.func, &call.args) else {
+            self.truncate_insns(start);
+            self.next_reg = start_reg;
+            self.bail_reason = saved_reason;
+            return None;
+        };
+        let leaves_of = |b: &str| -> Option<Vec<(usize, RegId, u32)>> {
+            outputs
+                .iter()
+                .map(|(m, reg, _, _)| {
+                    let id = *self.signal_name_to_id.get(format!("{b}.{m}").as_str())?;
+                    Some((id, *reg, *self.signal_widths.get(id)?))
+                })
+                .collect()
+        };
+        let Some(leaves) = bases.iter().find_map(|b| leaves_of(b)) else {
+            self.truncate_insns(start);
+            self.next_reg = start_reg;
+            self.bail_reason = saved_reason;
+            return None;
+        };
+        for (id, reg, width) in leaves {
+            self.emit(if nonblocking {
+                Insn::NbaAssign(as_sig_id(id), reg, width)
+            } else {
+                Insn::BlockingAssign(as_sig_id(id), reg, width)
+            });
+        }
+        Some(true)
+    }
+
     fn compile_unpacked_struct_copy(&mut self, stmt: &Statement) -> Option<bool> {
         let map = self.unpacked_structs?;
         let (lvalue, rvalue, nb_delay) = match &stmt.kind {
@@ -514,14 +597,22 @@ impl<'a> BytecodeCompiler<'a> {
             }
             _ => None,
         };
-        let Some(dst) = id_of(lvalue)? else {
+        let simple_nba = nb_delay.is_some_and(|d| d.is_none());
+        let Some(dst) = id_of(lvalue) else {
+            return self.compile_containerless_struct_call_copy(
+                lvalue,
+                rvalue,
+                nb_delay.is_some(),
+                simple_nba,
+            );
+        };
+        let Some(dst) = dst else {
             return Some(false);
         };
         let dst = map.get(&dst)?;
         if dst.is_empty() {
             return Some(false);
         }
-        let simple_nba = nb_delay.is_some_and(|d| d.is_none());
         // §7.2 / §13.5: compile a pure struct-returning call ONCE (via
         // multi-output `struct_sra`) and scatter its output registers across
         // the destination leaf signals.
@@ -713,6 +804,11 @@ impl<'a> BytecodeCompiler<'a> {
         Simulator::select_mentions_dollar(target)
     }
 
+    /// The operand of an increment names a local of the body being inlined.
+    fn operand_is_inlined_local(&self, operand: &Expression) -> bool {
+        matches!(&operand.kind, ExprKind::Ident(h) if self.names_inlined_local(h))
+    }
+
     /// §11.4.2: an increment or decrement statement in a module process
     /// (`q[0].cnt--;`, `lane_bits[k]++;`) behaves as the blocking assignment
     /// `x = x + 1` (`x - 1`), so it compiles through exactly that assignment
@@ -807,6 +903,23 @@ impl<'a> BytecodeCompiler<'a> {
         }
     }
 
+    fn instance_event_declared(&self, name: &str) -> bool {
+        let (Some(classes), Some(mut cls)) = (self.classes, self.method_class.as_deref()) else {
+            return false;
+        };
+        for _ in 0..classes.len() {
+            let Some(cd) = classes.get(cls) else { break };
+            if let Some(dt) = cd.property_types.get(name) {
+                return !cd.static_properties.contains(name)
+                    && !cd.prop_coll_shapes.contains_key(name)
+                    && self.is_event_dt(dt);
+            }
+            let Some(parent) = cd.extends.as_deref() else { break };
+            cls = parent;
+        }
+        false
+    }
+
     fn compile_stmt_strict(&mut self, stmt: &Statement) -> bool {
         // §7.10: a target whose select holds `$` goes to the interpreter
         // whole; `assign_value` binds each `$` to its own base before it
@@ -822,6 +935,17 @@ impl<'a> BytecodeCompiler<'a> {
             return done;
         }
         match &stmt.kind {
+            StatementKind::EventTrigger { name, nonblocking, target, .. }
+                if self.method_mode
+                    && self.inlining_stack.is_empty()
+                    && target.as_deref().is_none_or(|e| self.loop_collection_name(e) == Some(&name.name))
+                    && !self.local_var_regs.contains_key(&name.name)
+                    && !self.method_bound_names.contains(&name.name)
+                    && self.instance_event_declared(&name.name) =>
+            {
+                self.emit(Insn::TriggerMember(Box::new(Name(name.name.as_str().into())), *nonblocking));
+                true
+            }
             // Process-FSM mode: a statement-level timing control becomes a
             // wait insn followed by its guarded statement. Star (`@*`) and
             // intra-assignment forms never reach here (gated by the caller /
@@ -993,6 +1117,35 @@ impl<'a> BytecodeCompiler<'a> {
                         self.emit_local_fit(slot);
                     }
                     self.emit(Insn::RetCollection(arg_start as u32, n));
+                    let j = self.insns.len();
+                    self.emit(Insn::Jump(0));
+                    self.method_ret_jumps.push(j);
+                    return true;
+                }
+                // §13.4.1: an unpacked-struct result is returned in its leaves;
+                // a call returning one inlines once over the members.
+                if !self.method_result_leaves.is_empty() {
+                    if let Some(e) = e {
+                        let ExprKind::Call(call) = &e.kind else {
+                            self.bail("Return_struct_shape");
+                            return false;
+                        };
+                        let leaves: Vec<(String, String, LocalKind)> = self
+                            .method_result_leaves
+                            .iter()
+                            .map(|(k, kind)| {
+                                let m = k.split_once('.').map_or(k.as_str(), |(_, m)| m);
+                                (
+                                    m.to_string(),
+                                    crate::compiler::struct_formal_leaves::leaf_local_name(k),
+                                    *kind,
+                                )
+                            })
+                            .collect();
+                        if !self.compile_struct_call_into(&call.func, &call.args, &leaves) {
+                            return false;
+                        }
+                    }
                     let j = self.insns.len();
                     self.emit(Insn::Jump(0));
                     self.method_ret_jumps.push(j);
@@ -1207,6 +1360,15 @@ impl<'a> BytecodeCompiler<'a> {
                 self.emit_fallback(stmt)
             }
             StatementKind::BlockingAssign { lvalue, rvalue } => {
+                // §7.4, §7.5.1: an element store or `new[n]` of a frame array.
+                if let Some(done) = self.compile_frame_array_assign(lvalue, rvalue) {
+                    return done;
+                }
+                // §7.2: a whole unpacked-struct variable kept in leaf locals,
+                // assigned from a call returning that struct.
+                if let Some(done) = self.compile_struct_var_assign(lvalue, rvalue) {
+                    return done;
+                }
                 // §25.9: the interpreter binds a virtual interface; a compiled
                 // store would only copy the instance name's signal value.
                 if self.names_virtual_interface(lvalue) {
@@ -1219,6 +1381,37 @@ impl<'a> BytecodeCompiler<'a> {
                 if Self::is_intra_timing_marker(rvalue) {
                     self.bail("blocking_intra_timing");
                     return self.emit_fallback(stmt);
+                }
+                if self.method_mode
+                    && let ExprKind::Concatenation(parts) = &rvalue.kind
+                    && let Some(op) = self.concat_member_queues(lvalue, parts)
+                {
+                    self.emit(op);
+                    return true;
+                }
+                // §7.6: a local queue or dynamic array lives in the call
+                // frame, so a scalar load would lose its elements and size.
+                if self.method_mode
+                    && let Some(dst) = self.loop_collection_name(lvalue)
+                    && self.coll_elem_member_names.contains(dst)
+                    && let ExprKind::Ident(h) = &rvalue.kind
+                    && !h.module_scoped
+                    && h.root.is_none()
+                    && let [seg] = h.path.as_slice()
+                    && seg.selects.is_empty()
+                    && !seg.scoped
+                    && self.local_coll_names.contains(&seg.name.name)
+                    && !self.local_var_regs.contains_key(&seg.name.name)
+                    && let Some(cd) = self.classes.and_then(|cs| cs.get(self.method_class.as_ref()?))
+                    && cd.queue_property_names.contains(dst)
+                    && !cd.static_properties.contains(dst)
+                    && !cd.prop_coll_shapes.contains_key(dst)
+                {
+                    self.emit(Insn::CopyLocalQueue(Box::new(NamePair(
+                        dst.into(),
+                        seg.name.name.as_str().into(),
+                    ))));
+                    return true;
                 }
                 if self.method_mode && matches!(rvalue.kind, ExprKind::AssignmentPattern(_)) {
                     let start = self.insns.len();
@@ -2133,6 +2326,7 @@ impl<'a> BytecodeCompiler<'a> {
                 let mut cells: Vec<(String, RegId)> = Vec::new();
                 let saved_locals = self.local_var_regs.clone();
                 let saved_decl_locals = self.decl_local_regs.clone();
+                let saved_frame_arrays = self.frame_array_vars.clone();
                 // A block's declarations re-type their names only inside it.
                 let saved_reals = self.local_var_is_real.clone();
                 let saved_strings = self.local_var_is_string.clone();
@@ -2245,6 +2439,7 @@ impl<'a> BytecodeCompiler<'a> {
                 self.m_labels.truncate(m_depth);
                 self.local_var_regs = saved_locals;
                 self.decl_local_regs = saved_decl_locals;
+                self.frame_array_vars = saved_frame_arrays;
                 self.local_var_is_real = saved_reals;
                 self.local_var_is_string = saved_strings;
                 ok
@@ -2277,6 +2472,9 @@ impl<'a> BytecodeCompiler<'a> {
                 // bare `q.pop_front();` form fell through to the AST fallback
                 // and worked, which is exactly how the difference hid. Peel
                 // the wrappers so the inner expression's own arm decides.
+                // §6.24.2: a discarded function result still uses the silent
+                // function form of $cast, unlike the bare task statement.
+                let discarded = matches!(e.kind, ExprKind::Paren(_));
                 let mut e = e;
                 while let ExprKind::Paren(inner) = &e.kind {
                     e = inner;
@@ -2284,7 +2482,8 @@ impl<'a> BytecodeCompiler<'a> {
                 // §21.3.3: format into a temporary before assigning the string.
                 if self.method_mode
                     && let ExprKind::SystemCall(call) = &e.kind
-                    && call.name == "$sformat"
+                    && (call.name == "$sformat"
+                        || (call.name == "$swrite" && call.args.len() == 2))
                     && call.args.len() >= 2
                     && self.expr_is_string_static(&call.args[0])
                     && matches!(call.args[1].kind, ExprKind::StringLiteral(_))
@@ -2362,7 +2561,12 @@ impl<'a> BytecodeCompiler<'a> {
                         op: UnaryOp::PostIncr,
                         operand,
                     } => {
-                        if let Some(sig_id) = self.expr_to_signal_id(operand) {
+                        // §6.21, §13.4: inside an inlined body a local of the
+                        // callee shadows a module signal of the same name; it
+                        // compiles through the assignment lowering below.
+                        if !self.operand_is_inlined_local(operand)
+                            && let Some(sig_id) = self.expr_to_signal_id(operand)
+                        {
                             let r = self.alloc_reg();
                             self.emit(Insn::LoadSignal(r, as_sig_id(sig_id)));
                             let one = self.alloc_reg();
@@ -2427,7 +2631,12 @@ impl<'a> BytecodeCompiler<'a> {
                         op: UnaryOp::PostDecr,
                         operand,
                     } => {
-                        if let Some(sig_id) = self.expr_to_signal_id(operand) {
+                        // §6.21, §13.4: inside an inlined body a local of the
+                        // callee shadows a module signal of the same name; it
+                        // compiles through the assignment lowering below.
+                        if !self.operand_is_inlined_local(operand)
+                            && let Some(sig_id) = self.expr_to_signal_id(operand)
+                        {
                             let r = self.alloc_reg();
                             self.emit(Insn::LoadSignal(r, as_sig_id(sig_id)));
                             let one = self.alloc_reg();
@@ -2592,7 +2801,7 @@ impl<'a> BytecodeCompiler<'a> {
                     // runtime error, unlike the silent function form). Same
                     // insn as the expression form, `stmt_form` set.
                     ExprKind::SystemCall(bx_system_call1) if bx_system_call1.name == "$cast" && self.method_mode => {let (_name, args) = (&bx_system_call1.name, &bx_system_call1.args);
-                        if self.compile_cast_call(args, 0, true).is_some() {
+                        if self.compile_cast_call(args, 0, !discarded).is_some() {
                             return true;
                         }
                         self.bail("Expr_cast_stmt");

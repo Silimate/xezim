@@ -100,11 +100,9 @@ impl<'a> BytecodeCompiler<'a> {
         if !has_index {
             return None;
         }
-        // A `$root`-marked name, which an output port connection has
-        // (`.o(s.e[1].f)`, §23.3.3), is the signal's full name.
         let rooted = match hier.root {
             None => false,
-            Some(crate::ast::expr::HierRoot::Root) if !self.unresolved_drivers => true,
+            Some(crate::ast::expr::HierRoot::Root) => true,
             Some(_) => return None,
         };
         if hier.path.iter().any(|s| !s.selects.is_empty()) {
@@ -133,15 +131,23 @@ impl<'a> BytecodeCompiler<'a> {
             }
             // The instance's own variable first, as `compile_packed_member_read`
             // resolves a base: a bare key may belong to the top module or to
-            // another instance.
+            // another instance. A `$root`-marked name is absolute (e.g. a
+            // substituted port actual or cross-hierarchy RHS), so never
+            // scope-qualify it, and strip `top_module_name.` when needed.
             let scoped = self
                 .scope_hint
                 .as_ref()
                 .filter(|sc| !rooted && !sc.is_empty() && !base.contains('.'))
                 .map(|sc| format!("{}.{}", sc, base));
+            let top_rest = || {
+                let top = self.top_module_name.as_ref().filter(|_| rooted)?;
+                let rest = base.strip_prefix(top.as_str())?.strip_prefix('.')?;
+                Some((self.lookup_signal_id_by_name(rest)?, rest.to_string()))
+            };
             let Some((base_id, key)) = scoped
                 .and_then(|s| Some((self.lookup_signal_id_by_name(&s)?, s)))
                 .or_else(|| Some((self.lookup_signal_id_by_name(&base)?, base.clone())))
+                .or_else(top_rest)
             else {
                 continue;
             };
@@ -241,7 +247,7 @@ impl<'a> BytecodeCompiler<'a> {
         let mut candidates = Vec::with_capacity(3);
         candidates.push(raw.clone());
         if !raw.contains('.')
-            && let Some(scope) = &self.scope_hint
+            && let Some(scope) = self.scope_of(hier)
         {
             candidates.push(cat_dot(scope, &raw));
         }
@@ -461,7 +467,7 @@ impl<'a> BytecodeCompiler<'a> {
     /// of a 2-state member of a struct formal, so that an index outside the
     /// range reads 0 and not x. False for a select with no member (`q[i]`).
     pub(super) fn selects_two_state_member(&self, e: &Expression) -> bool {
-        if self.selects_two_state_formal_member(e) {
+        if self.selects_two_state_formal_member(e) || self.selects_two_state_class_field(e) {
             return true;
         }
         let Some((hier, true)) = Self::select_chain_root(e) else {
@@ -1693,10 +1699,14 @@ impl<'a> BytecodeCompiler<'a> {
         reg: RegId,
         dt: &crate::ast::types::DataType,
     ) {
+        let binding = self.local_packed_binding(dt).cloned();
+        let dt = binding.as_ref().unwrap_or(dt);
         self.note_local_decl_type(reg, dt);
-        let (Some(params), Some(types)) = (self.params, self.typedef_types) else {
+        let Some(types) = self.typedef_types else {
             return;
         };
+        let empty = HashMap::default();
+        let params = self.params.unwrap_or(&empty);
         // §6.11.1, §7.2.1: a 2-state type keeps no x or z (`emit_local_fit`).
         if crate::compiler::elaborate::is_type_two_state_resolved(dt, types)
             && !matches!(dt, crate::ast::types::DataType::Real { .. })

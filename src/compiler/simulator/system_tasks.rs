@@ -654,7 +654,9 @@ impl Simulator {
             "$swrite" | "$swriteb" | "$swriteh" | "$swriteo" | "$sformat" => {
                 if let Some(dest) = args.first() {
                     let s = self.format_args(&args[1..], name);
-                    self.assign_value(dest, &Value::from_string(&s));
+                    if !self.write_byte_array(dest, |_| s.as_bytes()) {
+                        self.assign_value(dest, &Value::from_string(&s));
+                    }
                 }
             }
             // $strobe queues for end-of-timestep playback (postponed
@@ -707,16 +709,24 @@ impl Simulator {
                 self.monitor_m_suffix = self.m_path();
                 self.monitor_arg_prev = None; // fresh arm ⇒ slot-end print
             }
-            // §21.2.3 file variant: SHARES the single $monitor slot (xezim
-            // models one active monitor; the LRM allows any number of
-            // $fmonitor tasks — approximation: the last armed $monitor or
-            // $fmonitor wins). check_monitor routes "$fmonitor*" output to
-            // the file descriptor in args[0] and watches args[1..].
+            // §21.3.2: any number of $fmonitor tasks can be simultaneously
+            // active, beside the single $monitor; $fclose cancels the ones
+            // on its descriptor. Re-arming the same descriptor replaces
+            // its monitor rather than printing twice per change.
             "$fmonitor" | "$fmonitorb" | "$fmonitorh" | "$fmonitoro" => {
-                self.monitor = Some((name.to_string(), args.to_vec()));
-                self.monitor_scope = self.active_instance_scope();
-                self.monitor_m_suffix = self.m_path();
-                self.monitor_arg_prev = None; // fresh arm ⇒ slot-end print
+                let raw = args
+                    .first()
+                    .map(|a| self.eval_expr(a).to_i64().unwrap_or(0) as i32)
+                    .unwrap_or(0);
+                self.fmonitors.retain(|m| m.5 != raw);
+                self.fmonitors.push((
+                    name.to_string(),
+                    args.to_vec(),
+                    self.active_instance_scope(),
+                    self.m_path(),
+                    None, // fresh arm ⇒ slot-end print
+                    raw,
+                ));
             }
             "$monitoroff" => {
                 self.monitor_paused = true;
@@ -834,58 +844,25 @@ impl Simulator {
                     .unwrap_or(0);
                 self.flush_channels(raw);
             }
-            "$fseek" => {
-                use std::io::{Seek, SeekFrom};
-                let fd = args
-                    .first()
-                    .map(|a| self.eval_file_handle_arg(a))
-                    .unwrap_or(0);
-                let off = args
-                    .get(1)
-                    .map(|a| self.eval_expr(a).to_u64().unwrap_or(0) as i64)
-                    .unwrap_or(0);
-                let whence = args
-                    .get(2)
-                    .map(|a| self.eval_expr(a).to_u64().unwrap_or(0))
-                    .unwrap_or(0);
-                let from = match whence {
-                    1 => SeekFrom::Current(off),
-                    2 => SeekFrom::End(off),
-                    _ => SeekFrom::Start(off as u64),
-                };
-                if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let result = f.seek(from);
-                    self.file_io_result(fd, result);
-                    self.file_eof.remove(&fd);
-                    // Seeking discards pushed-back characters (§21.3.4.1
-                    // NOTE: "$fseek might erase any pushed back characters").
-                    self.ungetc_buf.remove(&fd);
-                }
-            }
-            "$rewind" => {
-                use std::io::{Seek, SeekFrom};
-                let fd = args
-                    .first()
-                    .map(|a| self.eval_file_handle_arg(a))
-                    .unwrap_or(0);
-                if let Some(f) = self.file_handles.get_mut(&fd) {
-                    let result = f.seek(SeekFrom::Start(0));
-                    self.file_io_result(fd, result);
-                    self.file_eof.remove(&fd);
-                    self.ungetc_buf.remove(&fd);
-                }
+            "$fseek" | "$rewind" => {
+                let _ = self.fseek_args_impl(args, name == "$rewind");
             }
             "$ungetc" => {
-                let ch = args
+                // §21.3.4.1 task form: same pushback as the function form,
+                // discarding its 0/EOF result.
+                let raw = args
                     .first()
-                    .map(|a| self.eval_expr(a).to_u64().unwrap_or(0) as u8)
+                    .map(|a| self.eval_expr(a).to_i64().unwrap_or(0))
                     .unwrap_or(0);
                 let fd = args
                     .get(1)
                     .map(|a| self.eval_file_handle_arg(a))
                     .unwrap_or(0);
-                self.ungetc_buf.entry(fd).or_default().push(ch);
-                self.clear_file_error(fd);
+                if raw != -1 && self.file_handles.contains_key(&fd) {
+                    self.ungetc_buf.entry(fd).or_default().push(raw as u8);
+                    self.file_eof.remove(&fd);
+                    self.clear_file_error(fd);
+                }
             }
             // §21.3.4.3 task form: scan and assign, discarding the count.
             // Previously this form had no arm at all and silently did
@@ -1301,19 +1278,7 @@ impl Simulator {
                 self.vcd_limit = args.first().and_then(|a| self.eval_expr(a).to_u64());
             }
             "$sscanf" => {
-                if args.len() >= 2 {
-                    let src_str = if let ExprKind::StringLiteral(t) = &args[0].kind {
-                        t.clone()
-                    } else {
-                        self.eval_expr(&args[0]).to_sv_string()
-                    };
-                    let fmt = if let ExprKind::StringLiteral(f) = &args[1].kind {
-                        f.clone()
-                    } else {
-                        self.eval_expr(&args[1]).to_sv_string()
-                    };
-                    let _ = self.sv_sscanf(&src_str, &fmt, &args[2..]);
-                }
+                let _ = self.sscanf_impl(args);
             }
             // §20.15 stochastic-analysis tasks. All four write an output status
             // code (Table 20-11) to their last argument; `$q_remove`/
@@ -4453,6 +4418,13 @@ impl Simulator {
                             // nothing at all (issue #25).
                             result.push_str(&self.m_path());
                         }
+                        'l' | 'L' => {
+                            // §21.2.1 / §33.7: library.cell binding of the
+                            // module instance containing the display. Like
+                            // %m it consumes no argument; it printed the
+                            // literal "%l" before.
+                            result.push_str(&field(self.l_path(), 0, false, false));
+                        }
                         _ => {
                             // §21.2.1: only a known specifier consumes an
                             // argument. Deciding that first keeps an unknown
@@ -4708,9 +4680,9 @@ impl Simulator {
                                         ));
                                     }
                                     'z' | 'Z' => {
-                                        // §21.2.1.4: unformatted 4-state dump —
-                                        // per 32-bit word the bval (x/z mask)
-                                        // word then the aval word, little-endian.
+                                        // §21.2.1.2: unformatted 4-state dump —
+                                        // per 32-bit word the aval word then
+                                        // the bval (x/z mask) word, little-endian.
                                         result.push_str(&Self::unformatted_4state(
                                             &v.to_bin_string(),
                                         ));

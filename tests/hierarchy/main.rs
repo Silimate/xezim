@@ -363,7 +363,12 @@ mod inout_part_select_port_selects;
 mod typed_array_ports;
 
 mod package_body_names;
+mod packed_member_port_actuals;
 
 mod config_declarations;
 
 mod upward_path_heads;
+mod ordered_and_named_defaults;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;

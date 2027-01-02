@@ -40,6 +40,24 @@ impl Simulator {
         Some((base, key, idxs))
     }
 
+    /// §25.9: a just-returned vif (recorded by the Return arm) binds to the
+    /// FIRST assignment target after the call — `value = r.read(c)` in
+    /// uvm_config_db::get (issue #113). One-shot; also cleared at the next
+    /// function-call entry so it cannot leak further than that.
+    fn bind_returned_vif(&mut self, lhs: &Expression, val: &Value) {
+        let Some(nm) = self.pending_vif_return.take().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        // silimate: §8.4: a result that was dropped or only compared is still
+        // pending here and must not bind the next handle. `val` has the width
+        // of its target.
+        let token = Value::from_u64(Self::iface_handle_token(&nm), val.width);
+        if val.to_u64() == token.to_u64() {
+            // §25.9/§8.9: a static virtual-interface property binds too.
+            self.vif_bind_actual(lhs, &nm);
+        }
+    }
+
     pub(in crate::compiler::simulator) fn assign_value_inner(
         &mut self,
         lhs: &Expression,
@@ -74,6 +92,7 @@ impl Simulator {
             && self.class_scoped_static_coll(&cls, &prop).is_none()
             && self.class_static_set(&cls, &prop, val.clone())
         {
+            self.bind_returned_vif(lhs, val);
             return true;
         }
         // §8.25: `p#(3)::SQ[2][1] = v` writes that specialization's store of
@@ -166,34 +185,7 @@ impl Simulator {
         if let Some(flat) = self.top_rooted_member_lvalue(lhs) {
             return self.assign_value_inner(&flat, val);
         }
-        // §25.9: a just-returned vif (recorded by the Return arm) binds to
-        // the FIRST assignment target after the call — `value = r.read(c)`
-        // in uvm_config_db::get (issue #113). One-shot; also cleared at the
-        // next function-call entry so it cannot leak further than that.
-        if let Some(nm) = self.pending_vif_return.take().filter(|s| !s.is_empty()) {
-            let synth = Expression::new(
-                ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
-                    root: None,
-                    module_scoped: false,
-                    path: vec![crate::ast::expr::HierPathSegment {
-                        name: crate::ast::Identifier {
-                            name: nm,
-                            span: crate::ast::Span::dummy(),
-                        },
-                        selects: Vec::new(),
-                        scoped: false,
-                    }],
-                    span: crate::ast::Span::dummy(),
-                    cached_signal_id: crate::ast::cache::SignalCache::new(None),
-                    cached_resolved_name: crate::ast::cache::NameCache::new(),
-                    bound: crate::ast::binding::Bound::UNSET,
-                })),
-                crate::ast::Span::dummy(),
-            );
-            // §25.9/§8.9: a static virtual-interface property binds too.
-            self.bind_static_vif(lhs, &synth);
-            let _ = self.try_bind_virtual_iface(lhs, &synth);
-        }
+        self.bind_returned_vif(lhs, val);
         // §13.5.2: a selected write through a `ref` formal lands on the
         // caller's actual; an aliased formal's local copy is refreshed so
         // any unredirected read path stays coherent.
@@ -1195,15 +1187,23 @@ impl Simulator {
                             return true;
                         }
                         // §8.25/§6.18: `alias_t::prop` through a typedef of a
-                        // specialization writes THAT specialization's cell,
-                        // the one its reads (and `C#(args)::prop`) name.
+                        // class or specialization writes THAT class or
+                        // specialization's cell, the one its reads (and
+                        // `C#(args)::prop`) name.
                         if !self.module.classes.contains_key(&cls)
+                            && !self
+                                .local_stack
+                                .last()
+                                .is_some_and(|m| m.contains_key(&cls))
                             && !self.signal_name_to_id.contains_key(cls.as_str())
-                            && let Some((base, sig)) = self.scope_prefix_spec(&cls)
+                            && self.class_member_names().scope_prefixes.contains(&cls)
+                            && let Some((base, sig)) = self.resolve_class_scope_prefix(&cls)
                         {
-                            let saved = self.current_spec.replace((base.clone(), sig));
+                            let saved = sig.map(|s| self.current_spec.replace((base.clone(), s)));
                             let ok = self.class_static_set(&base, &prop, val.clone());
-                            self.current_spec = saved;
+                            if let Some(prev) = saved {
+                                self.current_spec = prev;
+                            }
                             if ok {
                                 return true;
                             }
@@ -1294,10 +1294,31 @@ impl Simulator {
                                 let total_w = cur_sig.width;
                                 let mut cur = cur_sig.resize(total_w);
                                 let mut piece = val.resize_for_assign(w);
-                                if piece.has_xz()
-                                    && !self.mixed_packed_vars.is_empty()
-                                    && self.packed_member_two_state(obj_name, &sub)
-                                {
+                                let is_local = !self.local_stack.is_empty()
+                                    && self
+                                        .local_stack
+                                        .last()
+                                        .is_some_and(|l| l.contains_key(obj_name));
+                                let two_state = if is_local {
+                                    if !self.mixed_packed_vars.is_empty()
+                                        && self.mixed_packed_vars.contains(obj_name)
+                                    {
+                                        self.packed_member_two_state(obj_name, &sub)
+                                    } else {
+                                        self.module.var_decl_types.get(obj_name).is_some_and(|dt| {
+                                            !self.dt_is_real(dt)
+                                                && super::elaborate::is_type_two_state_resolved(
+                                                    dt,
+                                                    &self.module.typedef_types,
+                                                )
+                                        })
+                                    }
+                                } else {
+                                    self.name_is_two_state(obj_name)
+                                        || (!self.mixed_packed_vars.is_empty()
+                                            && self.packed_member_two_state(obj_name, &sub))
+                                };
+                                if piece.has_xz() && two_state {
                                     let signed = piece.is_signed;
                                     piece = piece.to_two_state();
                                     piece.is_signed = signed;
@@ -1488,7 +1509,9 @@ impl Simulator {
                 // lookups above never matched it.
                 if let Some((base, off, w)) = self.packed_leaf_of_hier(&name) {
                     let mut piece = val.resize_for_assign(w);
-                    if !self.mixed_packed_vars.is_empty() {
+                    if piece.has_xz() && self.name_is_two_state(&base) {
+                        piece = piece.to_two_state();
+                    } else if !self.mixed_packed_vars.is_empty() {
                         piece = self.packed_member_piece(&base, &name, piece);
                     }
                     if let Some(&id) = self.signal_name_to_id.get(base.as_str())
@@ -2327,6 +2350,18 @@ impl Simulator {
                     } else { full };
                     &fitted
                 } else { val };
+                let fitted_range;
+                let val = if !elem_scaled && physical.is_none() {
+                    let sel_w = (msb_i - src_base + 1).max(0) as u32;
+                    if sel_w > 0 && (val.width != sel_w || val.is_fill) {
+                        fitted_range = val.resize_for_assign(sel_w);
+                        &fitted_range
+                    } else {
+                        val
+                    }
+                } else {
+                    val
+                };
                 // Fall-through for LHS range-select on storage NOT backed by
                 // signal_table — local-stack vars (`logic [3:0] r; r[3:0] = ...`
                 // inside an initial/task), this.<prop> instance fields, and
@@ -3208,7 +3243,19 @@ impl Simulator {
                                             let f2 = format!("{}{}", sc, &flat[f..]);
                                             (sc, f2)
                                         }
-                                        _ => (cont.to_string(), flat.clone()),
+                                        // §7.2.1: the element of a queue in an
+                                        // object's struct (`o.s.q[0].m = v`).
+                                        _ => match self
+                                            .class_member_struct_elem(expr)
+                                            .filter(|(path, _)| !self.elem_kept_in_object(path))
+                                            .and_then(|(path, _)| {
+                                                let open = path.rfind('[')?;
+                                                let leaf = format!("{path}.{}", member.name);
+                                                Some((path[..open].to_string(), leaf))
+                                            }) {
+                                            Some(found) => found,
+                                            None => (cont.to_string(), flat.clone()),
+                                        },
                                     }
                                 }
                             };
@@ -3312,7 +3359,38 @@ impl Simulator {
                         let total_w = cur_sig.width;
                         let mut cur = cur_sig.resize(total_w);
                         let mut piece = val.resize_for_assign(w);
-                        if self.name_is_two_state(&base) && piece.has_xz() {
+                        let is_local = !self.local_stack.is_empty()
+                            && self
+                                .local_stack
+                                .last()
+                                .is_some_and(|l| l.contains_key(&base));
+                        let two_state = if is_local {
+                            if !self.mixed_packed_vars.is_empty()
+                                && self.mixed_packed_vars.contains(&base)
+                            {
+                                self.flat_member_name(lhs)
+                                    .and_then(|flat| {
+                                        flat.strip_prefix(&base)
+                                            .and_then(|s| s.strip_prefix('.'))
+                                            .map(str::to_string)
+                                    })
+                                    .is_some_and(|field| {
+                                        self.packed_member_two_state(&base, &field)
+                                    })
+                            } else {
+                                self.module.var_decl_types.get(&base).is_some_and(|dt| {
+                                    !self.dt_is_real(dt)
+                                        && super::elaborate::is_type_two_state_resolved(
+                                            dt,
+                                            &self.module.typedef_types,
+                                        )
+                                })
+                            }
+                        } else {
+                            self.name_is_two_state(&base)
+                        };
+                        if two_state && piece.has_xz() {
+                            piece = piece.to_two_state();
                             piece = piece.to_two_state();
                         }
                         cur.copy_bits_from(off as usize, &piece, 0, w as usize);
@@ -3505,7 +3583,8 @@ impl Simulator {
                         {
                             return true;
                         }
-                        // §8.25/§6.18: through a typedef of a specialization.
+                        // §8.25/§6.18: through a typedef of a class or
+                        // specialization.
                         if !self.module.classes.contains_key(&cls)
                             && !self
                                 .local_stack
@@ -3513,11 +3592,14 @@ impl Simulator {
                                 .is_some_and(|m| m.contains_key(&cls))
                             && !self.signal_name_to_id.contains_key(cls.as_str())
                             && !self.sig_contains_key(&cls)
-                            && let Some((base, sig)) = self.scope_prefix_spec(&cls)
+                            && self.class_member_names().scope_prefixes.contains(&cls)
+                            && let Some((base, sig)) = self.resolve_class_scope_prefix(&cls)
                         {
-                            let saved = self.current_spec.replace((base.clone(), sig));
+                            let saved = sig.map(|s| self.current_spec.replace((base.clone(), s)));
                             let ok = self.class_static_set(&base, &member.name, val.clone());
-                            self.current_spec = saved;
+                            if let Some(prev) = saved {
+                                self.current_spec = prev;
+                            }
                             if ok {
                                 return true;
                             }

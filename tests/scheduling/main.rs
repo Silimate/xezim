@@ -12,6 +12,7 @@ fn clocking_lines(src: &str) -> Vec<String> {
 
 mod concurrent_struct_formal_geometry;
 mod always_comb_mutual_default_settle;
+mod always_event_collection_method;
 mod static_local_init_call_hoisted;
 
 mod finite_zero_delay_phase;
@@ -38,6 +39,7 @@ mod assign_wake_order;
 mod assoc_bracket_keys;
 mod audit_ports_disable_drivers;
 mod bare_clocking_event;
+mod clocking_hierarchical_refs;
 mod bit_sensitivity;
 mod block_local_decl_ast_fallback;
 mod blocking_loop_break_continue;
@@ -56,6 +58,7 @@ mod clocking_iff_samples_this_edge;
 mod clocking_port_member_assertions;
 mod clocking_task_context;
 mod comb_collection_element_sensitivity;
+mod sequences_of_instances;
 mod comb_cycle_cut_order;
 mod comb_cycle_driver_before_reader;
 mod comb_member_write_sensitivity;
@@ -269,6 +272,7 @@ mod sampled_action_468;
 mod sampled_action_array_509;
 
 mod sva_abort_properties;
+mod sva_local_output_increment;
 mod sva_until_properties;
 
 mod or_vacuity_508;
@@ -409,6 +413,7 @@ mod pending_intra_write_checkpoint;
 mod checker_event_formal_edge_actual;
 
 mod attached_call_multiplicity;
+mod sva_past_automatic;
 mod first_match_match_items;
 
 mod program_exit_24_7;
@@ -420,6 +425,7 @@ mod sva_empty_repetition;
 
 mod inferred_clock_default_argument;
 
+mod global_clocking_event;
 mod global_clocking_future_functions;
 mod global_clocking_sampled_functions;
 
@@ -507,8 +513,18 @@ mod edge_wake_beside_wait;
 mod sampled_static_property;
 mod inferred_clock_scopes;
 mod clocking_input_edges;
+mod clocking_event_forms;
 mod clocking_output_skew_scopes;
 mod vif_arrays_and_nonblocking;
 mod struct_member_read_deps;
+mod sampled_own_clock;
+mod default_disable_nested;
+
+mod declaration_and_selects;
+mod process_suspend_resume_event;
+mod expect_range_actions;
 mod woken_with_waiting_foreach;
 mod wake_order;
+
+#[path = "../fixtures/sim_output.rs"]
+mod sim_output;

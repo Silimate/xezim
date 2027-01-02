@@ -1124,6 +1124,53 @@ impl Simulator {
         true
     }
 
+    /// §13.4.1: `return '{..}` of a function whose result is a fixed array of
+    /// more dimensions or of unpacked structures is `f = '{..}; return f;`,
+    /// as such a value is only ever held element by element.
+    pub(super) fn return_fixed_array_pattern(&mut self, e: &Expression) {
+        if !matches!(self.unpacked_pattern(e).kind, ExprKind::AssignmentPattern(_)) {
+            return;
+        }
+        let Some(dt) = self.return_frame_type() else {
+            return;
+        };
+        let of_structs = |sim: &mut Self| {
+            sim.fn_ret_coll_dims(&dt).is_some_and(|dims| {
+                matches!(
+                    dims.first(),
+                    Some(
+                        crate::ast::types::UnpackedDimension::Range { .. }
+                            | crate::ast::types::UnpackedDimension::Expression { .. }
+                    )
+                )
+            }) && sim.unpacked_struct_of(&dt).is_some()
+        };
+        if self.typedef_fixed_nd_dims(&dt).is_none() && !of_structs(self) {
+            return;
+        }
+        let Some(name) = self.return_variable_name() else {
+            return;
+        };
+        let target = Self::bare_ident_expr(name.clone(), e.span);
+        let stmt = Statement::new(
+            StatementKind::BlockingAssign { lvalue: target.clone(), rvalue: e.clone() },
+            e.span,
+        );
+        self.exec_stmt_blocking_assign(&stmt, &target, e);
+        let stored = self.dyn_name_lookup(&name).map_or(name, str::to_string);
+        self.snapshot_ret_fixed(&stored);
+    }
+
+    /// The variable of the running function that holds its result.
+    fn return_variable_name(&self) -> Option<String> {
+        if let Some(ReturnPatternType::Method(m)) = self.fn_ret_frames.last()
+            && let crate::ast::decl::ClassMethodKind::Function(f) = &m.kind
+        {
+            return Some(f.name.name.name.clone());
+        }
+        self.func_call_stack.last().cloned()
+    }
+
     /// The element names of the multi-dimensional fixed unpacked array
     /// `name` of scalar elements, left to right in every dimension (§7.4.5,
     /// §7.6); `None` for a one-dimensional, dynamic or struct-element array.
@@ -1363,7 +1410,7 @@ impl Simulator {
             // type without executing it during the collection probe.
             let decl = self.call_return_type(func)?;
             self.fn_ret_coll_dims(&decl)
-                .or_else(|| self.fn_ret_fixed_nd_dims(&decl))?;
+                .or_else(|| self.typedef_fixed_nd_dims(&decl))?;
             decl
         } else {
             if !self.call_returns_collection(func) {
@@ -1921,7 +1968,7 @@ impl Simulator {
             if cd
                 .property_types
                 .get(*seg)
-                .is_some_and(|dt| self.class_dt_is_event(&cd.name, dt))
+                .is_some_and(|dt| self.object_prop_is_event(h, &cd.name, seg, dt))
             {
                 return None;
             }
@@ -1942,16 +1989,65 @@ impl Simulator {
         None
     }
 
+    /// §7.2.1, §13.4.1: `o.s.arr[1] = f()`, an element of an array that is a
+    /// member of an object's struct, takes the members of the call's result.
+    /// So does `o.arr[1]` of a struct with dynamic members.
+    fn try_assign_call_to_member_elem(&mut self, lhs: &Expression, call: &Expression) -> bool {
+        const BUILT: &str = "__xz_elem_call__";
+        if !self.chain_may_name_struct_prop(lhs) {
+            return false;
+        }
+        let target = |sim: &mut Self| {
+            sim.class_member_struct_elem(lhs).or_else(|| {
+                sim.class_struct_part_storage(lhs)
+                    .filter(|(_, su)| sim.struct_has_collection_member(su))
+            })
+        };
+        let Some((_, su)) = target(self) else {
+            return false;
+        };
+        self.pending_ret_struct = None;
+        let value = self.eval_expr(call);
+        self.reset_staged_struct(BUILT, &su);
+        self.spread_into_unpacked_struct(BUILT, &su, &value);
+        if self.pending_ret_struct.is_some() {
+            self.copy_ret_struct_colls(BUILT, &su);
+        }
+        // The call may have changed the array or an index.
+        let Some((path, _)) = target(self) else {
+            return true;
+        };
+        if let Some(open) = path.rfind('[')
+            && self.is_queue_store(&path[..open])
+        {
+            let index = path[open + 1..path.len() - 1].parse::<i64>().unwrap_or(-1);
+            let index = Value::from_val_xz_words(&[index as u64], &[0], 64, true);
+            if self.prepare_sequence_write(&path[..open], &index).is_none() {
+                return true;
+            }
+        }
+        self.copy_unpacked_struct(&path, BUILT, &su);
+        true
+    }
+
     /// §7.2.2, §7.8.6, §7.10.1, §10.9.2: a collection element
     /// takes its declared unpacked struct type and is stored member by member.
     fn try_assign_collection_struct_value(&mut self, lhs: &Expression, rhs: &Expression) -> bool {
         if !matches!(lhs.kind, ExprKind::Index { .. })
             || !Self::cond_expr_is_effect_free(lhs, false)
-            || !Self::cond_expr_is_effect_free(rhs, false)
         {
             return false;
         }
         let rhs = self.unpacked_pattern(Self::unparen(rhs));
+        if matches!(rhs.kind, ExprKind::Call(_)) {
+            return self.try_assign_call_to_member_elem(lhs, rhs);
+        }
+        // A pattern is read once, when its members are stored.
+        if !matches!(rhs.kind, ExprKind::AssignmentPattern(_))
+            && !Self::cond_expr_is_effect_free(rhs, false)
+        {
+            return false;
+        }
         if !matches!(
             rhs.kind,
             ExprKind::AssignmentPattern(_) | ExprKind::Ident(_) | ExprKind::MemberAccess(_)
@@ -1959,13 +2055,25 @@ impl Simulator {
         ) {
             return false;
         }
+        // §10.9.2: an element of a fixed array inside an object's struct
+        // (`o.s.arr[0] = '{...}`), built apart since the pattern may read it.
+        if matches!(rhs.kind, ExprKind::AssignmentPattern(_))
+            && self.chain_may_name_struct_prop(lhs)
+            && let Some((path, su)) = self.class_member_struct_elem(lhs)
+            && self.elem_kept_in_object(&path)
+            && let Some(built) = self.stage_struct_pattern_arg("__xz_elem_pattern__", &su, rhs)
+        {
+            self.copy_unpacked_struct(&path, &built, &su);
+            return true;
+        }
         // §7.10.1: prepare the queue element once, before spreading
         // the struct into field stores. This also covers local and ref queues.
         let target = if let ExprKind::Index { expr, index } = &lhs.kind
             && let ExprKind::Ident(h) = &expr.kind
             && let name = self.resolve_hier_name(h)
             && let key = self.dyn_name_lookup(&name).unwrap_or(&name)
-            && self.is_queue_store(key)
+            && (self.is_queue_store(key)
+                || (self.has_dynamic_array(key) && self.is_static_collection_store(key)))
             && self.queue_elem_struct_cow(key).is_some()
         {
             let key = key.to_owned();
@@ -2000,6 +2108,16 @@ impl Simulator {
             };
             Some(index)
         } else if self.is_associative_array(base) || assoc_row.is_some() {
+            None
+        } else if self.has_dynamic_array(base)
+            && (base.contains('#') || self.is_static_collection_store(base))
+        {
+            // §7.5: a class's dynamic array; a write outside it is ignored.
+            let index = target[base.len()..].strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse::<u64>().ok());
+            if index.is_none_or(|i| i >= self.get_queue_size(base)) {
+                return false;
+            }
             None
         } else {
             return false;
@@ -2440,6 +2558,16 @@ impl Simulator {
         lvalue: &Expression,
         rvalue: &Expression,
     ) {
+        // §13.4.1: `x = f()[0].b[1]` selects from an array that the call
+        // returns, which no held value of the call carries.
+        if matches!(rvalue.kind, ExprKind::MemberAccess(_) | ExprKind::Index { .. })
+            && let Some(call) = Self::recv_chain_call(rvalue)
+            && self.recv_call_memo_hit(call).is_none()
+            && let Some(held) = self.held_call_select(rvalue)
+        {
+            self.exec_stmt_blocking_assign(stmt, lvalue, &held);
+            return;
+        }
         if (Self::recv_chain_call(rvalue).is_some() || Self::recv_chain_call(lvalue).is_some())
             && let Some(base) = self.pin_stmt_recv_calls(&[rvalue, lvalue])
         {
@@ -2483,13 +2611,14 @@ impl Simulator {
         !self.is_associative_array(&name) && !self.root_coll_shape(&name).is_some()
     }
 
-    /// `(declared store name, element width)` for a bare queue/dynamic-array
-    /// stream target, or `None`.
-    fn stream_queue_info(&mut self, e: &Expression) -> Option<(String, u32)> {
+    pub(super) fn stream_array_store_name(&mut self, e: &Expression) -> Option<String> {
         let e = match &e.kind {
             ExprKind::Paren(i) => i.as_ref(),
             _ => e,
         };
+        if let Some(name) = self.array_operand_name(e) {
+            return Some(name);
+        }
         let ExprKind::Ident(h) = &e.kind else {
             return None;
         };
@@ -2497,6 +2626,16 @@ impl Simulator {
             return None;
         }
         let name = self.resolve_hier_name(h);
+        (self.has_array_entry(&*name)
+            || self.has_dynamic_array(&*name)
+            || self.has_array_2d_or_nd(&*name))
+        .then(|| name.into_owned())
+    }
+
+    /// `(declared store name, element width)` for a bare queue/dynamic-array
+    /// stream target, or `None`.
+    fn stream_queue_info(&mut self, e: &Expression) -> Option<(String, u32)> {
+        let name = self.stream_array_store_name(e)?;
         if !self.has_dynamic_array(&name) && !self.has_array_entry(&name) {
             return None;
         }
@@ -2505,7 +2644,41 @@ impl Simulator {
             .map(|t| t.2)
             .unwrap_or(8)
             .max(1);
-        Some((name.to_string(), ew))
+        Some((name, ew))
+    }
+
+    /// Whether a stream LHS target is a resizable (flexible) collection:
+    /// an associative / col-of-col / bare queue / dynamic array — i.e.
+    /// anything the fixed-only width accounting must not count as a
+    /// reserved-width target. A FIXED 1-D unpacked array is NOT flexible
+    /// (its element count/width must be matched exactly).
+    pub(super) fn stream_target_resizable(&mut self, e: &Expression) -> bool {
+        if self.dyn_stream_operand(e).is_some() {
+            return true;
+        }
+        if !self.is_plain_stream_queue(e) {
+            return false;
+        }
+        // A bare queue/dynamic-array target is flexible, but a FIXED 1-D
+        // array is not (mirrors the `r2` predicate in the fixed-total width
+        // check below).
+        !self
+            .stream_array_store_name(e)
+            .is_some_and(|n| self.is_fixed_1d_array(&n))
+    }
+
+    /// §11.4.14.3: the total fixed width of the targets AFTER index `i` in
+    /// a streaming concat, used by a resizable target to decide how many
+    /// bits it may absorb (the resizable rows after it are left empty, so
+    /// only the fixed ones reserve width).
+    fn stream_after_fixed_width(&mut self, exprs: &[Expression], i: usize) -> usize {
+        let mut width = 0usize;
+        for x in &exprs[i + 1..] {
+            if !self.stream_target_resizable(x) {
+                width += self.infer_lhs_width(x) as usize;
+            }
+        }
+        width
     }
 
     /// Total streamed width (in bits) of a single stream LHS target.
@@ -2515,8 +2688,7 @@ impl Simulator {
     /// §11.4.14.3 fixed-total width check so a fixed-array target is sized
     /// exactly, not `infer_lhs_width`'s raw signal-table estimate.
     pub(super) fn stream_target_width_bits(&mut self, e: &Expression) -> u32 {
-        if let ExprKind::Ident(h) = &e.kind {
-            let n = self.resolve_hier_name(h);
+        if let Some(n) = self.stream_array_store_name(e) {
             if self.is_fixed_1d_array(&n)
                 && let Some((lo, hi, ew)) = self.array_bounds_opt(&n)
             {
@@ -2913,7 +3085,9 @@ impl Simulator {
             self.settle_after_proc_write();
             return;
         }
-        if self.assign_class_scalar_row(lvalue, rvalue) {
+        if self.assign_class_scalar_row(lvalue, rvalue)
+            || self.assign_class_struct_row(lvalue, rvalue)
+        {
             self.settle_after_proc_write();
             return;
         }
@@ -2964,9 +3138,13 @@ impl Simulator {
             self.exec_stmt_blocking_assign_body(stmt, lvalue, pattern);
             return;
         }
-        // IEEE 1800-2023 §10.9: untyped positional LHS assignment pattern
-        // destructuring `'{l1, l2, ...} = rhs`.
-        if matches!(lvalue.kind, ExprKind::AssignmentPattern(_)) {
+        // IEEE 1800-2023 §10.9: positional LHS assignment pattern
+        // destructuring `'{l1, l2, ...} = rhs`, including the typed
+        // assignment pattern expression form `U'{a, b, c} = A`.
+        if matches!(
+            lvalue.peel_typed_pattern().kind,
+            ExprKind::AssignmentPattern(_)
+        ) {
             if self.exec_lhs_assignment_pattern_assign(lvalue, rvalue) {
                 self.settle_after_proc_write();
             }
@@ -3190,6 +3368,20 @@ impl Simulator {
             self.settle_after_proc_write();
             return;
         }
+        // §7.6: a fixed array member of a structure that a subroutine frame
+        // or an object holds takes a whole array element by element, left to
+        // right. Such a member has no store of its own to copy into.
+        if matches!(
+            rvalue.kind,
+            ExprKind::Ident(_) | ExprKind::MemberAccess(_) | ExprKind::Index { .. }
+        ) && let Some((items, release)) = self.held_struct_array_copy(lvalue, rvalue)
+        {
+            self.exec_stmt_blocking_assign_body(stmt, lvalue, &items);
+            if let Some(release) = release {
+                self.exec_statement(&release);
+            }
+            return;
+        }
         if self.simple_blocking_assign(lvalue, rvalue) || self.member_target_assign(lvalue, rvalue)
         {
             return;
@@ -3371,6 +3563,12 @@ impl Simulator {
                     }
                 }
             }
+        }
+        // §5.9: a string literal written to an unpacked byte array
+        // spreads one character per element.
+        if self.assign_string_literal_to_byte_array(lvalue, rvalue) {
+            self.settle_after_proc_write();
+            return;
         }
         // §10.9.1, §10.10, §7.6: a pattern or an unpacked array
         // concatenation written to a row of a multi-dimensional unpacked
@@ -3702,6 +3900,14 @@ impl Simulator {
             self.settle_after_proc_write();
             return;
         }
+        // §7.6: `d = o.s.f` of a queue or dynamic array `d`.
+        if let Some(items) = self.class_struct_fixed_member(rvalue)
+            && let Some(dst) = self.queue_actual_storage(lvalue)
+            && self.has_dynamic_array(&dst)
+        {
+            self.exec_stmt_blocking_assign_body(stmt, lvalue, &items);
+            return;
+        }
         // §7.2.2: a nested unpacked-struct MEMBER of an element of a class
         // property's collection (`arr[0].inner = arr[2].inner`,
         // `s.inner = q[1].inner`) is a whole structure whose leaves live in
@@ -3719,6 +3925,12 @@ impl Simulator {
                     && self.chain_may_name_struct_prop(e))
                 .then(|| self.struct_elem_type(e))
                 .flatten()
+                .or_else(|| {
+                    (self.chain_may_name_struct_prop(e) && Self::is_struct_elem_ref(e))
+                        .then(|| self.class_member_struct_elem(e))
+                        .flatten()
+                        .map(|(_, su)| su)
+                })
             })
         {
             self.assign_struct_memberwise(lvalue, rvalue, &su, 0);
@@ -3798,10 +4010,10 @@ impl Simulator {
                             }
                             // §13.4.1: a call's result carries its dynamic
                             // members through the return staging.
-                            if xezim_core::vhdl::enabled() { self.pending_ret_struct = None; }
+                            self.pending_ret_struct = None;
                             let v = self.eval_expr(rvalue);
                             if self.spread_into_unpacked_struct(&dst_s, &su, &v) {
-                                if xezim_core::vhdl::enabled() && self.pending_ret_struct.is_some() {
+                                if self.pending_ret_struct.is_some() {
                                     self.copy_ret_struct_colls(&dst_s, &su);
                                 }
                                 self.settle_after_proc_write();
@@ -4617,7 +4829,14 @@ impl Simulator {
                 || self.has_array_entry(&*lname)
                 || self
                     .instance_assoc_member(&lname)
-                    .is_some_and(|scoped| !in_frame && self.class_queue_prop(&scoped));
+                    .is_some_and(|scoped| !in_frame && self.class_queue_prop(&scoped))
+                // §8.9: or a static one through an object, with a store of
+                // its class.
+                || (lname.contains('.')
+                    && !self.clashing_class_colls.is_empty()
+                    && self
+                        .expr_assoc_name(lvalue)
+                        .is_some_and(|store| self.has_dynamic_array(&store)));
             if !lhs_is_queue && parts.iter().any(|p| self.operand_has_string_type(p)) {
                 let mut out: Vec<u8> = Vec::new();
                 for p in parts {
@@ -4828,7 +5047,9 @@ impl Simulator {
                     // An unpacked-struct element has no `<src>[i]` signal,
                     // only its member leaves.
                     let member_wise = self.queue_elem_struct(&src).is_some();
-                    for i in 0..sz {
+                    let copied = src != dst && self.copy_plain_elems(&dst, &src, sz);
+                    for i in if copied { sz } else { 0 }..sz {
+                        self.coll_elem_copies += 1;
                         if member_wise {
                             self.queue_copy_elem(&src, i, &dst, i);
                         } else if let Some(v) =
@@ -4962,8 +5183,7 @@ impl Simulator {
                     return;
                 }
             }
-            if let ExprKind::Ident(lh) = &lvalue.kind {
-                let lname = self.resolve_hier_name(lh).to_string();
+            if let Some(lname) = self.stream_array_store_name(lvalue) {
                 // §11.4.14.3: a FIXED-size target fills its elements in
                 // stream order (leftmost element first: a descending `[2:0]`
                 // array from index 2, a 2-D array row by row); elements the
@@ -5009,8 +5229,23 @@ impl Simulator {
                         let hi = total.saturating_sub(k * elem_w as usize).saturating_sub(1);
                         let lo_raw = total.saturating_sub((k + 1) * elem_w as usize);
                         let lo = lo_raw;
+                        // A partial last element is left-justified: the
+                        // stream's low bits occupy the high side of the
+                        // element, padded with zeros on the right (matches
+                        // the FIXED-array target below and IEEE
+                        // 1800-2023 §11.4.14.2, e.g. `{>>{12'habc}}` into
+                        // `byte d[]` yields `ab c0`).
                         let piece = if hi >= lo {
-                            sv.range_select(hi, lo)
+                            if k * elem_w as usize + (elem_w as usize) > total
+                                && (k * elem_w as usize) < total
+                            {
+                                let rem = total - k * elem_w as usize;
+                                let mut v = Value::zero(elem_w);
+                                v.copy_bits_from(elem_w as usize - rem, &sv, 0, rem);
+                                v
+                            } else {
+                                sv.range_select(hi, lo)
+                            }
                         } else {
                             Value::zero(elem_w)
                         };
@@ -5075,18 +5310,24 @@ impl Simulator {
             };
             // Apply inverse stream op on rhs_val: the stream op is its own inverse
             // per slice, so we re-apply it to obtain the "ordered" bits.
-            let total_w = rhs_val.width as usize;
-            let ordered = {
+            let ordered = if !*left_to_right {
+                rhs_val
+            } else {
                 // §11.4.14.4: the slice-size legality check applies to BOTH
                 // streaming directions (`{>> 0 {a}} = rhs` errors just like
                 // `{<< 0 {a}} = rhs`), though only `<<` (left-to-right)
                 // reverses the per-slice bits before distribution.
                 let slice = self.stream_slice_size_bits(slice_size.as_deref());
-                let _ = total_w;
-                if !*left_to_right {
-                    rhs_val
-                } else {
+                // An unpack `<<` distributes the same slice permutation as
+                // the packing direction (`reverse_slices`), even across a
+                // short final partial chunk. (A naive "round-trip" design
+                // using `inverse_slices` diverges from the reference
+                // simulators; the LRM stream-to-target layout is
+                // non-involutive.)
+                if slice > 0 {
                     rhs_val.reverse_slices(slice)
+                } else {
+                    rhs_val
                 }
             };
             if self.unpack_struct_streams(stmt, exprs, &ordered) {
@@ -5110,18 +5351,17 @@ impl Simulator {
                 let r1 = self.dyn_stream_operand(e).is_some();
                 // A bare queue/dynamic-array target is flexible, but a FIXED
                 // 1-D array is not (its width must be matched exactly).
-                let queue_is_fixed = matches!(&e.kind, ExprKind::Ident(h)
-                    if self.is_fixed_1d_array(&self.resolve_hier_name(h)));
+                let store = self.stream_array_store_name(e);
+                let queue_is_fixed = store
+                    .as_deref()
+                    .is_some_and(|n| self.is_fixed_1d_array(n));
                 let r2 = self.is_plain_stream_queue(e) && !queue_is_fixed;
                 let r3 = is_last
-                    && matches!(&e.kind, ExprKind::Ident(h)
-                        if {
-                            let n = self.resolve_hier_name(h);
-                            self.has_dynamic_array(&*n)
-                                || self.has_array_2d_or_nd(&*n)
-                                || (self.has_array_entry(&*n)
-                                    && !self.is_fixed_1d_array(&*n))
-                        });
+                    && store.as_deref().is_some_and(|n| {
+                        self.has_dynamic_array(n)
+                            || self.has_array_2d_or_nd(n)
+                            || (self.has_array_entry(n) && !self.is_fixed_1d_array(n))
+                    });
                 let r = r1 || r2 || r3;
                 r
             });
@@ -5153,25 +5393,23 @@ impl Simulator {
             let mut dyn_last_elem_w: u32 = 8;
             for (i, e) in exprs.iter().enumerate() {
                 let is_last = i == exprs.len() - 1;
-                if is_last && self.dyn_stream_operand(e).is_none() {
-                    if let ExprKind::Ident(h) = &e.kind {
-                        let n = self.resolve_hier_name(h);
-                        if self.has_dynamic_array(&*n)
-                            || self.has_array_entry(&*n)
-                            || self.has_array_2d_or_nd(&*n)
-                        {
-                            let ew = match self.stream_elem_order(&n) {
-                                Some((_, ew)) if !self.has_dynamic_array(&*n) => ew,
-                                _ => self
-                                    .lookup_signal_width(&format!("{}[0]", n))
-                                    .unwrap_or_else(|| {
-                                        self.array_bounds_opt(&*n).map(|t| t.2).unwrap_or(8)
-                                    }),
-                            };
-                            dyn_last = Some(n.to_string());
-                            dyn_last_elem_w = ew;
-                        }
-                    }
+                if is_last
+                    && self.dyn_stream_operand(e).is_none()
+                    && let Some(n) = self.stream_array_store_name(e)
+                    && (self.has_dynamic_array(&n)
+                        || self.has_array_entry(&n)
+                        || self.has_array_2d_or_nd(&n))
+                {
+                    let ew = match self.stream_elem_order(&n) {
+                        Some((_, ew)) if !self.has_dynamic_array(&n) => ew,
+                        _ => self
+                            .lookup_signal_width(&format!("{}[0]", n))
+                            .unwrap_or_else(|| {
+                                self.array_bounds_opt(&n).map(|t| t.2).unwrap_or(8)
+                            }),
+                    };
+                    dyn_last = Some(n);
+                    dyn_last_elem_w = ew;
                 }
             }
             let mut msb = total; // bit position just above the MSB
@@ -5228,25 +5466,33 @@ impl Simulator {
                             }
                         }
                     }
-                } else if let Some((names, ew)) = ranged.as_ref() {
+                } else if let Some((names, ew, prefix_bits)) = ranged.as_ref() {
                     // Collection-with-range target: unpack the operand's
                     // portion of the stream into the selected elements,
                     // MSB-first, leaving the array's other elements alone.
-                    let w = (names.len() as usize) * (*ew as usize);
-                    if w == 0 {
+                    // Elements of the requested range that lie below the
+                    // array's declared low bound still CONSUME their share
+                    // of the stream (the streaming destination below the
+                    // start of a fixed array consumes the out-of-range
+                    // bytes) but are not written anywhere, so the writable
+                    // region is offset `prefix_bits` down from the top of
+                    // the full requested range.
+                    let w_full = (names.len() as usize) * (*ew as usize) + *prefix_bits;
+                    let ew = *ew as usize;
+                    if w_full == 0 {
                         continue;
                     }
                     let hi = msb.saturating_sub(1);
-                    let lo = msb.saturating_sub(w);
+                    let lo = msb.saturating_sub(w_full);
                     let portion = if hi >= lo {
                         ordered.range_select(hi, lo)
                     } else {
-                        Value::zero(w as u32)
+                        Value::zero(w_full as u32)
                     };
-                    let ew = *ew as usize;
+                    let top = w_full - prefix_bits;
                     for (k, en) in names.iter().enumerate() {
-                        let piece = if (k + 1) * ew <= w {
-                            portion.range_select(w - k * ew - 1, w - (k + 1) * ew)
+                        let piece = if k * ew + ew <= top {
+                            portion.range_select(top - k * ew - 1, top - (k + 1) * ew)
                         } else {
                             Value::zero(ew as u32)
                         };
@@ -5257,10 +5503,7 @@ impl Simulator {
                     // §11.4.14.3, §11.4.14.4: an associative array or a
                     // collection of collections takes its elements' share,
                     // leaving the bits the targets after it need.
-                    let after: usize = exprs[i + 1..]
-                        .iter()
-                        .map(|x| self.infer_lhs_width(x) as usize)
-                        .sum();
+                    let after = self.stream_after_fixed_width(exprs, i);
                     let avail = msb.saturating_sub(after);
                     let taken = self.dyn_stream_unpack(&name, ew, &ordered, msb, avail);
                     msb -= taken;
@@ -5276,10 +5519,7 @@ impl Simulator {
                     // col-of-col/assoc `dyn_stream_operand` branch above
                     // does not reach a bare `q[$]` / `d[]`, which live in
                     // the arrays table, not coll_shapes.
-                    let after: usize = exprs[i + 1..]
-                        .iter()
-                        .map(|x| self.infer_lhs_width(x) as usize)
-                        .sum();
+                    let after = self.stream_after_fixed_width(exprs, i);
                     let avail = msb.saturating_sub(after);
                     let ewu = (ew as usize).max(1);
                     let mut n_elems = avail / ewu;
@@ -5829,7 +6069,7 @@ impl Simulator {
         // declared with (the `new` branch below), and the bare `C::new`
         // constructs too rather than reading a name.
         let typed_ctor = Self::typed_ctor_call(rvalue)
-            .and_then(|(prefix, args)| self.construct_typed_ctor(prefix, args));
+            .and_then(|(prefix, args)| self.construct_typed_ctor(&prefix, args));
         let val = if first_row.is_some() {
             Value::zero(w)
         } else if let Some(v) = typed_ctor {
@@ -6489,8 +6729,9 @@ impl Simulator {
         self.settle_after_proc_write();
     }
 
-    /// IEEE 1800-2023 §10.9: destructure `rvalue` into an untyped positional
-    /// LHS assignment pattern `'{l1, l2, ...} = rvalue`. Captures all RHS
+    /// IEEE 1800-2023 §10.9: destructure `rvalue` into a positional
+    /// LHS assignment pattern `'{l1, l2, ...} = rvalue` (typed form
+    /// `U'{a, b, c} = A` included). Captures all RHS
     /// element/member values before writing any LHS target.
     fn exec_lhs_assignment_pattern_assign(
         &mut self,
@@ -6499,7 +6740,7 @@ impl Simulator {
     ) -> bool {
         use crate::ast::expr::AssignmentPatternItem;
 
-        let ExprKind::AssignmentPattern(lhs_items) = &lvalue.kind else {
+        let ExprKind::AssignmentPattern(lhs_items) = &lvalue.peel_typed_pattern().kind else {
             return false;
         };
         if lhs_items.is_empty()
